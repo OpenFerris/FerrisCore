@@ -55,6 +55,7 @@
 "desk.notifications.unread_count" = "{count} sin leer"
 "desk.notifications.label_unread" = "Avisos ({count} sin leer)"
 "desk.notifications.save_error" = "No se pudieron guardar los ajustes: {message}"
+"desk.notifications.saving" = "Guardando…"
 "desk.notifications.events_empty_title" = "Nada programado"
 "desk.notifications.events_empty_body" = "Los próximos eventos aparecerán aquí."
 "desk.notifications.setting.badge_label" = "Mostrar el distintivo de no leídos"
@@ -137,3 +138,12 @@
 "desk.language.label" = "Idioma"
 "desk.language.en" = "English"
 "desk.language.es" = "Español"
+
+# ── Migas y chrome de la barra superior ──
+"desk.breadcrumb.doctypes" = "DocTypes"
+"desk.desktop.no_route" = "Este espacio de trabajo aún no tiene página."
+"desk.topbar.saving" = "Guardando…"
+"desk.topbar.more_actions" = "Más acciones"
+
+# Solid Desk chrome pass (ADR 0003)
+"desk.desktop.empty_body" = "Las apps que declaren un workspace aparecerán aquí."

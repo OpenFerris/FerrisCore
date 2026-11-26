@@ -24,6 +24,8 @@ save = "Save"
 close = "Close"
 loading = "Loading…"
 error = "Something went wrong"
+skip_to_content = "Skip to content"
+back = "Back"
 
 [nav]
 desk = "Desk"

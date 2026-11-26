@@ -55,6 +55,7 @@
 "desk.notifications.unread_count" = "{count} unread"
 "desk.notifications.label_unread" = "Notifications ({count} unread)"
 "desk.notifications.save_error" = "Could not save the settings: {message}"
+"desk.notifications.saving" = "Saving…"
 "desk.notifications.events_empty_title" = "Nothing scheduled"
 "desk.notifications.events_empty_body" = "Upcoming events will appear here."
 "desk.notifications.setting.badge_label" = "Show the unread badge"
@@ -137,3 +138,12 @@
 "desk.language.label" = "Language"
 "desk.language.en" = "English"
 "desk.language.es" = "Español"
+
+# ── Breadcrumbs and top-bar chrome ──
+"desk.breadcrumb.doctypes" = "DocTypes"
+"desk.desktop.no_route" = "This workspace has no page yet."
+"desk.topbar.saving" = "Saving…"
+"desk.topbar.more_actions" = "More actions"
+
+# Solid Desk chrome pass (ADR 0003)
+"desk.desktop.empty_body" = "Apps that declare a workspace will appear here."
