@@ -751,3 +751,6 @@
 "components.form.write.error.reload" = "Could not reload the document"
 "components.form.write.error.reload_meta" = "Could not reload the metadata of {doctype}"
 "components.time.relative_ago" = "{age} ago"
+
+# Solid Desk picker (ADR 0005)
+"components.doc_picker.show_options" = "Show options"

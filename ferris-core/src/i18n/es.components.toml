@@ -751,3 +751,6 @@
 "components.form.write.error.reload" = "No se pudo recargar el documento"
 "components.form.write.error.reload_meta" = "No se pudieron recargar los metadatos de {doctype}"
 "components.time.relative_ago" = "hace {age}"
+
+# Solid Desk picker (ADR 0005)
+"components.doc_picker.show_options" = "Mostrar opciones"

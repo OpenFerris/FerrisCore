@@ -110,6 +110,8 @@
 "desk.desktop.hidden_marker" = "{label} (hidden)"
 "desk.desktop.show_workspace" = "Show workspace"
 "desk.desktop.hide_workspace" = "Hide workspace"
+"desk.desktop.arrange_actions" = "Arrange actions"
+"desk.desktop.move_to_folder" = "Move to folder"
 
 "desk.folder.title" = "Folder"
 "desk.folder.name" = "Name"
