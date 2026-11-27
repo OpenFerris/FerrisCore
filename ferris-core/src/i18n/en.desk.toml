@@ -147,3 +147,12 @@
 
 # Solid Desk chrome pass (ADR 0003)
 "desk.desktop.empty_body" = "Apps that declare a workspace will appear here."
+
+# Solid Desk parity (ADR 0003)
+"desk.header.exit_fullscreen" = "Exit full screen"
+
+# Solid Desk i18n pass: desktop tiles (ADR 0003)
+"desk.desktop.move_earlier" = "Move earlier"
+"desk.desktop.move_later" = "Move later"
+"desk.desktop.load_failed" = "Could not load the desk layout"
+"desk.desktop.save_failed" = "Could not save the desk layout"
