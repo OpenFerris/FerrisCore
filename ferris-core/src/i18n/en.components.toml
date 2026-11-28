@@ -36,6 +36,7 @@
 
 # ── Form: actions and status ────────────────────────────────────────────────
 "components.form.action.amend" = "Amend"
+"components.form.user.unknown" = "Unknown user"
 "components.form.action.cancel" = "Cancel"
 "components.form.action.dismiss_error" = "Dismiss the notice"
 "components.form.action.failed" = "Could not run “{label}”: {message}"

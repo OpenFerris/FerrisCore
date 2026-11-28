@@ -36,6 +36,7 @@
 
 # ── Formulario: acciones y estado ───────────────────────────────────────────
 "components.form.action.amend" = "Amendar"
+"components.form.user.unknown" = "Usuario desconocido"
 "components.form.action.cancel" = "Cancelar"
 "components.form.action.dismiss_error" = "Cerrar el aviso"
 "components.form.action.failed" = "No se pudo ejecutar «{label}»: {message}"
