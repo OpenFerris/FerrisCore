@@ -917,3 +917,5 @@
 "views.versions.unknown_actor" = "Usuario desconocido"
 "views.versions.changed_fields" = "{count} campos cambiados"
 "views.versions.tab" = "Versiones"
+"views.common.empty_create_hint" = "Usa «Nuevo» para crear el primer documento."
+"views.calendar.empty_hint" = "Usa «Nuevo» o elige un día para crear el primer documento."
