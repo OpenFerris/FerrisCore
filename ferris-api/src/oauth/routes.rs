@@ -370,6 +370,9 @@ async fn callback(
     }
 
     let ip = client_ip(&headers);
+    let agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok());
     let record = match state.session.user_store.login_record_by_id(&user.id).await {
         Ok(Some(record)) => record,
         Ok(None) => return refuse("this account is disabled", &config),
@@ -382,6 +385,7 @@ async fn callback(
         &state.session,
         &session_user,
         Some(ip),
+        agent,
     )
     .await
     {

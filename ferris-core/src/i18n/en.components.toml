@@ -754,3 +754,9 @@
 
 # Solid Desk picker (ADR 0005)
 "components.doc_picker.show_options" = "Show options"
+
+# OpenUI slots, list search and paging
+"components.list.table.footer" = "List paging"
+"components.list.search.aria" = "Search this list"
+"components.list.search.placeholder" = "Search…"
+"components.list.search.clear" = "Clear search"

@@ -157,6 +157,28 @@ impl DocumentEngine {
         self.ensure_table(doctype).await
     }
 
+    /// Forget that `doctype`'s table was ensured, without recreating it.
+    ///
+    /// The runtime `DocType` lifecycle drops the table and then calls this: a
+    /// cache entry left behind would make the next write skip `CREATE TABLE`
+    /// and fail on a table that no longer exists for no visible reason. Kept
+    /// separate from [`Self::refresh_table`] because this path must not create
+    /// anything.
+    ///
+    /// # Errors
+    ///
+    /// [`ferris_core::ValidationError::Invalid`] when `doctype` is not a valid
+    /// table name.
+    #[allow(clippy::result_large_err)] // `ferris_core::Error` is the shared taxonomy.
+    pub fn forget_table(&self, doctype: &str) -> Result<()> {
+        let table = table_name(doctype)?;
+        self.ensured_tables()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&table);
+        Ok(())
+    }
+
     /// Rebuild the full-text index for one `DocType`.
     ///
     /// # Errors

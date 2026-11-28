@@ -27,6 +27,7 @@ use ferris_core::{Error, Result, ValidationError};
 use ferris_db::Dialect;
 use ferris_db::sql::{Column, Ident, add_column, create_table, ensure_index};
 
+use crate::fieldtype::NON_STORED_FIELDTYPES;
 use crate::migration::{document_columns, document_table};
 use crate::registry::{DoctypeMeta, FieldMeta, get_doctype};
 
@@ -42,27 +43,6 @@ const SYSTEM_COLUMNS: [&str; 8] = [
     "modified_by",
     "amended_from",
     "workflow_state",
-];
-
-/// The fieldtypes that never get a physical column.
-///
-/// `Table` is stored as its own child table (see [`child_table_columns`]); the
-/// three break types are pure form layout; `HTML`, `Button`, `Image`, `Fold`
-/// and `Heading` carry no value of their own (an `Image` renders another
-/// field's value). The spellings are the registry's canonical ones, checked
-/// against [`crate::fieldtype::FIELDTYPES`]; `Fold` is not in that list, but it
-/// is Frappe's fieldtype name for a form fold, so it is skipped if a stored
-/// declaration ever carries it.
-const NON_STORED_FIELDTYPES: &[&str] = &[
-    "Table",
-    "Section Break",
-    "Column Break",
-    "Tab Break",
-    "HTML",
-    "Button",
-    "Image",
-    "Fold",
-    "Heading",
 ];
 
 /// The canonical spelling of `field.fieldtype`, or the trimmed raw value when

@@ -135,6 +135,18 @@ pub(super) fn app_with_modules(state: &TestState, modules: &[Arc<dyn Module>]) -
                     "/api/auth/logout-all",
                     axum::routing::post(crate::session::logout_all),
                 )
+                .route(
+                    "/api/auth/sessions",
+                    axum::routing::get(crate::auth_sessions::list_sessions),
+                )
+                .route(
+                    "/api/auth/sessions/{id}",
+                    axum::routing::delete(crate::auth_sessions::delete_session),
+                )
+                .route(
+                    "/api/auth/password",
+                    axum::routing::post(crate::auth_sessions::change_password),
+                )
                 .route_layer(middleware::from_fn_with_state(
                     state.auth.clone(),
                     ferris_auth::middleware::require_csrf,

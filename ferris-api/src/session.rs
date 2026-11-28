@@ -75,7 +75,7 @@ use std::sync::Arc;
 use axum::{
     Json,
     extract::{ConnectInfo, Extension, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use axum_login::AuthSession;
@@ -104,7 +104,7 @@ pub(crate) use support::{
 use support::{
     StartSessionError, account_key, any_blocked, cleared_cookie_response, connection_ip,
     email_not_verified, internal, internal_login, internal_message, login_response, public_user,
-    rate_limited, record_failure, record_success, refuse_login, unauthorized,
+    rate_limited, record_failure, record_success, refuse_login, unauthorized, user_agent,
 };
 
 /// Identity + login plumbing for the Desk.
@@ -258,6 +258,7 @@ pub async fn login(
     State(h): State<SessionHandlers>,
     auth_session: AuthSession<Backend>,
     session: Session,
+    headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<LoginRequest>,
 ) -> Response {
@@ -400,7 +401,8 @@ pub async fn login(
         }
     };
     record_success(&h, &keys);
-    match start_session(&auth_session, &session, &h, &user, ip).await {
+    let agent = user_agent(&headers);
+    match start_session(&auth_session, &session, &h, &user, ip, agent).await {
         Ok(()) => login_response(&session, user.user()).await,
         Err(StartSessionError::TooManySessions(max)) => {
             crate::router::error_response(Error::Auth(ferris_core::AuthError::TooManySessions(max)))
@@ -419,6 +421,7 @@ pub async fn verify_mfa(
     State(h): State<SessionHandlers>,
     auth_session: AuthSession<Backend>,
     session: Session,
+    headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<MfaVerifyRequest>,
 ) -> Response {
@@ -546,7 +549,8 @@ pub async fn verify_mfa(
     }
     let session_user = SessionUser::new(record.user.to_user(), record.session_auth_hash());
     record_success(&h, &keys);
-    match start_session(&auth_session, &session, &h, &session_user, ip).await {
+    let agent = user_agent(&headers);
+    match start_session(&auth_session, &session, &h, &session_user, ip, agent).await {
         Ok(()) => login_response(&session, session_user.user()).await,
         Err(StartSessionError::TooManySessions(max)) => {
             crate::router::error_response(Error::Auth(ferris_core::AuthError::TooManySessions(max)))

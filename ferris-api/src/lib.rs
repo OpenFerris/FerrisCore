@@ -2,6 +2,7 @@
 
 pub mod activity;
 pub mod api_keys;
+pub mod auth_sessions;
 pub mod authz;
 pub mod collab;
 pub mod core_doctypes;
@@ -50,6 +51,7 @@ pub mod workspaces;
 
 pub use activity::activity;
 pub use api_keys::{create_api_key, delete_api_key, list_api_keys};
+pub use auth_sessions::{change_password, delete_session, list_sessions};
 pub use authz::{PolicyInstall, PolicySource, install_policies, install_policies_from_path};
 pub use collab::{
     add_assignment, add_attachment, add_share, list_assignments, list_attachments, list_shares,

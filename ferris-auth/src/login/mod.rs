@@ -76,10 +76,12 @@ mod tests;
 
 pub use backend::{Backend, Credentials, LoginError};
 pub use config::{INSECURE_COOKIE_NAME, SECURE_COOKIE_NAME, SessionConfig};
-pub use session_store::{DbSessionStore, SESSION_TABLE, SessionIdentity};
+pub use session_store::{
+    DbSessionStore, SESSION_TABLE, SessionIdentity, SessionSummary, session_handle,
+};
 pub use user::{SESSION_FINGERPRINT_DOMAIN, SessionUser, session_fingerprint};
 pub use wiring::{
     PendingMfa, auth_layer, csrf_from_extensions, csrf_token, ensure_csrf_token,
-    principal_from_extensions, session_is_live, session_layer, set_pending_mfa, stamp_session,
-    take_pending_mfa,
+    principal_from_extensions, session_is_live, session_layer, set_pending_mfa, stamp_client,
+    stamp_session, take_pending_mfa,
 };

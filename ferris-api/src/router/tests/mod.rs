@@ -1,3 +1,4 @@
+mod auth_sessions;
 mod csrf;
 mod desired_state;
 mod document_routes;

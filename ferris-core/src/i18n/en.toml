@@ -16,6 +16,7 @@ mfa_code = "Verification code"
 mfa_verify = "Verify"
 error.empty_credentials = "Enter your email and password"
 error.empty_code = "Enter the verification code"
+forgot = "Forgot password?"
 oauth_continue = "or continue with"
 
 [common]

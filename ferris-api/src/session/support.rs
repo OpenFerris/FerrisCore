@@ -65,6 +65,7 @@ pub(crate) async fn start_session(
     h: &SessionHandlers,
     user: &SessionUser,
     ip: Option<String>,
+    user_agent: Option<&str>,
 ) -> Result<(), StartSessionError> {
     // Refuse a login beyond the configured concurrent-session cap, the same
     // rule the old store enforced: an extra login must not silently take an
@@ -127,6 +128,11 @@ pub(crate) async fn start_session(
     ferris_auth::login::stamp_session(session, user.user(), &h.config)
         .await
         .map_err(|error| StartSessionError::Login(axum_login::Error::Session(error)))?;
+    // Informational metadata for the account's own session list. The store
+    // denormalises these into columns when it saves the record.
+    ferris_auth::login::stamp_client(session, ip.as_deref(), user_agent)
+        .await
+        .map_err(|error| StartSessionError::Login(axum_login::Error::Session(error)))?;
     ferris_auth::login::ensure_csrf_token(session)
         .await
         .map_err(|error| StartSessionError::Login(axum_login::Error::Session(error)))?;
@@ -172,6 +178,16 @@ pub(super) fn public_user(user: &ferris_core::User) -> Value {
 pub(super) fn connection_ip(peer: Option<&Extension<ConnectInfo<SocketAddr>>>) -> Option<String> {
     let peer = peer?;
     Some(peer.0.ip().to_string())
+}
+
+/// The client `User-Agent` header, for the account's own session list.
+///
+/// Informational only: it is stored beside the session and never used for an
+/// authorization or CSRF decision.
+pub(super) fn user_agent(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
 }
 
 /// Best-effort client IP for a request whose TCP peer is not available.

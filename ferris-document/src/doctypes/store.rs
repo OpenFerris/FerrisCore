@@ -279,7 +279,15 @@ impl<'a> DoctypeStore<'a> {
             ctx.meta = Some(meta);
         }
         let engine = DocumentEngine::new(self.db.clone());
-        let (documents, _) = engine.list(&ctx, &crate::ListQuery::default()).await?;
+        // Boot must see every stored DocType, not the first page: the default
+        // list limit would silently skip custom types whose names sort after
+        // the compiled ones, and an install with more DocTypes than one page
+        // would lose its runtime schema on the next start.
+        let query = crate::ListQuery {
+            limit: Some(u32::MAX),
+            ..crate::ListQuery::default()
+        };
+        let (documents, _) = engine.list(&ctx, &query).await?;
 
         let mut loaded = Vec::new();
         for document in documents {
@@ -447,5 +455,36 @@ mod tests {
         );
         let loaded = ferris_schema::get_doctype(name).expect("the probe is now registered");
         assert!(loaded.custom, "a DB-only DocType is registered as custom");
+    }
+
+    /// A registry with more DocTypes than the list endpoint's default page
+    /// must still load *every* custom declaration at boot. The old
+    /// `ListQuery::default()` stopped at the first page and silently lost the
+    /// rest, which is exactly what an install with many apps would hit.
+    #[tokio::test]
+    async fn sync_registry_loads_past_the_default_list_page() {
+        let db = ferris_db::memory_db().await.unwrap();
+        let store = DoctypeStore::new(&db);
+        let names: Vec<String> = (0..40)
+            .map(|index| format!("DbOnlyBulk{index:02}"))
+            .collect();
+        for name in &names {
+            assert!(ferris_schema::get_doctype(name).is_none());
+            let meta = DoctypeMeta::new(name, "Custom")
+                .field(ferris_schema::FieldMeta::data("title").label("Title"));
+            store.upsert(&meta).await.unwrap();
+        }
+
+        let report = store.sync_registry().await;
+        for name in &names {
+            assert!(
+                report.loaded.iter().any(|loaded| loaded == name),
+                "{name} was skipped by the boot loader: {report:?}"
+            );
+            assert!(
+                ferris_schema::get_doctype(name).is_some(),
+                "{name} is not registered after sync"
+            );
+        }
     }
 }

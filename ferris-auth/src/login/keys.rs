@@ -30,6 +30,20 @@ pub const ROLES_KEY: &str = "ferris.roles";
 /// The per-session CSRF token (`String`).
 pub const CSRF_TOKEN_KEY: &str = "ferris.csrf_token";
 
+/// The TCP peer address recorded when the session was opened (`String`).
+///
+/// Kept in the record so the `Security` screen can tell the account which
+/// devices hold a live session. It is stamped at login (never read from a
+/// forwarding header) and denormalised into a column by the session store, so
+/// listing sessions does not deserialize every record.
+pub const CLIENT_IP_KEY: &str = "ferris.ip";
+
+/// The `User-Agent` of the session that was opened (`String`).
+///
+/// Same purpose as [`CLIENT_IP_KEY`]: informational metadata for the account's
+/// own session list. It is not a credential and is never used for a decision.
+pub const USER_AGENT_KEY: &str = "ferris.user_agent";
+
 /// The absolute expiry as a Unix timestamp in seconds (`i64`).
 ///
 /// `tower-sessions` only carries one expiry, used for the sliding idle window.

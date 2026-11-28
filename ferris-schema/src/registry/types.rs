@@ -2,6 +2,12 @@
 
 use crate::contract::meta::{CollectionView, DashboardView, DocView, NamingType};
 
+/// Serde default for [`DoctypeMeta::in_global_search`]: a JSON declaration that
+/// does not mention the flag is searchable.
+const fn default_in_global_search() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct DoctypeMeta {
@@ -105,6 +111,14 @@ pub struct DoctypeMeta {
     pub in_list_view: bool,
     pub in_dialog: bool,
     pub in_preview: bool,
+    /// Whether the global `/api/search` scan includes this `DocType`.
+    ///
+    /// A declaration written as JSON (a plugin descriptor or the Desk builder's
+    /// create/update body) defaults to **searchable**; a builder that wants to
+    /// opt out sends `false` explicitly. Rust declarations built through
+    /// [`DoctypeMeta::new`] keep the historical `false` default, because their
+    /// author is expected to call [`DoctypeMeta::in_global_search`].
+    #[serde(default = "default_in_global_search")]
     pub in_global_search: bool,
     pub in_sidebar: bool,
     pub in_dashboard: bool,

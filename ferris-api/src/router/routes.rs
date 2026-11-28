@@ -14,7 +14,10 @@ use super::ApiState;
 use super::doctype::{
     connections, doc_actions, meta, permission_matrix, permission_types, set_custom_permission,
 };
-use super::doctype_admin::{create as create_doctype, update as update_doctype};
+use super::doctype_admin::{
+    create as create_doctype, delete as delete_doctype, fieldtypes, modules,
+    update as update_doctype,
+};
 use super::methods::{batch, call_method, jsonrpc, openapi};
 use super::resource::{
     amend, cancel, create, get_one, get_single, list, list_requested_authed, neighbors, remove,
@@ -141,7 +144,15 @@ where
         .route("/api/data/bulk-update/{doctype}", post(bulk_update))
         .route("/api/single/{doctype}", get(get_single).put(save_single))
         .route("/api/doctype", post(create_doctype))
-        .route("/api/doctype/{name}", put(update_doctype))
+        .route(
+            "/api/doctype/{name}",
+            put(update_doctype).delete(delete_doctype),
+        )
+        // Builder catalogues. Static segments win over `{name}`, so these never
+        // shadow a DocType literally named `fieldtypes`/`modules` for the
+        // metadata route (`/api/doctype/meta/{doctype}`).
+        .route("/api/doctype/fieldtypes", get(fieldtypes))
+        .route("/api/doctype/modules", get(modules))
         .route("/api/doctype/meta/{doctype}", get(meta))
         .route("/api/doctype/actions/{doctype}", get(doc_actions))
         .route(

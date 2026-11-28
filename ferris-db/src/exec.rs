@@ -366,6 +366,26 @@ impl Db {
         Ok(row.is_some())
     }
 
+    /// Drop `table`, if it exists.
+    ///
+    /// Only the runtime `DocType` lifecycle calls this: dropping a document
+    /// table is the irreversible half of deleting a custom `DocType`. The name
+    /// is validated through [`Ident`](crate::sql::Ident) and quoted by the
+    /// dialect, so it can never carry SQL. `IF EXISTS` keeps a re-run idempotent
+    /// when a previous attempt dropped the table but failed to clean the
+    /// metadata.
+    ///
+    /// # Errors
+    ///
+    /// An invalid table name or a database failure from the `DROP TABLE`.
+    #[allow(clippy::result_large_err)] // `ferris_core::Error` is the shared taxonomy.
+    pub async fn drop_table(&self, table: &str) -> Result<()> {
+        let quoted = crate::sql::Ident::new(table)?.quote(self.dialect);
+        self.execute(&Stmt::raw(format!("DROP TABLE IF EXISTS {quoted}")))
+            .await
+            .map(|_| ())
+    }
+
     /// Create index `name` if absent.
     ///
     /// Tolerates a duplicate-name error, which is what makes it idempotent on
