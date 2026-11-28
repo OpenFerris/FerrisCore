@@ -26,7 +26,7 @@ crate-type = ["rlib"]
 # on is what puts the backend back in the graph, so the split is opt-in on the
 # frontend and only paid for when SSR actually bridges into the engine.
 default = ["native"]
-native = ["dep:ferris-core", "dep:ferris-db"]
+native = ["dep:ferris-core", "dep:ferris-db", "dep:tokio"]
 
 [lints]
 workspace = true
@@ -36,6 +36,7 @@ ferris-core = { path = "../ferris-core", optional = true }
 ferris-db = { path = "../ferris-db", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

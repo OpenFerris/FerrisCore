@@ -3,6 +3,7 @@
 "desk.login.back_to_login" = "Volver al inicio de sesión"
 "desk.login.dev_account" = "Cuenta de desarrollo local: admin@local / ferrisAdmin123"
 
+"desk.nav.no_route" = "Este elemento no tiene destino"
 "desk.nav.label" = "Navegación del escritorio"
 "desk.nav.search" = "Buscar"
 "desk.nav.notifications" = "Avisos"
@@ -40,7 +41,7 @@
 "desk.search.favorite_add" = "Añadir a favoritos"
 "desk.search.favorite_remove" = "Quitar de favoritos"
 "desk.search.hint_nav" = "↑↓ mover · Enter abrir · Esc cerrar"
-"desk.search.hint_toggle" = "Ctrl+K abre y cierra"
+"desk.search.hint_toggle" = "Ctrl/⌘+K abre y cierra"
 
 "desk.notifications.title" = "Avisos"
 "desk.notifications.tab.events" = "Eventos"
@@ -54,6 +55,7 @@
 "desk.notifications.dismiss_label" = "Descartar aviso"
 "desk.notifications.now" = "ahora"
 "desk.notifications.unread_count" = "{count} sin leer"
+"desk.notifications.unread_item" = "Sin leer: {title}"
 "desk.notifications.label_unread" = "Avisos ({count} sin leer)"
 "desk.notifications.save_error" = "No se pudieron guardar los ajustes: {message}"
 "desk.notifications.saving" = "Guardando…"
@@ -90,7 +92,7 @@
 
 "desk.user_menu.profile" = "Mi perfil"
 
-"desk.sidebar.search_title" = "Buscar (Ctrl+K)"
+"desk.sidebar.search_title" = "Buscar (Ctrl/⌘+K)"
 "desk.sidebar.collapse" = "Contraer barra lateral"
 "desk.sidebar.expand" = "Expandir barra lateral"
 "desk.sidebar.toggle" = "Alternar barra lateral"

@@ -42,6 +42,15 @@ use crate::sharing::{ShareManager, SharePermission, TAB_SHARE, share_table};
 static RUNTIME_TABLES: LazyLock<Mutex<HashSet<(u64, &'static str)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
+/// Serializes the first-time DDL.
+///
+/// Several requests can reach a cold engine at once (a form opens its document,
+/// metadata, neighbours and engagement together). The readiness set is checked
+/// before an `await`, so without this lock every caller runs
+/// `CREATE TABLE IF NOT EXISTS` and SQLite answers `database is locked` to all
+/// but one. The DDL is rare and bounded, so one global async mutex is enough.
+static RUNTIME_TABLE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn runtime_table_ready(db: &ferris_db::Db, table: &'static str) -> bool {
     RUNTIME_TABLES
         .lock()
@@ -67,6 +76,7 @@ impl DocumentEngine {
     /// every read.
     pub(super) async fn ensure_runtime_tables(&self) -> Result<()> {
         let db = self.db();
+        let _guard = RUNTIME_TABLE_LOCK.lock().await;
         if !runtime_table_ready(db, "tab_version") {
             crate::runtime::ensure_version_table(db).await?;
             mark_runtime_table_ready(db, "tab_version");

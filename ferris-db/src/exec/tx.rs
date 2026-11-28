@@ -58,7 +58,13 @@ impl Tx {
     pub(crate) async fn begin(pool: &DbPool) -> Result<Self> {
         match pool {
             DbPool::Sqlite(pool) => Ok(Self::sqlite(
-                pool.begin()
+                // A deferred transaction upgrades to a writer only when the
+                // first write runs; if another connection committed in between,
+                // SQLite answers `SQLITE_BUSY_SNAPSHOT` immediately and the
+                // busy handler never runs. The document engine's transactions
+                // are writes, so claim the single writer slot up front and let
+                // `busy_timeout` wait for it.
+                pool.begin_with("BEGIN IMMEDIATE")
                     .await
                     .map_err(|error| transaction_error(&error))?,
             )),

@@ -379,6 +379,7 @@
 "components.form.sidebar.like" = "Me gusta"
 "components.form.sidebar.like_with_count" = "Me gusta ({count})"
 "components.form.sidebar.print" = "Imprimir"
+"components.form.sidebar.print_unavailable" = "Este DocType no permite imprimir."
 "components.form.sidebar.provenance" = "Procedencia"
 "components.form.sidebar.remove_assignment" = "Quitar asignación"
 "components.form.sidebar.remove_attachment" = "Quitar adjunto"
@@ -469,6 +470,7 @@
 "components.list.filter.remove" = "Quitar filtro"
 "components.list.filter.select" = "Seleccionar..."
 "components.list.filter.title" = "Filtros"
+"components.list.filter.no_fields" = "Ningún campo de este DocType se puede filtrar."
 "components.list.filter.value_of" = "Valor de {field}"
 "components.list.filter.yes" = "Sí"
 "components.list.order_by.toggle_direction" = "Cambiar dirección de orden"
@@ -645,6 +647,7 @@
 "components.form.gallery.attach_url" = "Adjuntar por URL"
 "components.form.widget.extension_host" = "Este widget necesita el host de extensiones (M7) para montar su elemento personalizado."
 "components.form.widget.placeholder" = "Marcador de posición del widget"
+"components.form.widget.label" = "Widget"
 
 # Solid Desk view settings (ADR 0003)
 "components.form.view.sort_default" = "Por defecto"

@@ -3,6 +3,7 @@
 "desk.login.back_to_login" = "Back to sign in"
 "desk.login.dev_account" = "Local development account: admin@local / ferrisAdmin123"
 
+"desk.nav.no_route" = "This item has no destination"
 "desk.nav.label" = "Desk navigation"
 "desk.nav.search" = "Search"
 "desk.nav.notifications" = "Notifications"
@@ -40,7 +41,7 @@
 "desk.search.favorite_add" = "Add to favorites"
 "desk.search.favorite_remove" = "Remove from favorites"
 "desk.search.hint_nav" = "↑↓ move · Enter open · Esc close"
-"desk.search.hint_toggle" = "Ctrl+K opens and closes"
+"desk.search.hint_toggle" = "Ctrl/⌘+K opens and closes"
 
 "desk.notifications.title" = "Notifications"
 "desk.notifications.tab.events" = "Events"
@@ -54,6 +55,7 @@
 "desk.notifications.dismiss_label" = "Dismiss notification"
 "desk.notifications.now" = "now"
 "desk.notifications.unread_count" = "{count} unread"
+"desk.notifications.unread_item" = "Unread: {title}"
 "desk.notifications.label_unread" = "Notifications ({count} unread)"
 "desk.notifications.save_error" = "Could not save the settings: {message}"
 "desk.notifications.saving" = "Saving…"
@@ -90,7 +92,7 @@
 
 "desk.user_menu.profile" = "My profile"
 
-"desk.sidebar.search_title" = "Search (Ctrl+K)"
+"desk.sidebar.search_title" = "Search (Ctrl/⌘+K)"
 "desk.sidebar.collapse" = "Collapse sidebar"
 "desk.sidebar.expand" = "Expand sidebar"
 "desk.sidebar.toggle" = "Toggle sidebar"

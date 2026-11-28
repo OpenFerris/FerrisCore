@@ -379,6 +379,7 @@
 "components.form.sidebar.like" = "Like"
 "components.form.sidebar.like_with_count" = "Like ({count})"
 "components.form.sidebar.print" = "Print"
+"components.form.sidebar.print_unavailable" = "This DocType does not allow printing."
 "components.form.sidebar.provenance" = "Provenance"
 "components.form.sidebar.remove_assignment" = "Remove assignment"
 "components.form.sidebar.remove_attachment" = "Remove attachment"
@@ -469,6 +470,7 @@
 "components.list.filter.remove" = "Remove filter"
 "components.list.filter.select" = "Select…"
 "components.list.filter.title" = "Filters"
+"components.list.filter.no_fields" = "No field of this DocType can be filtered."
 "components.list.filter.value_of" = "Value of {field}"
 "components.list.filter.yes" = "Yes"
 "components.list.order_by.toggle_direction" = "Change sort direction"
@@ -645,6 +647,7 @@
 "components.form.gallery.attach_url" = "Attach by URL"
 "components.form.widget.extension_host" = "This widget needs the extension host (M7) to mount its custom element."
 "components.form.widget.placeholder" = "Widget placeholder"
+"components.form.widget.label" = "Widget"
 
 # Solid Desk view settings (ADR 0003)
 "components.form.view.sort_default" = "Default"

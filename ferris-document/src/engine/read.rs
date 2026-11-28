@@ -9,6 +9,14 @@ use ferris_db::Db;
 use std::collections::HashSet;
 use std::sync::RwLock;
 
+/// Serializes the first `ensure_table` of each database.
+///
+/// The readiness set is shared per `Db`, but the check and the `CREATE TABLE`
+/// are separated by an `await`. A cold form opens the document, its neighbours
+/// and its engagement at once; without this lock they all run the same DDL and
+/// SQLite rejects every writer but one with `database is locked`.
+static ENSURE_TABLE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 impl DocumentEngine {
     /// The document engine over `db`.
     ///
@@ -48,12 +56,17 @@ impl DocumentEngine {
         fallback: Option<&DoctypeMeta>,
     ) -> Result<String> {
         let table = table_name(doctype)?;
-        if self
-            .ensured_tables()
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&table)
-        {
+        let ready = || {
+            self.ensured_tables()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&table)
+        };
+        if ready() {
+            return Ok(table);
+        }
+        let _guard = ENSURE_TABLE_LOCK.lock().await;
+        if ready() {
             return Ok(table);
         }
         let dialect = self.db.dialect();
