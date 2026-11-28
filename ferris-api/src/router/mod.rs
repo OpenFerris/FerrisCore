@@ -10,6 +10,7 @@ mod role_permissions;
 mod routes;
 mod state;
 mod user_permissions;
+mod versions;
 mod widget_assets;
 
 pub use error::error_response;

@@ -132,6 +132,17 @@ where
             get(get_one).put(update).delete(remove),
         )
         .route("/api/resource/{doctype}/{name}/neighbors", get(neighbors))
+        // The document's write log, and the engine-mediated restore. The
+        // restore is a document write (`DocStore::update`), never a rewrite of
+        // `tab_version`, so a restored snapshot is versioned like any edit.
+        .route(
+            "/api/resource/{doctype}/{name}/versions",
+            get(super::versions::versions),
+        )
+        .route(
+            "/api/resource/{doctype}/{name}/versions/{version}/restore",
+            post(super::versions::restore),
+        )
         .route("/api/resource/{doctype}/{name}/submit", post(submit))
         .route("/api/resource/{doctype}/{name}/cancel", post(cancel))
         .route("/api/resource/{doctype}/{name}/amend", post(amend))

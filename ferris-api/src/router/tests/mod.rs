@@ -9,3 +9,4 @@ mod module;
 mod role_permissions;
 mod session;
 mod user_permissions;
+mod versions;
