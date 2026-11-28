@@ -73,6 +73,7 @@ pub fn build_workspace() -> WorkspaceSpec {
                 Item::doctype("List Filter"),
                 Item::doctype("Page"),
                 Item::doctype("Workspace"),
+                Item::doctype("Form Tour"),
             ],
         )
         .group(
@@ -177,6 +178,7 @@ mod tests {
             "DocType Link",
             "Domain",
             "Event",
+            "Form Tour",
             "Global Search Settings",
             "Kanban Board",
             "List Filter",
