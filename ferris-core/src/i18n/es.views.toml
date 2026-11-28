@@ -764,6 +764,10 @@
 
 # Permisos por usuario (Ajustes -> Permisos)
 "views.userperm.title" = "Permisos por usuario"
+"views.userperm.open_new" = "Nuevo User Permission"
+"views.userperm.open_list" = "Abrir User Permission"
+"views.userperm.doctype_description" = "Los permisos de usuario son documentos User Permission normales. Créalos, edítalos y bórralos en la lista del DocType; cada escritura aceptada refresca las reglas activas."
+"views.userperm.admin_only" = "Solo System Manager o Administrator pueden gestionar los permisos de usuario."
 "views.userperm.description" = "Limita un usuario a un valor de un DocType enlazado. El motor aplica estas reglas en cada lectura y escritura. Requiere System Manager o Administrator."
 "views.userperm.disabled" = "Solo System Manager o Administrator pueden cambiar los permisos por usuario. Aun así puedes ver tus propias reglas."
 "views.userperm.user_label" = "Usuario"
@@ -907,3 +911,9 @@
 "views.versions.type.amend" = "Enmendado"
 "views.versions.type.delete" = "Eliminado"
 "views.versions.type.restore" = "Restaurado"
+"views.preferences.load_failed" = "No se pudieron cargar tus preferencias."
+"views.preferences.save_failed" = "No se pudieron guardar tus preferencias. El cambio se mantiene en este dispositivo por ahora."
+"views.versions.edited_by" = "Editado por"
+"views.versions.unknown_actor" = "Usuario desconocido"
+"views.versions.changed_fields" = "{count} campos cambiados"
+"views.versions.tab" = "Versiones"

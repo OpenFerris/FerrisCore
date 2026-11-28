@@ -42,4 +42,6 @@ pub use permissions::{
 pub use recovery::{EmailVerificationService, PasswordResetService, ResetToken, VerificationToken};
 pub use user::{User, UserRole, UserType};
 pub use user_permission::UserPermissionStore;
-pub use user_store::{StoredUser, UserStore};
+pub use user_store::{
+    DeskPreferences, DeskPreferencesPatch, PreferencesObject, StoredUser, UserStore,
+};

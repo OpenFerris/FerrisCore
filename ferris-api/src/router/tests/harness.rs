@@ -136,6 +136,11 @@ pub(super) fn app_with_modules(state: &TestState, modules: &[Arc<dyn Module>]) -
                     axum::routing::post(crate::session::logout_all),
                 )
                 .route(
+                    "/api/auth/preferences",
+                    axum::routing::get(crate::preferences::get_desk_preferences)
+                        .put(crate::preferences::put_desk_preferences),
+                )
+                .route(
                     "/api/auth/sessions",
                     axum::routing::get(crate::auth_sessions::list_sessions),
                 )

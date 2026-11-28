@@ -261,7 +261,7 @@ async fn require_meta(pool: &Db, doctype: &str) -> Result<DoctypeMeta> {
 fn restore_payload(data: &HashMap<String, Value>, meta: &DoctypeMeta) -> HashMap<String, Value> {
     let mut payload = HashMap::new();
     for field in &meta.fields {
-        if is_engine_field(&field.fieldname) {
+        if is_engine_field(&field.fieldname) || field.read_only || field.r#virtual {
             continue;
         }
         if matches!(field.fieldtype.as_str(), "Password" | "Secret") {
@@ -314,7 +314,11 @@ async fn field_views(
 ) -> Vec<(String, FieldView)> {
     let mut views = Vec::new();
     for field in &meta.fields {
-        if is_engine_field(&field.fieldname) || !can_read_field(user, meta, field) {
+        if is_engine_field(&field.fieldname)
+            || field.read_only
+            || field.r#virtual
+            || !can_read_field(user, meta, field)
+        {
             continue;
         }
         let view = if matches!(field.fieldtype.as_str(), "Password" | "Secret") {

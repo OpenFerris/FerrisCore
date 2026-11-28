@@ -6,6 +6,7 @@ mod errors;
 mod features;
 mod harness;
 mod module;
+mod preferences;
 mod role_permissions;
 mod session;
 mod user_permissions;

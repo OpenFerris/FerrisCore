@@ -4,6 +4,7 @@
 //! into a single time-ordered list ([`ferris_document::ActivityStore`]); this
 //! module is only the HTTP surface and the read-permission gate.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::Json;
@@ -44,7 +45,32 @@ where
         .feed(&doctype, &name)
         .await
     {
-        Ok(feed) => Json(feed).into_response(),
+        Ok(mut feed) => {
+            // Read-only and virtual fields are computed or maintained by the
+            // framework (login counters, verified flags, derived values); they
+            // are not user edits and must not decorate the timeline. An update
+            // left with no visible field is dropped instead of presenting a
+            // mysterious "updated" event.
+            let read_only: HashSet<String> = crate::store::effective_meta(&state.pool, &doctype)
+                .await
+                .ok()
+                .flatten()
+                .map(|meta| {
+                    meta.fields
+                        .iter()
+                        .filter(|field| field.read_only || field.r#virtual)
+                        .map(|field| field.fieldname.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for entry in &mut feed {
+                entry.fields.retain(|field| !read_only.contains(field));
+            }
+            feed.retain(|entry| {
+                entry.kind != ferris_document::ActivityKind::Update || !entry.fields.is_empty()
+            });
+            Json(feed).into_response()
+        }
         Err(e) => crate::router::error_response(e),
     }
 }

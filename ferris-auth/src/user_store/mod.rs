@@ -19,8 +19,13 @@
 
 mod login_support;
 mod mfa;
+mod preferences;
 
 pub use login_support::LoginRecord;
+pub use preferences::{
+    DeskPreferences, DeskPreferencesPatch, MAX_PREFERENCES_BYTES, MAX_THEME_CHARS,
+    PreferencesObject,
+};
 
 #[cfg(test)]
 mod tests;
@@ -539,21 +544,32 @@ impl UserStore {
     ///
     /// Storage errors.
     pub async fn record_login(&self, id: &str) -> Result<()> {
-        let Some(document) = self.load(id).await? else {
-            return Ok(());
+        // Telemetry is not a document edit: writing it through the engine would
+        // append a `tab_version` row on every sign-in, turning `last_login` and
+        // `login_count` into history entries. The counter is a display
+        // statistic, so this single atomic UPDATE is both cheaper and honest:
+        // it never claims a user edited the account. The failed-login counter
+        // already uses the same path (`login_support`).
+        let table = self.user_table()?;
+        let name = self.user_column("name")?;
+        let last = self.user_column("last_login")?;
+        let count = self.user_column("login_count")?;
+        let dialect = self.db().dialect();
+        let placeholder = login_support::datetime_placeholder(dialect);
+        // Native TIMESTAMP/DATETIME columns take the space-separated form; the
+        // SQLite text column keeps the RFC 3339 spelling the rest of the row
+        // uses.
+        let now = match dialect {
+            ferris_db::Dialect::SQLite => chrono::Utc::now().to_rfc3339(),
+            _ => chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         };
-        let logins = document
-            .get("login_count")
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-            + 1;
-        let mut fields = Map::new();
-        fields.insert(
-            "last_login".to_string(),
-            Value::from(chrono::Utc::now().to_rfc3339()),
+        let sql = format!(
+            "UPDATE {table} SET {last} = {placeholder},              {count} = COALESCE({count}, 0) + 1 WHERE {name} = ?"
         );
-        fields.insert("login_count".to_string(), Value::from(logins));
-        self.patch(id, fields).await
+        self.db()
+            .execute(&Stmt::new(sql, vec![Value::from(now), Value::from(id)]))
+            .await?;
+        Ok(())
     }
 
     /// Verify credentials against the stored Argon2 hash.

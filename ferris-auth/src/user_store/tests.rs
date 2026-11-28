@@ -334,6 +334,19 @@ async fn record_login_counts_and_stamps() {
     assert_eq!(reloaded.login_count, 2);
     assert!(reloaded.last_login.is_some());
 
+    // Login telemetry is not a document edit: only the `Create` version
+    // remains. A new `tab_version` row per sign-in would show `last_login`
+    // and `login_count` as user edits in the history.
+    let versions = ferris_document::VersionManager::with_db(store.db().clone())
+        .get_versions("User", &user.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        versions.len(),
+        1,
+        "login must not append a version: {versions:?}"
+    );
+
     // Unknown users are a no-op, not an error.
     store.record_login("no-such-user").await.unwrap();
 }

@@ -55,6 +55,44 @@ pub fn user_meta() -> DoctypeMeta {
         // from any read a non-administrator performs.
         .field(FieldMeta::data("language").label("Language"))
         .field(FieldMeta::data("timezone").label("Timezone"))
+        // Per-user Desk preferences. These are ordinary, `permlevel` 0 fields
+        // (not secrets and not authorization state) so the User form can render
+        // them and the Desk can own them through `/api/auth/preferences`. The
+        // JSON columns hold opaque objects the UI defines; the server only
+        // guarantees they are objects.
+        .field(FieldMeta::tab_break("tab_preferences").label("Preferences"))
+        .field(FieldMeta::section_break("section_desk").label("Desk"))
+        .field(
+            FieldMeta::data("theme")
+                .label("Theme")
+                .max_length(64)
+                .description("Desk theme id. Empty follows the browser preference."),
+        )
+        .field(
+            FieldMeta::json("sidebar_preferences")
+                .label("Sidebar Preferences")
+                .default_value("{}"),
+        )
+        .field(
+            FieldMeta::json("mobile_preferences")
+                .label("Mobile Preferences")
+                .default_value("{}"),
+        )
+        .field(
+            FieldMeta::json("view_preferences")
+                .label("Saved View Preferences")
+                .default_value("{}"),
+        )
+        .field(
+            FieldMeta::json("search_preferences")
+                .label("Search Preferences")
+                .default_value("{}"),
+        )
+        .field(
+            FieldMeta::json("tree_preferences")
+                .label("Tree Preferences")
+                .default_value("{}"),
+        )
         .field(FieldMeta::tab_break("tab_security").label("Security"))
         .field(FieldMeta::section_break("section_credentials").label("Credentials"))
         .field(

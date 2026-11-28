@@ -32,6 +32,7 @@ pub mod oauth;
 pub mod openapi;
 pub mod panel;
 pub mod permission_admin;
+pub mod preferences;
 pub mod recovery;
 pub mod router;
 pub mod rpc;
@@ -80,6 +81,7 @@ pub use panel::{
     events, get_notification_settings, mark_notifications_read, notifications,
     put_notification_settings,
 };
+pub use preferences::{get_desk_preferences, put_desk_preferences};
 pub use recovery::{
     confirm_email_verification, confirm_password_reset, request_email_verification,
     request_password_reset,

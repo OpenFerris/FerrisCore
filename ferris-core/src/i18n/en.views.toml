@@ -764,6 +764,10 @@
 
 # User permissions (Settings -> Permissions)
 "views.userperm.title" = "User permissions"
+"views.userperm.open_new" = "New User Permission"
+"views.userperm.open_list" = "Open User Permission"
+"views.userperm.doctype_description" = "User permissions are ordinary User Permission documents. Create, edit and delete them in the DocType list; every accepted write refreshes the live rules."
+"views.userperm.admin_only" = "Only System Manager or Administrator can manage user permissions."
 "views.userperm.description" = "Narrow a user to one value of a linked DocType. The engine enforces these rules on every read and write. Requires System Manager or Administrator."
 "views.userperm.disabled" = "Only System Manager or Administrator can change user permissions. You can still see your own rules."
 "views.userperm.user_label" = "User"
@@ -907,3 +911,9 @@
 "views.versions.type.amend" = "Amended"
 "views.versions.type.delete" = "Deleted"
 "views.versions.type.restore" = "Restored"
+"views.preferences.load_failed" = "Could not load your preferences."
+"views.preferences.save_failed" = "Could not save your preferences. The change stays on this device for now."
+"views.versions.edited_by" = "Edited by"
+"views.versions.unknown_actor" = "Unknown user"
+"views.versions.changed_fields" = "{count} fields changed"
+"views.versions.tab" = "Versions"
