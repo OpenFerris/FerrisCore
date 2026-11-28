@@ -9,6 +9,7 @@ mod resource;
 mod role_permissions;
 mod routes;
 mod state;
+mod user_permissions;
 mod widget_assets;
 
 pub use error::error_response;

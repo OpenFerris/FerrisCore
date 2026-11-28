@@ -26,6 +26,9 @@ use super::resource::{
 use super::role_permissions::{
     delete_role_permission, list_role_permissions, upsert_role_permission,
 };
+use super::user_permissions::{
+    delete_user_permission, list_user_permissions, upsert_user_permission,
+};
 use super::widget_assets::{widget_script, widget_style};
 use crate::data::{bulk_update, export, import};
 use crate::module::{Module, ModuleState};
@@ -316,6 +319,16 @@ where
         .route(
             "/api/authz/role-permissions/{doctype}/{role}",
             delete(delete_role_permission),
+        )
+        // Frappe's `User Permission` manager: the rows the engine already
+        // narrows reads and writes with. A write republishes the runtime
+        // snapshot through `ferris-auth`, so the next query is enforced with
+        // the new rule.
+        .route(
+            "/api/authz/user-permissions",
+            get(list_user_permissions)
+                .post(upsert_user_permission)
+                .delete(delete_user_permission),
         )
         // Authenticated MFA self-service: enable/activate/disable.
         // These live inside `require_auth` and inside the CSRF gate.
