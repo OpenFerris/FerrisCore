@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use ferris_core::workspaces::{WorkspaceItemKind, WorkspaceItemSpec, WorkspaceSpec};
 use ferris_schema::contract::{DeskModule, DeskSidebarEntry, pretty_identifier};
 
+use crate::workspace_store::StoredWorkspace;
+
 /// Legacy/module-only rendering: group the reachable DocTypes per module.
 pub(super) fn auto_modules() -> Vec<DeskModule> {
     doctype_modules(|_| true)
@@ -44,6 +46,7 @@ pub(super) fn doctype_modules(
             module: module.clone(),
             icon: None,
             items,
+            ..Default::default()
         })
         .collect()
 }
@@ -132,7 +135,29 @@ pub(super) fn workspace_module(ws: &WorkspaceSpec) -> DeskModule {
             .filter(|item| item_reaches_something(item))
             .map(|item| workspace_item_json(item, &ws.module))
             .collect(),
+        ..Default::default()
     }
+}
+
+/// Render a stored page: the sidebar module plus the flags and blocks the page
+/// endpoints serve.
+///
+/// The links go through the same dead-link filter as [`workspace_module`], so a
+/// page does not grow a link the sidebar would have hidden merely because it was
+/// fetched by name. Blocks are data, not schema: a chart that no longer exists
+/// is still shown (its card says so) rather than silently dropped.
+pub(crate) fn workspace_module_page(page: &StoredWorkspace) -> DeskModule {
+    let mut module = workspace_module(&page.spec);
+    module.standard = page.flags.standard;
+    module.public = page.flags.public;
+    module.for_user = page.flags.for_user.clone();
+    module.sequence_id = page.flags.sequence_id;
+    module.hidden = page.flags.hidden;
+    module.parent_page = page.flags.parent_page.clone();
+    module.kind = page.flags.kind.clone();
+    module.roles = page.flags.roles.clone();
+    module.blocks = page.blocks.clone();
+    module
 }
 
 /// Render one sidebar item (recursively for groups) into the API shape. Every

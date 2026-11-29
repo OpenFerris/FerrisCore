@@ -97,6 +97,75 @@ fn paths(methods: &[String]) -> Value {
                 "responses": { "204": json!({ "description": "Deleted" }) }
             }
         },
+        "/api/resource/{doctype}/aggregate": {
+            "post": {
+                "summary": "One aggregate (count/sum/avg/min/max) over a filtered list",
+                "tags": ["resource"],
+                "parameters": [path_param("doctype")],
+                "requestBody": json_body("Document"),
+                "responses": { "200": response_with("AggregateResponse") }
+            }
+        },
+        "/api/workspaces": {
+            "get": {
+                "summary": "List the workspace pages the caller may see",
+                "tags": ["desk"],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "array",
+                                    "items": { "$ref": "#/components/schemas/WorkspacePage" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/api/workspace/{name}": {
+            "get": {
+                "summary": "Read one workspace page with its blocks",
+                "tags": ["desk"],
+                "parameters": [path_param("name")],
+                "responses": {
+                    "200": response_with("WorkspacePage"),
+                    "404": response_with("Error")
+                }
+            },
+            "put": {
+                "summary": "Save a workspace page and regenerate its content",
+                "tags": ["desk"],
+                "parameters": [path_param("name")],
+                "requestBody": json_body("WorkspacePage"),
+                "responses": {
+                    "200": response_with("WorkspacePage"),
+                    "403": response_with("Error")
+                }
+            },
+            "delete": {
+                "summary": "Delete a non-standard workspace page",
+                "tags": ["desk"],
+                "parameters": [path_param("name")],
+                "responses": {
+                    "204": json!({ "description": "Deleted" }),
+                    "400": response_with("Error")
+                }
+            }
+        },
+        "/api/workspace/{name}/reset": {
+            "post": {
+                "summary": "Reapply a standard workspace declaration in place",
+                "tags": ["desk"],
+                "parameters": [path_param("name")],
+                "responses": {
+                    "200": response_with("WorkspacePage"),
+                    "400": response_with("Error")
+                }
+            }
+        },
         "/api/method/{method}": {
             "post": {
                 "summary": "Call a registered API method",
@@ -171,6 +240,35 @@ fn paths(methods: &[String]) -> Value {
 fn schemas() -> Value {
     json!({
                 "Document": { "type": "object", "additionalProperties": true },
+                "WorkspacePage": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "properties": {
+                        "name": { "type": "string" },
+                        "label": { "type": "string" },
+                        "module": { "type": "string" },
+                        "standard": { "type": "boolean" },
+                        "public": { "type": "boolean" },
+                        "for_user": { "type": "string" },
+                        "hidden": { "type": "boolean" },
+                        "roles": { "type": "array", "items": { "type": "string" } },
+                        "items": { "type": "array", "items": { "$ref": "#/components/schemas/Document" } },
+                        "blocks": { "$ref": "#/components/schemas/Document" }
+                    }
+                },
+                "AggregateResponse": {
+                    "type": "object",
+                    "properties": {
+                        "doctype": { "type": "string" },
+                        "operation": { "type": "string" },
+                        "field": { "type": "string" },
+                        "value": { "type": "number", "nullable": true },
+                        "count": { "type": "integer", "format": "int64" },
+                        "scanned": { "type": "integer", "format": "int64" },
+                        "total": { "type": "integer", "format": "int64" },
+                        "truncated": { "type": "boolean" }
+                    }
+                },
                 "ListResponse": {
                     "type": "object",
                     "properties": {
@@ -278,6 +376,10 @@ mod tests {
         for path in [
             "/api/resource/{doctype}",
             "/api/resource/{doctype}/{name}",
+            "/api/resource/{doctype}/aggregate",
+            "/api/workspaces",
+            "/api/workspace/{name}",
+            "/api/workspace/{name}/reset",
             "/api/method/{method}",
             "/api/method/ping",
             "/api/method/demo.echo",

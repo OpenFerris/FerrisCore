@@ -201,7 +201,7 @@ impl DocStore {
             .await
     }
 
-    pub async fn create(pool: &Db, doctype: &str, data: Value) -> Result<Value> {
+    pub async fn create(pool: &Db, doctype: &str, mut data: Value) -> Result<Value> {
         validate_doctype(doctype)?;
         // M7: unlike update/delete, `create` takes the name from the request
         // body, so the client-chosen primary key goes through the same gates as
@@ -211,6 +211,17 @@ impl DocStore {
             if !name.is_empty() {
                 validate_name(name)?;
             }
+        }
+        if doctype == crate::workspace_store::WORKSPACE {
+            // A workspace's `content` is derived, never authored: rewrite it
+            // from the columns this write is about to store so the feed reads
+            // the same document the form saved.
+            let name = data
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            crate::workspace_store::prepare_write(pool, &name, &mut data).await?;
         }
         let meta = effective_meta(pool, doctype).await?;
         let naming_series = meta
@@ -227,9 +238,12 @@ impl DocStore {
         Ok(value)
     }
 
-    pub async fn update(pool: &Db, doctype: &str, name: &str, data: Value) -> Result<Value> {
+    pub async fn update(pool: &Db, doctype: &str, name: &str, mut data: Value) -> Result<Value> {
         validate_doctype(doctype)?;
         validate_name(name)?;
+        if doctype == crate::workspace_store::WORKSPACE {
+            crate::workspace_store::prepare_write(pool, name, &mut data).await?;
+        }
         let meta = effective_meta(pool, doctype).await?;
         let value = DocumentEngine::new(pool.clone())
             .update(&context(doctype, "", meta.as_ref()), name, data)
@@ -244,6 +258,12 @@ impl DocStore {
     pub async fn delete(pool: &Db, doctype: &str, name: &str) -> Result<()> {
         validate_doctype(doctype)?;
         validate_name(name)?;
+        if doctype == crate::workspace_store::WORKSPACE {
+            // A standard page is re-seeded on boot and is the app's declaration:
+            // deleting it would make it vanish until a restart, and `reset`
+            // exists for undoing an edit without removing the row.
+            crate::workspace_store::ensure_deletable(pool, name).await?;
+        }
         let meta = effective_meta(pool, doctype).await?;
         DocumentEngine::new(pool.clone())
             .delete(&context(doctype, "", meta.as_ref()), name)

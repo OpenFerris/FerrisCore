@@ -1,6 +1,7 @@
 //! Ferris API - generic REST layer over the JSON document store.
 
 pub mod activity;
+pub mod aggregate;
 pub mod api_keys;
 pub mod auth_sessions;
 pub mod authz;
@@ -47,6 +48,7 @@ pub mod themes;
 pub mod types;
 pub mod ui;
 pub mod widgets;
+pub mod workspace_pages;
 pub mod workspace_store;
 pub mod workspaces;
 
@@ -101,7 +103,10 @@ pub use themes::{
 pub use types::{ApiError, ListParams, ListResponse, Order};
 pub use ui::ui_extensions;
 pub use widgets::{script_by_name, script_by_path, stylesheet_by_name};
-pub use workspace_store::{WorkspaceSeedReport, load_workspaces, seed_workspaces};
+pub use workspace_store::{
+    StoredWorkspace, WorkspaceFlags, WorkspaceSeedReport, load_page, load_pages_for,
+    load_workspaces, load_workspaces_for, reset_workspace, seed_workspaces, visible_to,
+};
 
 #[cfg(test)]
 pub(crate) mod test_support;

@@ -156,6 +156,13 @@ where
         .route("/api/data/import/{doctype}", post(import))
         .route("/api/data/export/{doctype}", get(export))
         .route("/api/data/bulk-update/{doctype}", post(bulk_update))
+        // One number over a filtered list for the Desk's cards and charts. The
+        // static segment wins over `{name}`, and it runs on the same engine as
+        // `/api/resource/{doctype}/list`, so permissions and filters match.
+        .route(
+            "/api/resource/{doctype}/aggregate",
+            post(crate::aggregate::aggregate),
+        )
         .route("/api/single/{doctype}", get(get_single).put(save_single))
         .route("/api/doctype", post(create_doctype))
         .route(
@@ -232,6 +239,20 @@ where
         .route(
             "/api/desk-layout",
             get(crate::panel::get_desk_layout).put(crate::panel::put_desk_layout),
+        )
+        // Workspace pages: the management list, one page with its blocks, and
+        // the save/delete/reset verbs. Reads are filtered by the page flags;
+        // writes go through `DocStore` for permission and validation.
+        .route("/api/workspaces", get(crate::workspace_pages::list))
+        .route(
+            "/api/workspace/{name}",
+            get(crate::workspace_pages::get)
+                .put(crate::workspace_pages::put)
+                .delete(crate::workspace_pages::delete),
+        )
+        .route(
+            "/api/workspace/{name}/reset",
+            post(crate::workspace_pages::reset),
         )
         .route(
             "/api/dashboard-layout/{owner}/{dashboard}",
