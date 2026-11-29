@@ -901,7 +901,7 @@
 "views.report.builder.new" = "New report"
 "views.report.builder.no_filters" = "No filters: the report covers the whole DocType."
 "views.report.builder.not_executable" = "This report type is not executable in this Desk."
-"views.report.builder.not_executable_body" = "Only List and Query reports run here. Script and Custom reports need a Python runner, so this Desk will not pretend to execute them."
+"views.report.builder.not_executable_body" = "This builder runs List and Query reports. A Script report is Rhai and runs on the server from its saved definition; Custom reports are still declared, not executed."
 "views.report.builder.not_executable_short" = "Not executable"
 "views.report.builder.query_clear" = "Clear filters"
 "views.report.builder.query_export_failed" = "Could not export the query report."

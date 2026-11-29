@@ -32,7 +32,7 @@ pub fn report_meta() -> DoctypeMeta {
             .in_list_view(),
         )
         .field(FieldMeta::code("query").label("Query"))
-        .field(FieldMeta::code("script").label("Script").options("Python"))
+        .field(FieldMeta::code("script").label("Script").options("Rhai"))
         .permission(system_manager())
 }
 

@@ -901,7 +901,7 @@
 "views.report.builder.new" = "Nuevo informe"
 "views.report.builder.no_filters" = "Sin filtros: el informe cubre todo el DocType."
 "views.report.builder.not_executable" = "Este tipo de informe no se puede ejecutar en este Desk."
-"views.report.builder.not_executable_body" = "Aquí solo se ejecutan los informes de lista y de consulta. Los de script y los personalizados necesitan un ejecutor de Python, así que este Desk no fingirá ejecutarlos."
+"views.report.builder.not_executable_body" = "Este constructor ejecuta informes de lista y de consulta. Un informe de script es Rhai y se ejecuta en el servidor desde su definición guardada; los personalizados siguen declarados, no ejecutados."
 "views.report.builder.not_executable_short" = "No ejecutable"
 "views.report.builder.query_clear" = "Limpiar filtros"
 "views.report.builder.query_export_failed" = "No se pudo exportar el informe de consulta."
