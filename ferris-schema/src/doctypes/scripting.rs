@@ -32,7 +32,10 @@ pub fn client_script_meta() -> DoctypeMeta {
                 .default_value("1")
                 .in_list_view(),
         )
-        .field(FieldMeta::code("script").label("Script").options("JS"))
+        .field(FieldMeta::code("script")
+            .label("Script")
+            .options("JS")
+            .description("JavaScript source the browser loads; no build step."))
         .permission(system_manager())
 }
 
@@ -77,6 +80,9 @@ pub fn server_script_meta() -> DoctypeMeta {
                 .label("Enabled")
                 .default_value("1"),
         )
-        .field(FieldMeta::code("script").label("Script").options("Rhai"))
+        .field(FieldMeta::code("script")
+            .label("Script")
+            .options("Rhai")
+            .description("Rhai source. Strings use double quotes; no network, files or database."))
         .permission(system_manager())
 }

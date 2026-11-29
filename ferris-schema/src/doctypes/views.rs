@@ -32,7 +32,10 @@ pub fn report_meta() -> DoctypeMeta {
             .in_list_view(),
         )
         .field(FieldMeta::code("query").label("Query"))
-        .field(FieldMeta::code("script").label("Script").options("Rhai"))
+        .field(FieldMeta::code("script")
+                .label("Script")
+                .options("Rhai")
+                .description("Rhai source. For a Script Report, return #{ columns, rows } or an array of maps; query(sql) is read-only."))
         .permission(system_manager())
 }
 
