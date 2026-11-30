@@ -66,7 +66,12 @@ pub async fn principal_from_extensions(extensions: &axum::http::Extensions) -> O
     let auth = extensions.get::<AuthSession<Backend>>()?;
     let session = extensions.get::<Session>()?;
     if !session_is_live(session).await {
-        let _ = session.flush().await;
+        // An anonymous request has a `Session` extension with no id yet.
+        // Flushing it would only make tower-sessions warn ("called delete with
+        // no session id") on every unauthenticated poll.
+        if session.id().is_some() {
+            let _ = session.flush().await;
+        }
         return None;
     }
     Some(auth.user().await?.into_user())
