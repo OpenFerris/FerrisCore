@@ -17,6 +17,7 @@ pub use error::error_response;
 pub use locale::RequestLocale;
 pub use routes::{api_router_with_app_state, api_router_with_modules};
 pub use state::ApiState;
+pub use versions::{FieldDiff, RestoreResult, VersionEntry, VersionHistory, history, restore_at};
 
 #[cfg(test)]
 mod tests;

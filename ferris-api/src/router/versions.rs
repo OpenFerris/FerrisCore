@@ -175,8 +175,18 @@ where
     }
 }
 
+/// The version history of one document, newest first.
+///
+/// Public so the framework base method `data.versions` can reuse the exact
+/// HTTP projection (read gate, field-level redaction and the write affordance)
+/// instead of maintaining a second serializer.
+///
+/// # Errors
+///
+/// Returns the engine's authorization error when the caller cannot read the
+/// document, and the shared `404` when the document or its DocType is missing.
 #[allow(clippy::result_large_err)] // `ferris_core::Error` is the shared taxonomy
-async fn history(pool: &Db, doctype: &str, name: &str) -> Result<VersionHistory> {
+pub async fn history(pool: &Db, doctype: &str, name: &str) -> Result<VersionHistory> {
     validate_doctype(doctype)?;
     validate_name(name)?;
     ensure_readable(pool, doctype, name).await?;
@@ -201,8 +211,24 @@ async fn history(pool: &Db, doctype: &str, name: &str) -> Result<VersionHistory>
     })
 }
 
+/// Apply an old snapshot through the engine, recording a new version.
+///
+/// Public so the framework base method `data.restore` can reuse the exact
+/// HTTP restore path (write gate, snapshot filtering and the engine's own
+/// update) instead of maintaining a second version writer.
+///
+/// # Errors
+///
+/// Returns the engine's authorization error when the caller cannot write the
+/// document, a validation error when the version does not exist, and the
+/// shared `404` when the document or its DocType is missing.
 #[allow(clippy::result_large_err)] // `ferris_core::Error` is the shared taxonomy
-async fn restore_at(pool: &Db, doctype: &str, name: &str, version: u32) -> Result<RestoreResult> {
+pub async fn restore_at(
+    pool: &Db,
+    doctype: &str,
+    name: &str,
+    version: u32,
+) -> Result<RestoreResult> {
     validate_doctype(doctype)?;
     validate_name(name)?;
     let meta = require_meta(pool, doctype).await?;

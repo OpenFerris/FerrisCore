@@ -53,7 +53,7 @@ pub mod workspace_pages;
 pub mod workspace_store;
 pub mod workspaces;
 
-pub use activity::activity;
+pub use activity::{activity, feed as activity_feed};
 pub use api_keys::{create_api_key, delete_api_key, list_api_keys};
 pub use auth_sessions::{change_password, delete_session, list_sessions};
 pub use authz::{PolicyInstall, PolicySource, install_policies, install_policies_from_path};
