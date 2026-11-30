@@ -146,7 +146,7 @@ pub(super) fn workspace_module(ws: &WorkspaceSpec) -> DeskModule {
 /// page does not grow a link the sidebar would have hidden merely because it was
 /// fetched by name. Blocks are data, not schema: a chart that no longer exists
 /// is still shown (its card says so) rather than silently dropped.
-pub(crate) fn workspace_module_page(page: &StoredWorkspace) -> DeskModule {
+pub fn workspace_module_page(page: &StoredWorkspace) -> DeskModule {
     let mut module = workspace_module(&page.spec);
     module.standard = page.flags.standard;
     module.public = page.flags.public;

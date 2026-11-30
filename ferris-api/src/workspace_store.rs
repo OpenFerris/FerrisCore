@@ -83,6 +83,9 @@ pub struct WorkspaceFlags {
     pub owner: String,
     /// Roles allowed to see the page (`Has Role` child rows).
     pub roles: Vec<String>,
+    /// The module the page belongs to (`Workspace.module`); checked against
+    /// `User.allow_modules`.
+    pub module: String,
 }
 
 /// One stored `Workspace` page: its declaration, its access flags and every
@@ -152,6 +155,17 @@ pub fn visible_to(flags: &WorkspaceFlags, viewer: Option<&User>) -> bool {
     };
     if is_admin(user) {
         return true;
+    }
+    // `User.allow_modules` is a visibility whitelist, not a grant: when it is
+    // non-empty a page whose module is outside it is removed from every feed
+    // (`/api/modules`, `/api/workspaces`, `/api/workspace/{name}`). An empty
+    // list keeps the historical "every module" behaviour.
+    let allow_modules = user.allow_modules();
+    if !allow_modules.is_empty()
+        && !flags.module.is_empty()
+        && !allow_modules.iter().any(|module| module == &flags.module)
+    {
+        return false;
     }
     if let Some(for_user) = flags.for_user.as_deref() {
         return !for_user.is_empty() && for_user == user.id;
@@ -798,6 +812,7 @@ fn flags_of(doc: &Value) -> WorkspaceFlags {
         kind: string(doc, "type").unwrap_or_else(|| "Workspace".to_string()),
         owner: string(doc, "owner").unwrap_or_default(),
         roles: role_rows(doc),
+        module: string(doc, "module").unwrap_or_default(),
     }
 }
 
@@ -1155,6 +1170,43 @@ mod tests {
             ..Default::default()
         });
         ferris_schema::register_doctype(roles);
+    }
+
+    /// C7: `User.allow_modules` hides a workspace whose module is outside the
+    /// whitelist, while an empty list keeps every module visible and an
+    /// administrator is never narrowed.
+    #[test]
+    fn allow_modules_is_a_visibility_whitelist() {
+        let flags = WorkspaceFlags {
+            public: true,
+            module: "Sales".into(),
+            ..WorkspaceFlags::default()
+        };
+        let mut user = ferris_auth::User::system_user("ana@local".into(), "Ana".into());
+        user.roles = vec!["Desk User".into()];
+        assert!(visible_to(&flags, Some(&user)), "empty list means all");
+
+        user.metadata.insert(
+            "allow_modules".into(),
+            Value::Array(vec![Value::from("Accounts"), Value::from("HR")]),
+        );
+        assert!(!visible_to(&flags, Some(&user)));
+
+        user.metadata.insert(
+            "allow_modules".into(),
+            Value::Array(vec![Value::from("Sales")]),
+        );
+        assert!(visible_to(&flags, Some(&user)));
+
+        user.metadata.insert(
+            "allow_modules".into(),
+            Value::Array(vec![Value::from("HR")]),
+        );
+        user.roles.push("System Manager".into());
+        assert!(
+            visible_to(&flags, Some(&user)),
+            "an administrator keeps the framework-wide view"
+        );
     }
 
     fn sample() -> WorkspaceSpec {

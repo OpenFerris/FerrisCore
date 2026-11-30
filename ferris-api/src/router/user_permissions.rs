@@ -35,7 +35,7 @@ use axum::{
 use ferris_auth::UserStore;
 use ferris_auth::middleware::AuthenticatedUser;
 use ferris_auth::user_permission::{UserPermissionStore, refresh, validate_rule_values};
-use ferris_core::permissions::UserPermissionRule;
+use ferris_core::permissions::{Permission, Resource, UserPermissionRule, check_permission};
 use ferris_core::{DocumentError, Error, SchemaError, ValidationError};
 use serde::{Deserialize, Serialize};
 
@@ -149,13 +149,29 @@ fn unregistered_doctype(doctype: &str, field: &str) -> Option<Response> {
     ))))
 }
 
+/// Whether the caller may read and write `User Permission` rows.
+///
+/// `System Manager`/`Administrator` keep the historical blanket right; a role
+/// that holds `DocPerm.set_user_permissions` on the `User Permission` DocType
+/// is delegated the same operation without gaining the role matrix. The check
+/// runs through the same engine every document write uses, so the server is
+/// still the authority and an operator can revoke the delegation.
+fn may_manage_user_permissions(user: &AuthenticatedUser) -> bool {
+    is_permissions_admin(user)
+        || check_permission(
+            &user.0,
+            &Resource::new("User Permission", "*"),
+            Permission::SetUserPermissions,
+        )
+}
+
 /// The stored rules, filtered by the query. Admin scope is checked first.
 pub(super) async fn list_user_permissions(
     State(state): State<Arc<ApiState>>,
     user: AuthenticatedUser,
     Query(query): Query<UserPermissionQuery>,
 ) -> Response {
-    let admin = is_permissions_admin(&user);
+    let admin = may_manage_user_permissions(&user);
     let requested = query
         .user
         .as_deref()
@@ -205,7 +221,7 @@ pub(super) async fn upsert_user_permission(
     user: AuthenticatedUser,
     Json(body): Json<UserPermissionBody>,
 ) -> Response {
-    if !is_permissions_admin(&user) {
+    if !may_manage_user_permissions(&user) {
         return permissions_forbidden("manage user permissions");
     }
 
@@ -311,7 +327,7 @@ pub(super) async fn delete_user_permission(
     user: AuthenticatedUser,
     Query(query): Query<UserPermissionDeleteQuery>,
 ) -> Response {
-    if !is_permissions_admin(&user) {
+    if !may_manage_user_permissions(&user) {
         return permissions_forbidden("manage user permissions");
     }
     let Some(target_user) = query
@@ -359,6 +375,46 @@ mod tests {
 
     /// The view is the store's rule minus the resolved descendants, and keeps
     /// the natural key (`user`, `allow`, `for_value`) intact.
+    /// C2: a role holding `set_user_permissions` on `User Permission` may
+    /// manage the rows, while a plain role may not.
+    #[test]
+    fn the_set_user_permissions_flag_delegates_the_admin_surface() {
+        use ferris_auth::User;
+        use ferris_auth::middleware::AuthenticatedUser;
+        use ferris_core::permissions::{
+            Permission, PermissionEngine, Policy, PolicyStatement, Principal, Resource,
+            set_global_engine,
+        };
+
+        static SERIALISE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = SERIALISE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = ferris_core::permissions::global_engine_ref()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut engine = PermissionEngine::default();
+        engine.add_policy(Policy::new(vec![PolicyStatement::allow(
+            vec![Principal::role("User Admin")],
+            vec![Permission::SetUserPermissions],
+            vec![Resource::new("User Permission", "*")],
+        )]));
+        set_global_engine(engine);
+
+        let mut user = User::system_user("ua@local".into(), "UA".into());
+        user.roles = vec!["User Admin".into()];
+        assert!(super::may_manage_user_permissions(&AuthenticatedUser(
+            user.clone()
+        )));
+        user.roles = vec!["Reader".into()];
+        assert!(!super::may_manage_user_permissions(&AuthenticatedUser(
+            user
+        )));
+
+        set_global_engine(previous);
+    }
+
     #[test]
     fn the_view_keeps_the_stored_key_and_flags() {
         let rule = UserPermissionRule::new("u1", "Customer", "CUST-A")

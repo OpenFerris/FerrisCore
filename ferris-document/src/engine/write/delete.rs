@@ -85,7 +85,13 @@ impl DocumentEngine {
         {
             Ok(mut existing) => {
                 tx.commit().await?;
+                // Both post-delete points observe the committed removal:
+                // `OnTrash` is the historical Ferris name and `AfterDelete` is
+                // Frappe's `after_delete`. Running them here (not inside the
+                // transaction) matches the row's committed state, and a hook
+                // that re-enters the engine cannot resurrect an uncommitted row.
                 run_hooks(ctx, name, &mut existing, false, HookPoint::OnTrash).await?;
+                run_hooks(ctx, name, &mut existing, false, HookPoint::AfterDelete).await?;
                 Ok(())
             }
             Err(e) => {
@@ -98,7 +104,9 @@ impl DocumentEngine {
 
     /// [`Self::delete`] through an explicit [`WriteSink`] (`apply`'s open
     /// transaction, or the pool). Returns the deleted document so the caller
-    /// can run the `OnTrash` hook after the transaction commits.
+    /// can run the `OnTrash`/`AfterDelete` hooks after the transaction commits;
+    /// the batch path does exactly that, so a `data.apply-ops` delete is not
+    /// silent.
     pub(super) async fn delete_via(
         &self,
         sink: &mut WriteSink<'_>,

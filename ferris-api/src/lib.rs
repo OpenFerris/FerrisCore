@@ -32,6 +32,7 @@ pub mod notify;
 pub mod oauth;
 pub mod openapi;
 pub mod panel;
+pub mod password_policy;
 pub mod permission_admin;
 pub mod preferences;
 pub mod recovery;

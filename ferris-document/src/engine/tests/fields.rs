@@ -109,6 +109,101 @@ async fn a_virtual_field_is_computed_on_read_and_read_only_on_write() {
     );
 }
 
+/// A context-aware provider records which `(doctype, field)` it answered, which
+/// is the seam a WASM host uses to route a declaration to one guest instance.
+#[derive(Default)]
+struct ContextProbe {
+    seen: std::sync::Mutex<Option<(String, String)>>,
+}
+
+impl crate::VirtualFieldContextProvider for ContextProbe {
+    fn compute(
+        &self,
+        ctx: &EngineContext<'_>,
+        field: &str,
+        _document: &Value,
+    ) -> ferris_core::Result<Value> {
+        *self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((ctx.doctype.clone(), field.to_string()));
+        Ok(Value::from(format!("{}.{field}", ctx.doctype)))
+    }
+}
+
+fn context_meta(doctype: &str, fieldname: &str) -> DoctypeMeta {
+    DoctypeMeta {
+        name: doctype.to_string(),
+        fields: vec![
+            field("first", "Data", 0),
+            ferris_schema::FieldMeta {
+                fieldname: fieldname.to_string(),
+                fieldtype: "Data".to_string(),
+                r#virtual: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }
+}
+
+/// The context-aware registry receives the `DocType`, the field name and the
+/// reading context, and the original `fn` form keeps working through the same
+/// registry.
+#[tokio::test]
+async fn a_context_provider_receives_the_doctype_and_field() {
+    let probe = std::sync::Arc::new(ContextProbe::default());
+    crate::register_virtual_field_with_context("PersonCtx", "ctx_value", probe.clone());
+    let engine = engine().await;
+    let meta = context_meta("PersonCtx", "ctx_value");
+    let ctx = EngineContext::new("PersonCtx", "")
+        .with_meta(&meta)
+        .allow_anonymous(true);
+
+    let created = engine
+        .create(&ctx, ferris_core::value!({ "first": "Ada" }))
+        .await
+        .expect("create");
+    assert_eq!(
+        created.get("ctx_value").and_then(Value::as_str),
+        Some("PersonCtx.ctx_value")
+    );
+    assert_eq!(
+        probe
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+        Some(("PersonCtx".to_string(), "ctx_value".to_string())),
+        "the provider is bound to the declared pair"
+    );
+}
+
+/// A declared virtual field with no registered provider is a typed error, not
+/// an empty value.
+#[tokio::test]
+async fn a_virtual_field_without_a_provider_is_typed() {
+    let engine = engine().await;
+    let meta = context_meta("PersonCtxMissing", "nobody");
+    let ctx = EngineContext::new("PersonCtxMissing", "")
+        .with_meta(&meta)
+        .allow_anonymous(true);
+
+    let error = engine
+        .create(&ctx, ferris_core::value!({ "first": "Ada" }))
+        .await
+        .expect_err("the field has no provider");
+    assert!(
+        matches!(
+            error,
+            Error::Document(DocumentError::VirtualFieldProviderMissing { ref doctype, ref field })
+                if doctype == "PersonCtxMissing" && field == "nobody"
+        ),
+        "unexpected error: {error:?}"
+    );
+}
+
 #[tokio::test]
 async fn field_permissions_hide_admin_fields_and_mask_passwords() {
     install_test_hasher();

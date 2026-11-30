@@ -16,6 +16,5 @@ pub use layout::{
     build_layout, layout_from, layout_from_pages, load_layout, load_layout_for,
     load_layout_localized, load_layout_localized_for, localize_layout, modules,
 };
-pub(crate) use modules::workspace_module_page;
-pub use modules::workspace_warnings;
-pub use search::{SearchQuery, search};
+pub use modules::{workspace_module_page, workspace_warnings};
+pub use search::{SearchQuery, run_search, search};

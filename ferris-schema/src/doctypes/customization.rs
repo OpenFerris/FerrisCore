@@ -41,6 +41,10 @@ pub fn custom_field_meta() -> DoctypeMeta {
         .field(FieldMeta::data("fieldtype").label("Field Type"))
         .field(FieldMeta::text("options").label("Options"))
         .field(FieldMeta::text("default").label("Default"))
+        .field(FieldMeta::data("insert_after").label("Insert After"))
+        .field(FieldMeta::check("reqd").label("Mandatory"))
+        .field(FieldMeta::check("hidden").label("Hidden"))
+        .field(FieldMeta::check("read_only").label("Read Only"))
         .field(FieldMeta::check("in_list_view").label("In List View"))
         .field(FieldMeta::check("in_standard_filter").label("In Standard Filter"))
         .field(

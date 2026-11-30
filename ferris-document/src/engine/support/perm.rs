@@ -51,7 +51,7 @@ fn field_mask_allowed(ctx: &EngineContext<'_>, field: &FieldMeta) -> bool {
     let Some(user) = ctx.user.as_ref() else {
         return false;
     };
-    if user.has_role(ferris_core::permissions::SYSTEM_MANAGER_ROLE) {
+    if ferris_core::permissions::is_superuser(user) {
         return true;
     }
     meta.permissions.iter().any(|rule| {
@@ -259,7 +259,7 @@ fn user_permission_groups<'a>(
 /// other engine decision takes.
 fn acting_user_permissions(ctx: &EngineContext<'_>) -> Option<UserPermissionRules> {
     let user = ctx.user.as_ref()?;
-    if user.has_role(ferris_core::permissions::SYSTEM_MANAGER_ROLE) {
+    if ferris_core::permissions::is_superuser(user) {
         return None;
     }
     let rules = user_permissions_for(&user.id);

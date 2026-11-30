@@ -22,8 +22,7 @@
 use ferris_core::Result;
 use ferris_core::Value;
 use ferris_core::permissions::{
-    Decision, OWNER_CONDITION, Permission, SYSTEM_MANAGER_ROLE, caller_principals,
-    global_engine_ref,
+    Decision, OWNER_CONDITION, Permission, caller_principals, global_engine_ref,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
@@ -117,10 +116,15 @@ impl DocumentEngine {
                 super::support::check_permission(ctx, name, trusted_owner, action)
             }
             RoleDecision::NoOpinion => {
-                if let Some(permission) = share_permission_for(action)
-                    && self.share_allows(ctx, name, permission).await?
-                {
-                    return Ok(());
+                if let Some(permission) = share_permission_for(action) {
+                    // A share table that was never created means "no shares",
+                    // not a storage fault. A Virtual DocType reaches this path
+                    // without opening a document table first (audit A9), so the
+                    // runtime tables are materialised here instead.
+                    self.ensure_runtime_tables().await?;
+                    if self.share_allows(ctx, name, permission).await? {
+                        return Ok(());
+                    }
                 }
                 // Neither path allowed it. Re-run the role check to produce its
                 // typed error, so the message the caller sees is the one the
@@ -209,7 +213,12 @@ const fn share_permission_for(action: Permission) -> Option<SharePermission> {
             Some(SharePermission::Write)
         }
         Permission::Share | Permission::Manage => Some(SharePermission::Share),
-        Permission::Submit | Permission::Cancel | Permission::Delete => None,
+        // A share delegates document access, never the right to manage the
+        // site's `User Permission` rows.
+        Permission::Submit
+        | Permission::Cancel
+        | Permission::Delete
+        | Permission::SetUserPermissions => None,
     }
 }
 
@@ -251,7 +260,7 @@ fn role_decision(
             RoleDecision::Deny
         };
     };
-    if user.has_role(SYSTEM_MANAGER_ROLE) {
+    if ferris_core::permissions::is_superuser(user) {
         return RoleDecision::Allow;
     }
     let resource = ferris_core::permissions::Resource::new(&ctx.doctype, name)

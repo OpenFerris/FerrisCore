@@ -113,6 +113,7 @@ fn test_registry() {
         sort_order: None,
         image_field: None,
         title_field: None,
+        show_title_field_in_link: true,
         subject_field: None,
         sender_field: None,
         recipient_field: None,

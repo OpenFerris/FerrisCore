@@ -8,6 +8,12 @@ use super::permissions::{DynCustomPermission, DynPermissionRule};
 use super::relations::{DynDocAction, DynDocLink};
 use super::view::{CollectionView, DashboardView, DocView};
 
+/// A payload emitted before `show_title_field_in_link` existed keeps the
+/// historical behaviour: a `Link` shows the destination's `title_field`.
+const fn default_show_title_field_in_link() -> bool {
+    true
+}
+
 /// Metadata of one DocType, as served by `GET /api/doctype/meta/{doctype}`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DynMeta {
@@ -19,6 +25,11 @@ pub struct DynMeta {
     #[serde(default)]
     pub label: Option<String>,
     pub title_field: Option<String>,
+    /// Frappe's `show_title_field_in_link`: whether a `Link` to this doctype
+    /// shows `title_field` (true) or the document's `name` (false). Read it
+    /// through [`DynMeta::link_label_field`], not by hand.
+    #[serde(default = "default_show_title_field_in_link")]
+    pub show_title_field_in_link: bool,
     pub search_fields: Vec<String>,
     pub date_field: Option<String>,
     /// The doctype's declared naming series (`TASK-.#####`), empty when it
@@ -223,6 +234,19 @@ impl DynMeta {
     #[must_use]
     pub fn naming(&self) -> NamingType {
         NamingType::resolve(self.naming_type, &self.naming_series)
+    }
+
+    /// The field a `Link` to this doctype must display.
+    ///
+    /// One fallback for every consumer: `title_field` while
+    /// `show_title_field_in_link` is on, `name` otherwise (or when no title is
+    /// declared). The Link picker uses this instead of assuming `title_field`.
+    #[must_use]
+    pub fn link_label_field(&self) -> &str {
+        self.title_field
+            .as_deref()
+            .filter(|field| self.show_title_field_in_link && !field.is_empty())
+            .unwrap_or("name")
     }
 
     /// Whether a caller holding `roles` should be **offered** a "create"

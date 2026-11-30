@@ -66,6 +66,7 @@ fn collect_registry_rules(source: &PolicySource) -> (Vec<(String, DocTypeRules)>
                 caps: DocTypeCaps {
                     submittable: meta.is_submittable,
                     allow_import: meta.allow_import,
+                    allow_export: meta.allow_export,
                 },
             },
         ));
@@ -95,6 +96,7 @@ fn caps_for(doctype: &str) -> DocTypeCaps {
     ferris_schema::get_doctype(doctype).map_or_else(DocTypeCaps::default, |meta| DocTypeCaps {
         submittable: meta.is_submittable,
         allow_import: meta.allow_import,
+        allow_export: meta.allow_export,
     })
 }
 

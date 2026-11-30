@@ -16,6 +16,10 @@ pub(crate) fn register_probe() {
     ferris_schema::register_doctype(DoctypeMeta {
         name: "Probe".to_string(),
         module: "test".to_string(),
+        // The access tests drive submit/cancel/amend on `Probe`; a doctype
+        // without the lifecycle is refused by the engine before the permission
+        // gate they are asserting on.
+        is_submittable: true,
         fields: vec![
             FieldMeta::data("title"),
             FieldMeta {

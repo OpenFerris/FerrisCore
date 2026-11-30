@@ -39,6 +39,13 @@ pub(super) struct RolePermQuery {
     doctype: Option<String>,
 }
 
+/// `?permlevel=` on the delete route. Absent keeps the historical
+/// "every level for this role" behaviour.
+#[derive(serde::Deserialize)]
+pub(super) struct DeleteRolePermQuery {
+    permlevel: Option<u8>,
+}
+
 pub(super) async fn list_role_permissions(
     State(state): State<Arc<ApiState>>,
     user: AuthenticatedUser,
@@ -102,6 +109,7 @@ pub(super) async fn delete_role_permission(
     State(state): State<Arc<ApiState>>,
     user: AuthenticatedUser,
     Path((doctype, role)): Path<(String, String)>,
+    Query(query): Query<DeleteRolePermQuery>,
 ) -> Response {
     if !is_permissions_admin(&user) {
         return permissions_forbidden();
@@ -110,7 +118,11 @@ pub(super) async fn delete_role_permission(
     if let Err(e) = store.init().await {
         return error_response(e);
     }
-    if let Err(e) = store.delete(&doctype, &role).await {
+    let removed = match query.permlevel {
+        Some(permlevel) => store.delete_level(&doctype, &role, permlevel).await,
+        None => store.delete(&doctype, &role).await,
+    };
+    if let Err(e) = removed {
         return error_response(e);
     }
     match crate::authz::install_policies_with_role_permissions(

@@ -165,6 +165,10 @@ pub(in crate::engine) fn validate(meta: Option<&DoctypeMeta>, value: &Value) -> 
         let field_value = value.get(&field.fieldname).cloned().unwrap_or(Value::Null);
         crate::validation::validate_field(&field.fieldname, &field_value, field)?;
     }
+    // The conditional half of `required`: a direct REST/WASM write must obey
+    // the same `mandatory_depends_on` the form paints. `depends_on` stays a
+    // visibility rule and is deliberately not consulted here.
+    crate::validation::validate_mandatory_conditions(meta, value)?;
     Ok(())
 }
 

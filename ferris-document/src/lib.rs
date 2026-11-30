@@ -33,8 +33,9 @@ pub use document::{ChildDocument, Document, DocumentExt};
 pub use engagement::{CommentStore, DocComment, EngagementPage, LikeState, LikeStore};
 pub use engine::{
     ApplyKind, ApplyOp, DocumentEngine, EngineContext, ListQuery, SYSTEM_FIELDS,
-    VirtualDoctypeProvider, VirtualFieldProvider, register_virtual_doctype, register_virtual_field,
-    table_name,
+    VirtualDoctypeProvider, VirtualFieldContextProvider, VirtualFieldProvider,
+    register_virtual_doctype, register_virtual_field, register_virtual_field_with_context,
+    table_name, user_permission_allows_document,
 };
 pub use ferris_core::DocStatus;
 pub use filters::{FilterOp, ListFilter, parse_list_filters};

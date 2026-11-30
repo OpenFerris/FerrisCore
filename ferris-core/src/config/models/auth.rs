@@ -12,6 +12,10 @@ pub struct AuthConfig {
     pub password_require_lowercase: bool,
     pub password_require_numbers: bool,
     pub password_require_symbols: bool,
+    /// Minimum strength score (0–4) for a human-chosen password. `0` disables
+    /// the heuristic and keeps the composition-only policy.
+    #[serde(default)]
+    pub password_min_score: u8,
     pub max_login_attempts: u32,
     pub lockout_duration_minutes: u64,
     pub mfa_issuer: String,
@@ -57,6 +61,7 @@ impl fmt::Debug for AuthConfig {
             )
             .field("password_require_numbers", &self.password_require_numbers)
             .field("password_require_symbols", &self.password_require_symbols)
+            .field("password_min_score", &self.password_min_score)
             .field("max_login_attempts", &self.max_login_attempts)
             .field("lockout_duration_minutes", &self.lockout_duration_minutes)
             .field("mfa_issuer", &self.mfa_issuer)

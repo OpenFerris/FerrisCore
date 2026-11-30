@@ -21,6 +21,11 @@ pub mod contract;
 /// compiled, because the Desk normalizes persisted fieldtypes through it too.
 pub mod fieldtype;
 
+/// The pure conditional-expression language shared by the Desk (fail-open) and
+/// the document engine (fail-closed). No database, no `ferris-core`: the wasm32
+/// Desk build compiles it exactly like the native server.
+pub mod rules;
+
 #[cfg(feature = "native")]
 pub mod builders;
 #[cfg(feature = "native")]

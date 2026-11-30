@@ -67,7 +67,12 @@ async fn an_invitation_creates_a_login_capable_user_exactly_once() {
         .expect("the token is live");
     assert_eq!(user.email, "invitee@local");
     assert_eq!(user.full_name, "Ada Lovelace");
-    assert_eq!(user.roles, roles);
+    assert!(user.roles.iter().any(|role| role == "User"));
+    assert!(
+        user.roles.iter().any(|role| role == "Desk User"),
+        "a SystemUser receives the automatic Desk User role: {:?}",
+        user.roles
+    );
     assert!(
         store
             .users()

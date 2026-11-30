@@ -62,9 +62,195 @@ async fn test_crud_with_naming_and_docstatus() {
     assert!(engine.get(&ctx, &name).await.is_err());
 }
 
-/// DOC4: a docstatus transition is a save, so it must stamp `modified` /
-/// `modified_by` from the session — `set_docstatus` used to write the stale read
-/// back verbatim, leaving `modified` at the value the *previous* save set.
+/// The exact lifecycle order across insert, update, submit, cancel and delete.
+///
+/// Pins the B2 contract: `BeforeInsert` runs **before** schema validation,
+/// `Validate` after it; a submit is a save and therefore validates and emits
+/// `OnUpdate`/`OnChange`; a cancel emits `OnChange`; a delete emits `OnTrash`
+/// and then `AfterDelete`. A create deliberately does **not** emit `OnChange`
+/// (documented divergence: there is no previous state to diff).
+#[tokio::test]
+async fn lifecycle_points_run_in_the_documented_order() {
+    use std::sync::{Arc, Mutex};
+
+    const DOCTYPE: &str = "B2LifecycleProbe";
+    let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let points = [
+        HookPoint::BeforeNaming,
+        HookPoint::BeforeValidate,
+        HookPoint::BeforeInsert,
+        HookPoint::Validate,
+        HookPoint::AfterInsert,
+        HookPoint::OnUpdate,
+        HookPoint::BeforeSave,
+        HookPoint::AfterSave,
+        HookPoint::BeforeSubmit,
+        HookPoint::OnSubmit,
+        HookPoint::BeforeCancel,
+        HookPoint::OnCancel,
+        HookPoint::OnChange,
+        HookPoint::BeforeDelete,
+        HookPoint::OnTrash,
+        HookPoint::AfterDelete,
+    ];
+    for point in points {
+        let log = Arc::clone(&log);
+        let event = point.as_str().to_string();
+        HookRegistry::replace_global(
+            &format!("b2-lifecycle-{event}"),
+            DOCTYPE.to_string(),
+            point,
+            Box::new(move |_ctx: &mut HookContext, _doc: &mut dyn DocumentHook| {
+                let log = Arc::clone(&log);
+                let event = event.clone();
+                Box::pin(async move {
+                    log.lock().unwrap().push(event);
+                    Ok(())
+                })
+            }),
+            0,
+            None,
+        );
+    }
+
+    ferris_schema::register_doctype(DoctypeMeta {
+        name: DOCTYPE.to_string(),
+        is_submittable: true,
+        fields: vec![ferris_schema::FieldMeta::data("title")],
+        ..Default::default()
+    });
+
+    let engine = engine().await;
+    let ctx = EngineContext::new(DOCTYPE, "B2L-.#####").allow_anonymous(true);
+
+    let take = |log: &Arc<Mutex<Vec<String>>>| std::mem::take(&mut *log.lock().unwrap());
+
+    let created = engine
+        .create(&ctx, ferris_core::value!({ "title": "draft" }))
+        .await
+        .unwrap();
+    let name = created
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        take(&log),
+        [
+            "before_naming",
+            "before_validate",
+            "before_insert",
+            "validate",
+            "after_insert",
+            "on_update",
+        ],
+        "insert: BeforeInsert before schema validation, OnChange not emitted"
+    );
+
+    engine
+        .update(&ctx, &name, ferris_core::value!({ "title": "edited" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        take(&log),
+        [
+            "before_validate",
+            "validate",
+            "before_save",
+            "after_save",
+            "on_update",
+            "on_change",
+        ]
+    );
+
+    engine
+        .set_docstatus(&ctx, &name, DocStatus::Submitted)
+        .await
+        .unwrap();
+    assert_eq!(
+        take(&log),
+        [
+            "before_validate",
+            "validate",
+            "before_submit",
+            "on_submit",
+            "on_update",
+            "on_change",
+        ],
+        "submit revalidates and emits the update/change points"
+    );
+
+    engine
+        .set_docstatus(&ctx, &name, DocStatus::Cancelled)
+        .await
+        .unwrap();
+    assert_eq!(take(&log), ["before_cancel", "on_cancel", "on_change"]);
+
+    engine.delete(&ctx, &name).await.unwrap();
+    assert_eq!(take(&log), ["before_delete", "on_trash", "after_delete"]);
+}
+
+/// `data.apply-ops` (and any other batch caller) must run the post-delete
+/// points too. The delete used to call `delete_via` and skip `OnTrash`
+/// entirely, so a batched delete was silent while a single one was not.
+#[tokio::test]
+async fn a_batched_delete_emits_on_trash_and_after_delete() {
+    use std::sync::{Arc, Mutex};
+
+    const DOCTYPE: &str = "B2BatchDeleteProbe";
+    let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    for point in [HookPoint::OnTrash, HookPoint::AfterDelete] {
+        let log = Arc::clone(&log);
+        let event = point.as_str().to_string();
+        HookRegistry::replace_global(
+            &format!("b2-batch-delete-{event}"),
+            DOCTYPE.to_string(),
+            point,
+            Box::new(move |_ctx: &mut HookContext, _doc: &mut dyn DocumentHook| {
+                let log = Arc::clone(&log);
+                let event = event.clone();
+                Box::pin(async move {
+                    log.lock().unwrap().push(event);
+                    Ok(())
+                })
+            }),
+            0,
+            None,
+        );
+    }
+    ferris_schema::register_doctype(DoctypeMeta {
+        name: DOCTYPE.to_string(),
+        fields: vec![ferris_schema::FieldMeta::data("title")],
+        ..Default::default()
+    });
+
+    let engine = engine().await;
+    let ctx = EngineContext::new(DOCTYPE, "B2BD-.#####").allow_anonymous(true);
+    let name = engine
+        .create(&ctx, ferris_core::value!({ "title": "bye" }))
+        .await
+        .unwrap()
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+
+    engine
+        .apply(vec![ApplyOp {
+            ctx: EngineContext::new(DOCTYPE, "B2BD-.#####").allow_anonymous(true),
+            op: ApplyKind::Delete { name },
+        }])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["on_trash".to_string(), "after_delete".to_string()],
+        "the batch delete must emit both post-delete points, in order"
+    );
+}
+
 #[tokio::test]
 async fn set_docstatus_stamps_modified_and_modified_by() {
     let engine = engine().await;

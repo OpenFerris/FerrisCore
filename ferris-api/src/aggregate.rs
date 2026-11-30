@@ -1,5 +1,5 @@
 //! `POST /api/resource/{doctype}/aggregate` — count/sum/avg/min/max over a
-//! filtered list.
+//! filtered list, optionally grouped by one or more fields.
 //!
 //! The Desk's number cards and chart totals need one number over a filter, and
 //! looping the whole list in the browser is both slow and a permission hole: the
@@ -11,8 +11,20 @@
 //! The scan is bounded ([`MAX_AGGREGATE_SCAN`]). A result over the bound is
 //! marked `truncated` with the engine's own `total`, so a caller can ask for a
 //! narrower filter instead of receiving a confidently wrong number.
+//!
+//! ## Grouping
+//!
+//! A request may add `group_by` (one field or a list) and `aggregates` (one or
+//! more `{func, field?, alias?}` specs). The response then carries `columns`,
+//! grouped `rows` and `totals`, in the same shape the WIT `data.aggregate-docs`
+//! host interface already publishes. `limit` caps the number of groups returned;
+//! the scan itself stays bounded by [`MAX_AGGREGATE_SCAN`]. Group keys are
+//! validated against the effective `DocType` metadata; numeric aggregates reject
+//! a non-numeric or unknown field before the query runs.
 #![allow(clippy::result_large_err)] // `Error` is the crate-wide error type; boxing it would leak into every caller.
 #![allow(clippy::cast_precision_loss)] // The public answer is a JSON number (`f64`); counts beyond 2^53 are not a card.
+
+use std::collections::{HashMap, HashSet};
 
 use axum::{
     Json,
@@ -33,10 +45,73 @@ pub const MAX_AGGREGATE_SCAN: u32 = 10_000;
 /// Field types `sum`/`avg`/`min`/`max` accept.
 const NUMERIC_FIELDTYPES: &[&str] = &["Int", "Float", "Currency", "Percent"];
 
+/// Engine-stamped columns a report may group by even though they are not
+/// declared in the `DocType`'s field list.
+const ENGINE_GROUP_FIELDS: &[&str] = &[
+    "name",
+    "owner",
+    "docstatus",
+    "creation",
+    "modified",
+    "modified_by",
+    "amended_from",
+    "workflow_state",
+    "idx",
+];
+
+/// One aggregation a grouped request asks for.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AggregateSpec {
+    /// `count`, `sum`, `avg`, `min` or `max` (case-insensitive).
+    #[serde(default)]
+    pub func: String,
+    /// Column to aggregate. Required for everything but `count`.
+    #[serde(default)]
+    pub field: Option<String>,
+    /// Result key. Absent defaults to `count` or `<func>_<field>`.
+    #[serde(default)]
+    pub alias: Option<String>,
+}
+
+/// `group_by` accepts one field or a list, the two shapes a caller writes by
+/// hand; the Desk always sends the list.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum GroupByInput {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Default for GroupByInput {
+    fn default() -> Self {
+        Self::Many(Vec::new())
+    }
+}
+
+impl GroupByInput {
+    /// Trimmed, non-empty, de-duplicated fields in request order.
+    fn fields(self) -> Vec<String> {
+        let raw = match self {
+            Self::One(field) => vec![field],
+            Self::Many(fields) => fields,
+        };
+        let mut out = Vec::with_capacity(raw.len());
+        for field in raw {
+            let field = field.trim().to_string();
+            if field.is_empty() || out.contains(&field) {
+                continue;
+            }
+            out.push(field);
+        }
+        out
+    }
+}
+
 /// Body of `POST /api/resource/{doctype}/aggregate`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AggregateRequest {
-    /// `count`, `sum`, `avg`, `min` or `max` (case-insensitive).
+    /// Legacy single aggregate: `count`, `sum`, `avg`, `min` or `max`
+    /// (case-insensitive). Ignored when `aggregates` is present.
     #[serde(default)]
     pub operation: String,
     /// Column to aggregate. Required for everything but `count`.
@@ -49,17 +124,36 @@ pub struct AggregateRequest {
     /// Case-insensitive text match, as in the list view.
     #[serde(default)]
     pub search: Option<String>,
-    /// Rows to scan; clamped to `1..=MAX_AGGREGATE_SCAN`.
+    /// For the legacy single aggregate: rows to scan (clamped to
+    /// `1..=MAX_AGGREGATE_SCAN`). For a grouped request: the maximum number of
+    /// groups returned.
     #[serde(default)]
     pub limit: Option<u32>,
+    /// Fields to group by. One string or a list.
+    #[serde(default)]
+    pub group_by: GroupByInput,
+    /// Aggregates computed per group. Empty means one `count`.
+    #[serde(default)]
+    pub aggregates: Vec<AggregateSpec>,
+}
+
+/// One column of a grouped result.
+#[derive(Debug, Clone, Serialize)]
+pub struct AggregateColumn {
+    /// The row's JSON key.
+    pub fieldname: String,
+    pub label: String,
+    pub fieldtype: String,
+    /// `group` for a grouping key, `aggregate` for a computed column.
+    pub kind: String,
 }
 
 /// The aggregate and the bounds it was computed under.
 #[derive(Debug, Clone, Serialize)]
 pub struct AggregateResponse {
     pub doctype: String,
+    /// `count`/`sum`/… for the legacy shape, `group` for a grouped answer.
     pub operation: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub field: Option<String>,
     pub value: Option<f64>,
     /// Rows that contributed a numeric value (or, for `count`, matching rows).
@@ -68,8 +162,27 @@ pub struct AggregateResponse {
     pub scanned: u64,
     /// Matching rows, from the engine's own count.
     pub total: u64,
-    /// `total` exceeded the scan bound; `value` covers `scanned` rows only.
+    /// `total` exceeded the scan bound, or `groups` exceeded the group `limit`;
+    /// `value`/`rows` cover the scanned/returned set only.
     pub truncated: bool,
+    /// The grouping fields, in request order (grouped answers only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_by: Option<Vec<String>>,
+    /// The result's columns (grouped answers only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub columns: Option<Vec<AggregateColumn>>,
+    /// One object per group, keyed by group field and aggregate alias.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rows: Option<Vec<serde_json::Value>>,
+    /// Aggregates over the whole scanned set, keyed by aggregate alias.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub totals: Option<serde_json::Value>,
+    /// Distinct groups found in the scan (which may exceed the returned rows).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub groups: Option<u64>,
+    /// The group cap this answer was computed under.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
 }
 
 /// The operation parsed from the request.
@@ -105,6 +218,66 @@ impl Operation {
     }
 }
 
+/// One validated aggregate spec.
+struct ResolvedSpec {
+    func: Operation,
+    field: Option<String>,
+    alias: String,
+}
+
+/// One group: its key values plus one accumulator per aggregate spec.
+type GroupState = (Vec<(String, serde_json::Value)>, Vec<Accumulator>);
+
+/// Running accumulator for one aggregate over one group.
+#[derive(Default)]
+struct Accumulator {
+    count: u64,
+    sum: f64,
+    numeric: u64,
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+impl Accumulator {
+    /// Fold one document in. `count` counts every row; the numeric aggregates
+    /// parse the field and skip rows that are absent or non-numeric (an honest
+    /// partial sum, never a fabricated zero).
+    fn observe(&mut self, spec: &ResolvedSpec, doc: &Value) {
+        self.count += 1;
+        if spec.func == Operation::Count {
+            return;
+        }
+        let Some(value) = spec
+            .field
+            .as_deref()
+            .and_then(|field| doc.get(field))
+            .and_then(numeric)
+        else {
+            return;
+        };
+        self.numeric += 1;
+        self.sum += value;
+        self.min = Some(self.min.map_or(value, |current| current.min(value)));
+        self.max = Some(self.max.map_or(value, |current| current.max(value)));
+    }
+
+    fn render(&self, func: Operation) -> serde_json::Value {
+        match func {
+            Operation::Count => serde_json::Value::from(self.count),
+            Operation::Sum => number_json(self.sum),
+            Operation::Avg => {
+                if self.numeric == 0 {
+                    serde_json::Value::Null
+                } else {
+                    number_json(self.sum / self.numeric as f64)
+                }
+            }
+            Operation::Min => self.min.map_or(serde_json::Value::Null, number_json),
+            Operation::Max => self.max.map_or(serde_json::Value::Null, number_json),
+        }
+    }
+}
+
 /// `POST /api/resource/{doctype}/aggregate`.
 pub async fn aggregate<S>(
     State(state): State<std::sync::Arc<ApiState>>,
@@ -123,6 +296,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_lines)] // the legacy path stays one readable function
 async fn run(
     state: &ApiState,
     user: &ferris_auth::User,
@@ -130,6 +304,13 @@ async fn run(
     request: &AggregateRequest,
 ) -> ferris_core::Result<AggregateResponse> {
     validate_doctype(doctype)?;
+    let meta = effective_meta(&state.pool, doctype).await?;
+    let group_fields = request.group_by.clone().fields();
+
+    if !group_fields.is_empty() || !request.aggregates.is_empty() {
+        return run_grouped(state, user, doctype, meta.as_ref(), request, group_fields).await;
+    }
+
     let operation = Operation::parse(&request.operation).ok_or_else(|| {
         Error::Validation(ValidationError::InvalidValue {
             field: "operation".to_string(),
@@ -144,7 +325,6 @@ async fn run(
         .unwrap_or(MAX_AGGREGATE_SCAN)
         .clamp(1, MAX_AGGREGATE_SCAN);
 
-    let meta = effective_meta(&state.pool, doctype).await?;
     let field = request
         .field
         .as_deref()
@@ -197,6 +377,12 @@ async fn run(
             scanned: documents.len() as u64,
             total,
             truncated: false,
+            group_by: None,
+            columns: None,
+            rows: None,
+            totals: None,
+            groups: None,
+            limit: None,
         });
     }
 
@@ -230,6 +416,225 @@ async fn run(
         scanned: documents.len() as u64,
         total,
         truncated: total > documents.len() as u64,
+        group_by: None,
+        columns: None,
+        rows: None,
+        totals: None,
+        groups: None,
+        limit: None,
+    })
+}
+
+/// Grouped aggregation over the same engine scan the list endpoint uses.
+#[allow(clippy::too_many_lines)] // one row plan, grouped scan and render
+async fn run_grouped(
+    state: &ApiState,
+    user: &ferris_auth::User,
+    doctype: &str,
+    meta: Option<&ferris_schema::DoctypeMeta>,
+    request: &AggregateRequest,
+    group_fields: Vec<String>,
+) -> ferris_core::Result<AggregateResponse> {
+    let specs = if request.aggregates.is_empty() {
+        vec![AggregateSpec {
+            func: "count".to_string(),
+            field: None,
+            alias: None,
+        }]
+    } else {
+        request.aggregates.clone()
+    };
+
+    let mut seen_aliases: HashSet<String> = HashSet::new();
+    let mut resolved: Vec<ResolvedSpec> = Vec::with_capacity(specs.len());
+    for spec in &specs {
+        let func = Operation::parse(&spec.func).ok_or_else(|| {
+            Error::Validation(ValidationError::InvalidValue {
+                field: "func".to_string(),
+                message: format!("expected count, sum, avg, min or max, got {:?}", spec.func),
+            })
+        })?;
+        let field = spec
+            .field
+            .as_deref()
+            .map(str::trim)
+            .filter(|field| !field.is_empty());
+        if func == Operation::Count {
+            if let Some(field) = field {
+                validate_field(doctype, meta, field)?;
+            }
+        } else {
+            let field = field.ok_or_else(|| {
+                Error::Validation(ValidationError::Invalid(format!(
+                    "the {} aggregate requires `field`",
+                    func.as_str()
+                )))
+            })?;
+            validate_numeric_field(doctype, meta, field)?;
+        }
+        let alias = spec
+            .alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|alias| !alias.is_empty())
+            .map_or_else(|| default_alias(func, field), str::to_string);
+        if !is_field_name(&alias) {
+            return Err(Error::Validation(ValidationError::InvalidValue {
+                field: "alias".to_string(),
+                message: format!("invalid aggregate alias {alias:?}; use letters, digits and _"),
+            }));
+        }
+        if !seen_aliases.insert(alias.clone()) {
+            return Err(Error::Validation(ValidationError::InvalidValue {
+                field: "alias".to_string(),
+                message: format!("duplicate aggregate alias {alias:?}"),
+            }));
+        }
+        resolved.push(ResolvedSpec {
+            func,
+            field: field.map(str::to_string),
+            alias,
+        });
+    }
+
+    for field in &group_fields {
+        validate_group_field(doctype, meta, field)?;
+    }
+
+    let limit = request
+        .limit
+        .unwrap_or(MAX_AGGREGATE_SCAN)
+        .clamp(1, MAX_AGGREGATE_SCAN);
+    let filters = parse_filters(request.filters.as_ref())?;
+    let mut ctx = EngineContext::new(doctype, "");
+    if let Some(meta) = meta {
+        ctx.meta = Some(meta);
+    }
+    ctx.user = Some(user.clone());
+
+    let mut projection: Vec<String> = group_fields.clone();
+    for spec in &resolved {
+        if let Some(field) = &spec.field
+            && !projection.contains(field)
+        {
+            projection.push(field.clone());
+        }
+    }
+    if projection.is_empty() {
+        // A grand-total count needs no column; one engine field keeps the rows
+        // non-empty and the read-permission check meaningful.
+        projection.push("name".to_string());
+    }
+
+    let query = ListQuery {
+        filter_ops: filters,
+        fields: Some(projection),
+        limit: Some(MAX_AGGREGATE_SCAN),
+        search: request.search.clone(),
+        ..Default::default()
+    };
+    let (documents, total) = DocumentEngine::new(state.pool.clone())
+        .list(&ctx, &query)
+        .await?;
+
+    // Accumulate per distinct group key, preserving first-seen order so the
+    // result is deterministic even when the database order is not.
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, GroupState> = HashMap::new();
+    let mut totals: Vec<Accumulator> = resolved.iter().map(|_| Accumulator::default()).collect();
+
+    for document in &documents {
+        let key_values: Vec<(String, serde_json::Value)> = group_fields
+            .iter()
+            .map(|field| {
+                (
+                    field.clone(),
+                    document
+                        .get(field)
+                        .map_or(serde_json::Value::Null, Value::to_json),
+                )
+            })
+            .collect();
+        let key = serde_json::to_string(
+            &key_values
+                .iter()
+                .map(|(_, value)| value.clone())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap_or_default();
+        if !groups.contains_key(&key) {
+            order.push(key.clone());
+            groups.insert(
+                key.clone(),
+                (
+                    key_values,
+                    resolved.iter().map(|_| Accumulator::default()).collect(),
+                ),
+            );
+        }
+        let (_, accumulators) = groups.get_mut(&key).expect("group was just inserted");
+        for (accumulator, spec) in accumulators.iter_mut().zip(&resolved) {
+            accumulator.observe(spec, document);
+        }
+        for (accumulator, spec) in totals.iter_mut().zip(&resolved) {
+            accumulator.observe(spec, document);
+        }
+    }
+
+    let group_count = order.len() as u64;
+    let mut columns = Vec::with_capacity(group_fields.len() + resolved.len());
+    for field in &group_fields {
+        let (label, fieldtype) = group_field_info(meta, field);
+        columns.push(AggregateColumn {
+            fieldname: field.clone(),
+            label,
+            fieldtype,
+            kind: "group".to_string(),
+        });
+    }
+    for spec in &resolved {
+        let (label, fieldtype) = aggregate_info(meta, spec);
+        columns.push(AggregateColumn {
+            fieldname: spec.alias.clone(),
+            label,
+            fieldtype,
+            kind: "aggregate".to_string(),
+        });
+    }
+
+    let mut rows = Vec::with_capacity(order.len().min(limit as usize));
+    for key in order.iter().take(limit as usize) {
+        let (key_values, accumulators) = groups.get(key).expect("group was inserted in order");
+        let mut row = serde_json::Map::new();
+        for (field, value) in key_values {
+            row.insert(field.clone(), value.clone());
+        }
+        for (accumulator, spec) in accumulators.iter().zip(&resolved) {
+            row.insert(spec.alias.clone(), accumulator.render(spec.func));
+        }
+        rows.push(serde_json::Value::Object(row));
+    }
+
+    let mut total_values = serde_json::Map::new();
+    for (accumulator, spec) in totals.iter().zip(&resolved) {
+        total_values.insert(spec.alias.clone(), accumulator.render(spec.func));
+    }
+
+    Ok(AggregateResponse {
+        doctype: doctype.to_string(),
+        operation: "group".to_string(),
+        field: None,
+        value: None,
+        count: total,
+        scanned: documents.len() as u64,
+        total,
+        truncated: total > documents.len() as u64 || group_count > u64::from(limit),
+        group_by: Some(group_fields),
+        columns: Some(columns),
+        rows: Some(rows),
+        totals: Some(serde_json::Value::Object(total_values)),
+        groups: Some(group_count),
+        limit: Some(limit),
     })
 }
 
@@ -249,9 +654,9 @@ fn validate_field(
         .iter()
         .find(|declared| declared.fieldname == field)
     else {
-        return Err(Error::Schema(ferris_core::SchemaError::FieldNotFound {
-            doctype: doctype.to_string(),
+        return Err(Error::Validation(ValidationError::InvalidValue {
             field: field.to_string(),
+            message: format!("field {field:?} does not exist on {doctype}"),
         }));
     };
     if declared.fieldtype == "Table" {
@@ -261,6 +666,18 @@ fn validate_field(
         }));
     }
     Ok(())
+}
+
+/// A grouping key: a declared value field or one of the engine's own columns.
+fn validate_group_field(
+    doctype: &str,
+    meta: Option<&ferris_schema::DoctypeMeta>,
+    field: &str,
+) -> ferris_core::Result<()> {
+    if ENGINE_GROUP_FIELDS.contains(&field) {
+        return Ok(());
+    }
+    validate_field(doctype, meta, field)
 }
 
 /// The field must exist and hold a number.
@@ -287,6 +704,66 @@ fn validate_numeric_field(
         }));
     }
     Ok(())
+}
+
+/// The label and type of a grouping column, from the `DocType` meta or the
+/// engine's own field vocabulary.
+fn group_field_info(meta: Option<&ferris_schema::DoctypeMeta>, field: &str) -> (String, String) {
+    if let Some(declared) = meta.and_then(|meta| {
+        meta.fields
+            .iter()
+            .find(|declared| declared.fieldname == field)
+    }) {
+        return (
+            declared.label.clone().unwrap_or_else(|| field.to_string()),
+            declared.fieldtype.clone(),
+        );
+    }
+    let fieldtype = match field {
+        "creation" | "modified" => "Datetime",
+        "docstatus" => "Select",
+        _ => "Data",
+    };
+    (field.to_string(), fieldtype.to_string())
+}
+
+/// The label and type of an aggregate column.
+fn aggregate_info(
+    meta: Option<&ferris_schema::DoctypeMeta>,
+    spec: &ResolvedSpec,
+) -> (String, String) {
+    if spec.func == Operation::Count {
+        return ("Count".to_string(), "Int".to_string());
+    }
+    let field = spec.field.as_deref().unwrap_or_default();
+    let (label, fieldtype) = group_field_info(meta, field);
+    let title = match spec.func {
+        Operation::Sum => "Sum",
+        Operation::Avg => "Average",
+        Operation::Min => "Min",
+        Operation::Max => "Max",
+        Operation::Count => "Count",
+    };
+    (format!("{title} of {label}"), fieldtype)
+}
+
+/// The result key an aggregate gets when the caller supplies no alias.
+fn default_alias(func: Operation, field: Option<&str>) -> String {
+    if func == Operation::Count {
+        return "count".to_string();
+    }
+    field.map_or_else(
+        || func.as_str().to_string(),
+        |field| format!("{}_{}", func.as_str(), field),
+    )
+}
+
+/// Alias shape the Desk can turn into a table column without quoting surprises.
+fn is_field_name(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 /// Parse the three filter shapes the Desk can send.
@@ -322,6 +799,15 @@ fn numeric(value: &Value) -> Option<f64> {
         Value::String(raw) => raw.trim().parse().ok(),
         _ => None,
     }
+}
+
+/// Canonical JSON number: whole numbers without a trailing `.0`.
+#[allow(clippy::cast_possible_truncation)] // guarded by `abs() < 1e15` above
+fn number_json(value: f64) -> serde_json::Value {
+    if value.is_finite() && value.fract() == 0.0 && value.abs() < 1e15 {
+        return serde_json::Value::from(value as i64);
+    }
+    serde_json::Number::from_f64(value).map_or(serde_json::Value::Null, serde_json::Value::Number)
 }
 
 #[cfg(test)]
@@ -363,5 +849,46 @@ mod tests {
         assert_eq!(numeric(&Value::from("2.5")), Some(2.5));
         assert_eq!(numeric(&Value::from(true)), Some(1.0));
         assert_eq!(numeric(&Value::from("n/a")), None);
+    }
+
+    #[test]
+    fn group_by_accepts_one_field_or_a_list_and_drops_noise() {
+        let one: AggregateRequest = serde_json::from_value(serde_json::json!({
+            "group_by": " status "
+        }))
+        .unwrap();
+        assert_eq!(one.group_by.fields(), vec!["status"]);
+
+        let many: AggregateRequest = serde_json::from_value(serde_json::json!({
+            "group_by": ["status", " ", "status", "region"]
+        }))
+        .unwrap();
+        assert_eq!(many.group_by.fields(), vec!["status", "region"]);
+    }
+
+    #[test]
+    fn an_absent_group_by_is_empty_and_defaults_to_the_legacy_path() {
+        let request: AggregateRequest = serde_json::from_value(serde_json::json!({
+            "operation": "count"
+        }))
+        .unwrap();
+        assert!(request.group_by.fields().is_empty());
+        assert!(request.aggregates.is_empty());
+    }
+
+    #[test]
+    fn aggregate_aliases_are_stable_and_valid() {
+        assert_eq!(default_alias(Operation::Count, None), "count");
+        assert_eq!(default_alias(Operation::Sum, Some("amount")), "sum_amount");
+        assert!(is_field_name("sum_amount"));
+        assert!(!is_field_name("sum amount"));
+        assert!(!is_field_name(""));
+    }
+
+    #[test]
+    fn numbers_render_without_a_trailing_zero() {
+        assert_eq!(number_json(5.0), serde_json::json!(5));
+        assert_eq!(number_json(2.5), serde_json::json!(2.5));
+        assert_eq!(number_json(f64::NAN), serde_json::Value::Null);
     }
 }

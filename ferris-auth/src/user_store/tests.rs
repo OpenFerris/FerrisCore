@@ -66,7 +66,11 @@ async fn create_and_login_roundtrip() {
         )
         .await
         .unwrap();
-    assert_eq!(user.roles, vec!["System Manager".to_string()]);
+    assert_eq!(
+        user.roles,
+        vec!["System Manager".to_string(), "Desk User".to_string()],
+        "a SystemUser receives the automatic Desk User role"
+    );
 
     let by_email = store.find_by_login("admin@local").await.unwrap().unwrap();
     assert_eq!(by_email.id, user.id);
@@ -94,6 +98,83 @@ async fn create_and_login_roundtrip() {
             .unwrap()
             .is_none()
     );
+}
+
+/// C6: `Desk User` is automatic for `SystemUser` only, and `to_user` backfills
+/// a row written before the rule existed.
+/// C7: `allow_modules` is a `JSON` column, so the stored row comes back as an
+/// array and must reach both the typed row and the identity the Desk sees.
+#[tokio::test]
+async fn allow_modules_round_trips_into_the_user_identity() {
+    let store = UserStore::new(db().await);
+    store.init().await.unwrap();
+    let created = store
+        .create(
+            "modules@local",
+            "Modules",
+            None,
+            UserType::SystemUser,
+            "ferrisAdmin123",
+            &[],
+        )
+        .await
+        .unwrap();
+    let mut fields = Map::new();
+    fields.insert(
+        "allow_modules".to_string(),
+        Value::Array(vec![Value::from("Sales"), Value::from("HR")]),
+    );
+    store.patch(&created.id, fields).await.unwrap();
+
+    let stored = store.find_by_id(&created.id).await.unwrap().unwrap();
+    assert_eq!(stored.allow_modules, vec!["Sales", "HR"]);
+    let user = stored.to_user();
+    assert_eq!(user.allow_modules(), vec!["Sales", "HR"]);
+}
+
+#[tokio::test]
+async fn desk_user_is_automatic_for_system_users_only() {
+    let store = UserStore::new(db().await);
+    store.init().await.unwrap();
+    let system = store
+        .create(
+            "desk@local",
+            "Desk",
+            None,
+            UserType::SystemUser,
+            "ferrisAdmin123",
+            &["Sales".to_string()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        system.roles,
+        vec!["Sales".to_string(), "Desk User".to_string()]
+    );
+
+    let website = store
+        .create(
+            "site@local",
+            "Site",
+            None,
+            UserType::WebsiteUser,
+            "ferrisAdmin123",
+            &["Website User".to_string()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        website.roles,
+        vec!["Website User".to_string()],
+        "a WebsiteUser is not a Desk user"
+    );
+
+    // A legacy row: persist roles without the automatic entry, then read it.
+    let legacy = StoredUser {
+        roles: vec!["Sales".to_string()],
+        ..system
+    };
+    assert!(legacy.to_user().has_role("Desk User"));
 }
 
 #[tokio::test]

@@ -113,9 +113,9 @@ impl Policy {
 /// that expands to every action at decision time (`permissions.rs:31-35`), and
 /// `PermissionRule::check` reports it as set for any rule with read+write+delete
 /// (`permissions.rs:499`). Emitting it here would turn every three-right rule
-/// into a grant of all thirteen — the exact over-grant this translation exists
+/// into a grant of all fourteen — the exact over-grant this translation exists
 /// to avoid.
-pub(super) const DOC_RIGHTS: [Permission; 13] = [
+pub(super) const DOC_RIGHTS: [Permission; 14] = [
     Permission::Read,
     Permission::Write,
     Permission::Create,
@@ -129,6 +129,7 @@ pub(super) const DOC_RIGHTS: [Permission; 13] = [
     Permission::Report,
     Permission::Import,
     Permission::Export,
+    Permission::SetUserPermissions,
 ];
 
 /// The DocType-level facts Frappe consults while evaluating a `DocPerm`.
@@ -141,6 +142,7 @@ pub(super) const DOC_RIGHTS: [Permission; 13] = [
 pub struct DocTypeCaps {
     pub submittable: bool,
     pub allow_import: bool,
+    pub allow_export: bool,
 }
 
 /// Why a `PermissionRule` produced no policy statement.
@@ -268,6 +270,9 @@ pub fn doc_type_policy(
         }
         if !caps.allow_import {
             rights.retain(|r| *r != Permission::Import);
+        }
+        if !caps.allow_export {
+            rights.retain(|r| *r != Permission::Export);
         }
 
         if rule.if_owner {

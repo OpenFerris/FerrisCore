@@ -4,9 +4,13 @@
 //! `axum-login` layer; nothing is minted by hand and nothing reads the old
 //! custom session store (it no longer exists).
 
+use std::sync::Arc;
+
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
-use ferris_auth::{MfaConfig, MfaManager, TotpAlgorithm, TotpConfig, UserType};
+use ferris_auth::login::{ExternalLogin, ExternalLoginProvider};
+use ferris_auth::{MfaConfig, MfaManager, StoredUser, TotpAlgorithm, TotpConfig, UserType};
+use ferris_core::Result;
 use tower::ServiceExt;
 
 use super::harness::{Login, app, login_as, test_state};
@@ -132,7 +136,11 @@ async fn a_login_opens_a_session_that_authenticates_the_next_request() {
     let (status, text) = get_session(&state, &login.cookie).await;
     assert_eq!(status, StatusCode::OK, "{text}");
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(json["roles"], serde_json::json!(["System Manager"]));
+    assert_eq!(
+        json["roles"],
+        serde_json::json!(["System Manager", "Desk User"]),
+        "a SystemUser also carries the automatic Desk User role"
+    );
     assert!(!login.csrf.is_empty());
 }
 
@@ -499,4 +507,111 @@ async fn an_expired_session_is_not_authenticated() {
 
     let (status, _) = get_session(&state, &login.cookie).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// A directory provider that answers with one fixed account, or refuses every
+/// attempt. The login handler is what the tests exercise; the LDAP transport
+/// itself is covered by the integrations crate.
+struct FakeDirectory {
+    account: Option<StoredUser>,
+    fallback: bool,
+}
+
+#[async_trait::async_trait]
+impl ExternalLoginProvider for FakeDirectory {
+    #[allow(clippy::result_large_err)] // test-only provider over the crate error type
+    async fn authenticate(&self, _username: &str, _password: &str) -> Result<ExternalLogin> {
+        self.account.as_ref().map_or_else(
+            || Ok(ExternalLogin::Rejected),
+            |account| Ok(ExternalLogin::Authenticated(account.clone())),
+        )
+    }
+
+    fn allow_local_fallback(&self) -> bool {
+        self.fallback
+    }
+}
+
+#[tokio::test]
+async fn an_external_login_opens_a_session_for_a_passwordless_account() {
+    crate::test_support::install_test_keyring();
+    let mut state = test_state().await;
+    let account = state
+        .session
+        .user_store
+        .create_external(
+            "ada@directory.local",
+            "Ada Lovelace",
+            Some("ada"),
+            UserType::SystemUser,
+            &["LDAP User".to_string()],
+        )
+        .await
+        .expect("create the directory account");
+    state.session = state
+        .session
+        .clone()
+        .with_external_login(Arc::new(FakeDirectory {
+            account: Some(account),
+            fallback: false,
+        }));
+
+    let (status, headers, text) =
+        post_login(&state, "ada@directory.local", "directory-password").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let cookie = cookie_pair(&headers, &state.auth.config.cookie_name);
+    let (status, text) = get_session(&state, &cookie).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["full_name"], "Ada Lovelace");
+    assert!(
+        json["roles"]
+            .as_array()
+            .expect("roles")
+            .iter()
+            .any(|role| role == "LDAP User"),
+        "the locally stored roles are the session's roles: {json}"
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_directory_login_fails_closed_unless_fallback_is_enabled() {
+    let mut state = test_state().await;
+    let _ = seed_account(&state, "local-only@harness.local").await;
+
+    state.session = state
+        .session
+        .clone()
+        .with_external_login(Arc::new(FakeDirectory {
+            account: None,
+            fallback: false,
+        }));
+    let (status, _, text) =
+        post_login(&state, "local-only@harness.local", "Harness-Password-123").await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a rejected bind must not fall back to the local password by default: {text}"
+    );
+
+    state.session = state
+        .session
+        .clone()
+        .with_external_login(Arc::new(FakeDirectory {
+            account: None,
+            fallback: true,
+        }));
+    let (status, headers, text) =
+        post_login(&state, "local-only@harness.local", "Harness-Password-123").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    cookie_pair(&headers, &state.auth.config.cookie_name);
+}
+
+#[tokio::test]
+async fn without_a_provider_the_login_stays_local() {
+    let state = test_state().await;
+    let _ = seed_account(&state, "no-directory@harness.local").await;
+    let (status, _, text) =
+        post_login(&state, "no-directory@harness.local", "Harness-Password-123").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
 }

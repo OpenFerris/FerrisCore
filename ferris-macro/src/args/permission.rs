@@ -27,6 +27,7 @@ pub(crate) struct PermissionRule {
     pub report: bool,
     pub import: bool,
     pub export: bool,
+    pub set_user_permissions: bool,
     pub permlevel: u8,
     pub if_owner: bool,
     pub apply_to_all_doctypes: bool,
@@ -49,6 +50,7 @@ impl Parse for PermissionRule {
             report: false,
             import: false,
             export: false,
+            set_user_permissions: false,
             permlevel: 0,
             if_owner: false,
             apply_to_all_doctypes: false,
@@ -76,6 +78,9 @@ impl Parse for PermissionRule {
                 "report" => rule.report = content.parse::<syn::LitBool>()?.value(),
                 "import" => rule.import = content.parse::<syn::LitBool>()?.value(),
                 "export" => rule.export = content.parse::<syn::LitBool>()?.value(),
+                "set_user_permissions" => {
+                    rule.set_user_permissions = content.parse::<syn::LitBool>()?.value();
+                }
                 "permlevel" => rule.permlevel = content.parse::<syn::LitInt>()?.base10_parse()?,
                 "if_owner" => rule.if_owner = content.parse::<syn::LitBool>()?.value(),
                 "apply_to_all_doctypes" => {

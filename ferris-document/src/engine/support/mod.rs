@@ -29,7 +29,8 @@ pub(crate) use sink::{PreparedInsert, WriteSink};
 // The public Virtual DocField/DocType surface is re-exported from the crate root
 // (`ferris_document::register_virtual_field` &c.).
 pub use virtual_fields::{
-    VirtualDoctypeProvider, VirtualFieldProvider, register_virtual_doctype, register_virtual_field,
+    VirtualDoctypeProvider, VirtualFieldContextProvider, VirtualFieldProvider,
+    register_virtual_doctype, register_virtual_field, register_virtual_field_with_context,
 };
 
 // Everything else was `pub(super)` in the single-file module, which is exactly

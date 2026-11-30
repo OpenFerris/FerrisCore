@@ -89,6 +89,9 @@ mod tests {
         let engine = DocumentEngine::new(db);
         let meta = DoctypeMeta {
             name: "A7AmendDoc".to_string(),
+            // Amend only exists for a submittable doctype: the flow goes
+            // through submit → cancel → amend.
+            is_submittable: true,
             fields: vec![ferris_schema::FieldMeta {
                 fieldname: "amended_from".to_string(),
                 fieldtype: "Data".to_string(),

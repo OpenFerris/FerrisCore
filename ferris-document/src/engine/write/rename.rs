@@ -380,6 +380,9 @@ mod tests {
         ferris_schema::register_doctype(DoctypeMeta {
             name: "A7LinkTarget".to_string(),
             allow_rename: true,
+            // The test submits the target to prove a submitted row cannot be
+            // renamed, so the fixture must declare the lifecycle.
+            is_submittable: true,
             ..Default::default()
         });
         ferris_schema::register_doctype(DoctypeMeta {

@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
     name = "ToDo",
     module = "core",
     naming = "TODO-.#####",
+    // The CRUD/amend tests drive submit/cancel; `set_docstatus` refuses those
+    // on a doctype that never declared the lifecycle.
+    is_submittable = true,
     permissions = [
         { role = "System Manager", read = true, write = true, create = true, delete = true },
         { role = "User", read = true, write = true, create = true },
@@ -165,7 +168,10 @@ async fn test_lifecycle_hook_runs_on_insert() {
         HookPoint::BeforeInsert,
         Box::new(|_ctx, doc| {
             if doc.get_field("title") == Some(&ferris_core::Value::from("hook-me")) {
-                doc.set_field("status".to_string(), ferris_core::Value::from("hooked"));
+                // A valid option: since `BeforeInsert` now runs before schema
+                // validation, an out-of-vocabulary value here is rejected (the
+                // point of the ordering), so the fixture must be honest.
+                doc.set_field("status".to_string(), ferris_core::Value::from("closed"));
             }
             Box::pin(async { Ok::<(), ferris_core::Error>(()) })
         }),
@@ -179,7 +185,7 @@ async fn test_lifecycle_hook_runs_on_insert() {
         doc.insert(&db).await.unwrap();
 
         let value = stored(&db, "TODO-HOOK").await;
-        assert_eq!(value.get("status").and_then(Value::as_str), Some("hooked"));
+        assert_eq!(value.get("status").and_then(Value::as_str), Some("closed"));
     })
     .await;
 }

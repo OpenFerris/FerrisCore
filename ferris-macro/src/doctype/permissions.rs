@@ -25,6 +25,7 @@ pub(super) fn generate_permission_consts(rules: &[PermissionRule]) -> Vec<TokenS
             let report = r.report;
             let import = r.import;
             let export = r.export;
+            let set_user_permissions = r.set_user_permissions;
             let permlevel = r.permlevel;
             let if_owner = r.if_owner;
             let apply_to_all = r.apply_to_all_doctypes;
@@ -45,6 +46,7 @@ pub(super) fn generate_permission_consts(rules: &[PermissionRule]) -> Vec<TokenS
                     report: #report,
                     import: #import,
                     export: #export,
+                    set_user_permissions: #set_user_permissions,
                     permlevel: #permlevel,
                     if_owner: #if_owner,
                     apply_to_all_doctypes: #apply_to_all,

@@ -7,7 +7,11 @@
 //! the layout breaks…) carry no invariant beyond `reqd`, `max_length` and
 //! the declared bounds, which the same function applies to every field.
 
-use ferris_core::{Result, Value};
+use std::collections::HashMap;
+
+use ferris_core::{Error, Result, ValidationError, Value};
+use ferris_schema::DoctypeMeta;
+use ferris_schema::rules::{RuleValue, evaluate as evaluate_rule};
 
 /// Validate a single field
 pub fn validate_field(
@@ -93,6 +97,144 @@ fn field_error(field_name: &str, message: impl Into<String>) -> ferris_core::Err
         field: field_name.to_string(),
         message: message.into(),
     })
+}
+
+/// Whether a document value counts as "not filled" for a required rule.
+///
+/// The Desk sends `""` for a cleared input and the engine stores `null` for a
+/// column with no value, so both mean empty. A child table with zero rows is
+/// empty too, matching the form's "required table" affordance.
+fn is_empty_value(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.trim().is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Bool(_) | Value::Number(_) | Value::Object(_) => false,
+    }
+}
+
+/// Project a stored document value onto the rule language.
+///
+/// `Check` columns arrive as `Bool` from a reconstructed document and as `"1"`/
+/// `"0"` from a raw body; both are truthy exactly the way the Desk evaluates
+/// them. A missing field already arrives as [`Value::Null`].
+fn rule_value(value: &Value) -> RuleValue {
+    match value {
+        Value::Bool(flag) => RuleValue::Bool(*flag),
+        Value::Number(number) => RuleValue::Number(number.as_f64().unwrap_or(0.0)),
+        Value::String(text) => RuleValue::Text(text.clone()),
+        Value::Array(items) => RuleValue::List(items.iter().map(rule_value).collect()),
+        Value::Object(_) | Value::Null => RuleValue::Text(String::new()),
+    }
+}
+
+/// Evaluate a metadata condition against the document being written.
+///
+/// This is the server half of the one grammar the Desk also uses. Unlike the
+/// Desk, an expression the parser does not understand is an **error**: silently
+/// skipping a rule would disable a mandatory/read-only constraint because of a
+/// typo in metadata.
+#[allow(clippy::result_large_err)] // the crate-wide error taxonomy; boxing it would leak
+fn evaluate_condition(document: &Value, expression: &str, fieldname: &str) -> Result<bool> {
+    let lookup = |name: &str| document.get(name).map(rule_value);
+    evaluate_rule(expression, &lookup).map_err(|error| {
+        Error::Validation(ValidationError::Invalid(format!(
+            "field `{fieldname}` has an invalid condition `{expression}`: {error}"
+        )))
+    })
+}
+
+/// Enforce `mandatory_depends_on` on the document being written.
+///
+/// `reqd` is already checked per field by [`validate_field`]; this adds the
+/// conditional half so a direct `POST /api/resource` cannot skip a field the
+/// form would have required. `depends_on` is deliberately not consulted: it is
+/// visibility, not a write rule.
+///
+/// # Errors
+///
+/// `ValidationError::Required` when an active condition leaves the field empty,
+/// and `ValidationError::Invalid` when the expression cannot be parsed.
+#[allow(clippy::result_large_err)] // the crate-wide error taxonomy; boxing it would leak
+pub fn validate_mandatory_conditions(meta: &DoctypeMeta, document: &Value) -> Result<()> {
+    for field in &meta.fields {
+        let Some(expression) = field
+            .mandatory_depends_on
+            .as_deref()
+            .filter(|expression| !expression.trim().is_empty())
+        else {
+            continue;
+        };
+        let active = evaluate_condition(document, expression, &field.fieldname)?;
+        if !active {
+            continue;
+        }
+        let value = document
+            .get(&field.fieldname)
+            .cloned()
+            .unwrap_or(Value::Null);
+        if is_empty_value(&value) {
+            return Err(Error::Validation(ValidationError::Required(
+                field.label.as_ref().unwrap_or(&field.fieldname).clone(),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Enforce the update-only field rules: `set_only_once` and
+/// `read_only_depends_on`.
+///
+/// Both compare the document about to be persisted with the stored row, so a
+/// read-modify-write round trip that repeats an unchanged value never faults.
+/// They run on update only: a new document may set a write-once field and a
+/// read-only-now expression describes a state, not a creation rule.
+///
+/// # Errors
+///
+/// `ValidationError::Invalid` when a write-once field changes, when a field
+/// made read-only by its condition changes, or when a condition cannot be
+/// parsed.
+#[allow(clippy::result_large_err)] // the crate-wide error taxonomy; boxing it would leak
+#[allow(clippy::implicit_hasher)] // the caller always passes the engine's map
+pub fn validate_update_rules(
+    meta: &DoctypeMeta,
+    stored: &HashMap<String, Value>,
+    document: &Value,
+) -> Result<()> {
+    for field in &meta.fields {
+        let previous = stored.get(&field.fieldname).cloned().unwrap_or(Value::Null);
+        let current = document
+            .get(&field.fieldname)
+            .cloned()
+            .unwrap_or(Value::Null);
+        let changed = previous != current;
+
+        if field.set_only_once && changed && !is_empty_value(&previous) {
+            return Err(Error::Validation(ValidationError::Invalid(format!(
+                "`{}` is set only once and cannot be changed after creation \
+                 (stored {:?}, got {:?})",
+                field.fieldname, previous, current
+            ))));
+        }
+
+        let Some(expression) = field
+            .read_only_depends_on
+            .as_deref()
+            .filter(|expression| !expression.trim().is_empty())
+        else {
+            continue;
+        };
+        let active = evaluate_condition(document, expression, &field.fieldname)?;
+        if active && changed {
+            return Err(Error::Validation(ValidationError::Invalid(format!(
+                "`{}` is read-only while `{expression}` holds \
+                 (stored {:?}, got {:?})",
+                field.fieldname, previous, current
+            ))));
+        }
+    }
+    Ok(())
 }
 
 use rules::*;

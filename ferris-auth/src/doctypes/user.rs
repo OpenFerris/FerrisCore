@@ -49,6 +49,16 @@ pub fn user_meta() -> DoctypeMeta {
              names, written and read by the login and permission paths. No other \
              table grants a role.",
         ))
+        .field(
+            FieldMeta::json("allow_modules")
+                .label("Allow Modules")
+                .default_value("[]")
+                .description(
+                    "Optional JSON array of module names this account may see in \
+                     the Desk. Empty means every module. Does not grant access: \
+                     the server still authorizes each document.",
+                ),
+        )
         // Credentials and secrets. A `Password` field is hashed on write and
         // masked on read by the document engine (`ferris_core::password`); a
         // `permlevel` of 1 makes the field administrator-only, so it is stripped

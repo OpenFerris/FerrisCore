@@ -1,8 +1,9 @@
 //! The activity timeline of a single document.
 //!
 //! `GET /api/activity/{doctype}/{name}` returns a flat, time-ordered list of
-//! [`ActivityEntry`]: the document's write log (`tab_version`), its comments and
-//! its likes, merged into the one feed the Desk renders as a vertical timeline.
+//! [`ActivityEntry`]: the document's write log (`tab_version`), its comments,
+//! its likes and the emails that reference it (`Communication`), merged into the
+//! one feed the Desk renders as a vertical timeline.
 //!
 //! There is no `Activity` table: the feed is a *composition* of side tables that
 //! already exist, built at read time. A separate log would be a second source of
@@ -35,6 +36,8 @@ pub enum ActivityKind {
     Reply,
     /// A user liked the document.
     Like,
+    /// An email about the document was sent or received.
+    Email,
 }
 
 /// One row of the timeline.
@@ -71,6 +74,7 @@ mod tests {
             (ActivityKind::Comment, "\"comment\""),
             (ActivityKind::Reply, "\"reply\""),
             (ActivityKind::Like, "\"like\""),
+            (ActivityKind::Email, "\"email\""),
         ];
         for (kind, expected) in cases {
             assert_eq!(serde_json::to_string(&kind).unwrap(), expected);

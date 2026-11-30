@@ -98,6 +98,22 @@ pub(super) async fn update(
     }
 }
 
+/// `PATCH /api/resource/{doctype}/{name}` — explicit partial write.
+///
+/// Same engine as `PUT` (hooks, validation, permissions), but the contract is a
+/// field patch: only the supplied fields change and `name`/`owner`/`docstatus`
+/// are refused. This is the REST equivalent of Frappe's `doc.db_set`.
+pub(super) async fn patch(
+    State(state): State<Arc<ApiState>>,
+    Path((doctype, name)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    match DocStore::patch(&state.pool, &doctype, &name, body).await {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
 /// The runtime lifecycle (`DELETE /api/doctype/{name}`) owns a `DocType` row:
 /// the generic resource delete would remove only the metadata document and
 /// leave the physical table and the registry entry behind. Refuse it with the

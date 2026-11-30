@@ -315,3 +315,145 @@ fn a_required_field_rejects_an_empty_string() {
     assert!(validate_field("title", &Value::string(""), &field).is_err());
     assert!(validate_field("title", &Value::string("x"), &field).is_ok());
 }
+
+/// A15/H3: `non_negative` is an independent lower bound for the numeric
+/// fieldtypes Frappe documents it on.
+#[test]
+fn non_negative_refuses_negative_numbers() {
+    for fieldtype in ["Currency", "Float", "Int", "Percent"] {
+        let mut field = meta(fieldtype);
+        field.non_negative = true;
+        let err = validate_field("amount", &Value::from(-1), &field).unwrap_err();
+        assert!(
+            err.to_string().contains(">= 0"),
+            "{fieldtype} accepted a negative value: {err}"
+        );
+        validate_field("amount", &Value::from(0), &field).unwrap();
+        validate_field("amount", &Value::from(3), &field).unwrap();
+    }
+}
+
+fn conditional_meta(mandatory: Option<&str>, read_only: Option<&str>) -> DoctypeMeta {
+    DoctypeMeta {
+        name: "RuleProbe".to_string(),
+        fields: vec![
+            ferris_schema::FieldMeta::data("kind"),
+            ferris_schema::FieldMeta::data("amount_type"),
+            ferris_schema::FieldMeta {
+                fieldname: "amount".to_string(),
+                fieldtype: "Currency".to_string(),
+                mandatory_depends_on: mandatory.map(str::to_string),
+                ..Default::default()
+            },
+            ferris_schema::FieldMeta::check("locked"),
+            ferris_schema::FieldMeta {
+                fieldname: "note".to_string(),
+                fieldtype: "Data".to_string(),
+                read_only_depends_on: read_only.map(str::to_string),
+                ..Default::default()
+            },
+            ferris_schema::FieldMeta {
+                fieldname: "code".to_string(),
+                fieldtype: "Data".to_string(),
+                set_only_once: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }
+}
+
+/// A4/H2: the server applies `mandatory_depends_on`, including `&&` and `in`.
+#[test]
+fn mandatory_depends_on_is_evaluated_on_the_server() {
+    let meta = conditional_meta(
+        Some("doc.kind == 'invoice' && doc.amount_type in ('gross', 'net')"),
+        None,
+    );
+    let err = validate_mandatory_conditions(
+        &meta,
+        &ferris_core::value!({ "kind": "invoice", "amount_type": "gross" }),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("required"), "{err}");
+
+    validate_mandatory_conditions(
+        &meta,
+        &ferris_core::value!({ "kind": "invoice", "amount_type": "gross", "amount": 10 }),
+    )
+    .unwrap();
+    // The condition is false for another kind: the field may stay empty.
+    validate_mandatory_conditions(
+        &meta,
+        &ferris_core::value!({ "kind": "quote", "amount_type": "gross" }),
+    )
+    .unwrap();
+}
+
+/// A4/H2: an expression the parser cannot understand is a validation error, not
+/// a silently disabled rule.
+#[test]
+fn an_unparsable_condition_fails_closed() {
+    let meta = conditional_meta(Some("doc.kind ==="), None);
+    let err = validate_mandatory_conditions(&meta, &ferris_core::value!({ "kind": "invoice" }))
+        .unwrap_err();
+    assert!(err.to_string().contains("invalid condition"), "{err}");
+}
+
+/// A15: `set_only_once` and `read_only_depends_on` compare against the stored
+/// row, so an unchanged value round-trips and a changed one is refused.
+#[test]
+fn update_rules_compare_changes_with_the_stored_row() {
+    let meta = conditional_meta(None, Some("doc.locked"));
+    let stored: HashMap<String, Value> = [
+        ("code".to_string(), Value::from("A")),
+        ("note".to_string(), Value::from("first")),
+        ("locked".to_string(), Value::Bool(true)),
+        ("amount".to_string(), Value::from(0)),
+    ]
+    .into_iter()
+    .collect();
+
+    // Unchanged values are always fine.
+    validate_update_rules(
+        &meta,
+        &stored,
+        &ferris_core::value!({ "code": "A", "note": "first", "locked": true, "amount": 0 }),
+    )
+    .unwrap();
+
+    let err = validate_update_rules(
+        &meta,
+        &stored,
+        &ferris_core::value!({ "code": "B", "note": "first", "locked": true, "amount": 0 }),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("set only once"), "{err}");
+
+    let err = validate_update_rules(
+        &meta,
+        &stored,
+        &ferris_core::value!({ "code": "A", "note": "second", "locked": true, "amount": 0 }),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("read-only"), "{err}");
+
+    // The condition no longer holds: the same change is accepted.
+    validate_update_rules(
+        &meta,
+        &stored,
+        &ferris_core::value!({ "code": "A", "note": "second", "locked": false, "amount": 0 }),
+    )
+    .unwrap();
+
+    // A write-once field may be set by the first save (stored empty).
+    let empty: HashMap<String, Value> = [("code".to_string(), Value::string(""))]
+        .into_iter()
+        .collect();
+    validate_update_rules(
+        &meta,
+        &empty,
+        &ferris_core::value!({ "code": "A", "locked": false }),
+    )
+    .unwrap();
+}

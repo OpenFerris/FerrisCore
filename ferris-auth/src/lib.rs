@@ -23,7 +23,10 @@ pub mod workspaces;
 pub use api_key::{ApiKey, ApiKeyManager};
 pub use docperm::{DocPermRow, DocPermStore};
 pub use invitation::{Invitation, InvitationStore};
-pub use login::{Backend, Credentials, DbSessionStore, SessionConfig, SessionUser};
+pub use login::{
+    Backend, Credentials, DbSessionStore, ExternalLogin, ExternalLoginProvider, SessionConfig,
+    SessionUser,
+};
 pub use mfa::{MAX_TOTP_DIGITS, MfaConfig, MfaManager, TotpAlgorithm, TotpConfig};
 pub use middleware::{
     AuthState, CSRF_HEADER, RateLimiter, UserValidator, require_auth, require_csrf,

@@ -92,6 +92,7 @@ pub(super) fn apply_field_property(field: &mut FieldMeta, property: &str, value:
         "allow_on_submit" => field.allow_on_submit = parse_bool(value),
         "read_only_on_load" => field.read_only_on_load = parse_bool(value),
         "no_copy" => field.no_copy = parse_bool(value),
+        "set_only_once" => field.set_only_once = parse_bool(value),
         "search_index" => field.search_index = parse_bool(value),
         "sort_options" => field.sort_options = parse_bool(value),
         "in_global_search" => field.in_global_search = parse_bool(value),
@@ -141,6 +142,7 @@ pub(super) fn apply_doctype_property(meta: &mut DoctypeMeta, property: &str, val
     let trimmed = value.trim();
     match property {
         "title_field" => meta.title_field = Some(value.to_string()),
+        "show_title_field_in_link" => meta.show_title_field_in_link = parse_bool(value),
         "search_fields" => {
             meta.search_fields = value
                 .split(',')
@@ -290,5 +292,18 @@ mod tests {
             meta.mandatory_depends_on.as_deref(),
             Some("eval:doc.status == 'open'")
         );
+    }
+
+    #[test]
+    fn write_once_and_link_title_properties_apply() {
+        let mut field = field("Data");
+        apply_field_property(&mut field, "set_only_once", "1");
+        assert!(field.set_only_once);
+
+        let mut meta = DoctypeMeta::new("Probe", "test").title_field("title");
+        assert_eq!(meta.link_label_field(), "title");
+        apply_doctype_property(&mut meta, "show_title_field_in_link", "0");
+        assert!(!meta.show_title_field_in_link);
+        assert_eq!(meta.link_label_field(), "name");
     }
 }

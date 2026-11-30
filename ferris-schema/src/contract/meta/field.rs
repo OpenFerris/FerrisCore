@@ -109,6 +109,11 @@ pub struct DynField {
     pub sort_options: bool,
     #[serde(default)]
     pub no_copy: bool,
+    /// Frappe's `set_only_once`: the first save may set the value, a later
+    /// update cannot change it. The engine enforces it; the Desk paints the
+    /// field read-only once a value exists. Defaulted for older payloads.
+    #[serde(default)]
+    pub set_only_once: bool,
     #[serde(default)]
     pub ignore_user_permissions: bool,
     #[serde(default)]

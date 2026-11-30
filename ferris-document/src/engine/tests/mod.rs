@@ -38,6 +38,7 @@ mod search;
 mod single;
 mod trash;
 mod typed;
+mod virtual_doctype;
 
 async fn engine() -> DocumentEngine {
     register_common_doctypes();
@@ -93,7 +94,6 @@ pub(crate) fn register_common_doctypes() {
         ("NestedSealProbe", &["title", "sealed"][..]),
         ("Shared", &["title"][..]),
         ("ListShared", &["title"][..]),
-        ("History", &["title"][..]),
         ("Versioned", &["title"][..]),
         ("Masked", &["title", "secret", "password"][..]),
         ("AuthorizeFirstProbe", &["title"][..]),
@@ -102,6 +102,14 @@ pub(crate) fn register_common_doctypes() {
     ] {
         ferris_schema::register_doctype(simple(name, fields));
     }
+    // Submittable fixtures are declared separately: the `simple` helper keeps
+    // the default (a plain document), and `History` drives the docstatus chain.
+    ferris_schema::register_doctype(DoctypeMeta {
+        name: "History".to_string(),
+        is_submittable: true,
+        fields: vec![field_meta("title", "Data", 0)],
+        ..Default::default()
+    });
 }
 
 fn field_meta(fieldname: &str, fieldtype: &str, permlevel: u8) -> ferris_schema::FieldMeta {

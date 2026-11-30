@@ -411,7 +411,10 @@ impl DocumentEngine {
         if is_virtual(ctx) {
             // The provider owns filtering, ordering and pagination (see
             // `VirtualDoctypeProvider::list`); the engine still enforces the
-            // DocType-level `Read` rule before handing it the query.
+            // DocType-level `Read` rule before handing it the query. The total
+            // is the provider's `count`, never the page length: a paginating
+            // provider would otherwise report 2 rows for `limit=2` on a
+            // 10-row source (audit A9).
             self.authorize(ctx, ctx.doctype.as_str(), None, Permission::Read)
                 .await?;
             let provider = virtual_doctype_provider(&ctx.doctype).ok_or_else(|| {
@@ -420,7 +423,7 @@ impl DocumentEngine {
                 })
             })?;
             let documents = provider.list(ctx, params)?;
-            let total = documents.len() as u64;
+            let total = provider.count(ctx, params)?;
             let documents = documents
                 .into_iter()
                 .map(|value| virtual_read(ctx, value))

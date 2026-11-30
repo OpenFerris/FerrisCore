@@ -143,6 +143,58 @@ async fn an_admin_delete_removes_the_rows_and_the_grant() {
     assert!(rows.is_empty(), "the deleted row is not read back");
 }
 
+/// §C3: `?permlevel=` removes one stored level and leaves the role's other
+/// levels alone. The Desk's matrix edits each level independently.
+#[tokio::test]
+async fn a_delete_with_a_permlevel_keeps_the_other_levels() {
+    let state = test_state().await;
+    for permlevel in [0, 2] {
+        let (status, body) = request(
+            app(&state),
+            Method::POST,
+            "/api/authz/role-permissions",
+            Some(
+                serde_json::json!({
+                    "doctype": "ToDo",
+                    "role": "Sales",
+                    "permlevel": permlevel,
+                    "read": true,
+                })
+                .to_string(),
+            ),
+            &state,
+            &["System Manager"],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let (status, _) = request(
+        app(&state),
+        Method::DELETE,
+        "/api/authz/role-permissions/ToDo/Sales?permlevel=2",
+        None,
+        &state,
+        &["System Manager"],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, body) = request(
+        app(&state),
+        Method::GET,
+        "/api/authz/role-permissions?doctype=ToDo",
+        None,
+        &state,
+        &["System Manager"],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    assert_eq!(rows.len(), 1, "only permlevel 2 was removed: {rows:?}");
+    assert_eq!(rows[0]["permlevel"], 0);
+}
+
 /// §C3(a): a non-admin POST is refused too — the gate covers every verb,
 /// not just reads.
 #[tokio::test]

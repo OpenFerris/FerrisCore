@@ -1,6 +1,6 @@
 use super::super::*;
 use ferris_core::hooks::DocStatus;
-use ferris_core::permissions::{ALL_USER_ROLE, SYSTEM_MANAGER_ROLE};
+use ferris_core::permissions::{ALL_USER_ROLE, is_superuser};
 use ferris_core::{Error, Result, Value};
 
 /// A workflow move the engine has validated but not yet persisted.
@@ -191,7 +191,7 @@ pub(super) fn enforce_state_edit(
         return Ok(());
     }
     let allowed = ctx.user.as_ref().is_some_and(|user| {
-        user.has_role(SYSTEM_MANAGER_ROLE)
+        is_superuser(user)
             || state
                 .allow_edit
                 .iter()

@@ -66,6 +66,7 @@
 
 mod backend;
 mod config;
+mod external;
 pub mod keys;
 mod session_store;
 mod user;
@@ -76,6 +77,7 @@ mod tests;
 
 pub use backend::{Backend, Credentials, LoginError};
 pub use config::{INSECURE_COOKIE_NAME, SECURE_COOKIE_NAME, SessionConfig};
+pub use external::{ExternalLogin, ExternalLoginProvider};
 pub use session_store::{
     DbSessionStore, SESSION_TABLE, SessionIdentity, SessionSummary, session_handle,
 };

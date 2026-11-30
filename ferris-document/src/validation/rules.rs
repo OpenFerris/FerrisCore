@@ -98,6 +98,13 @@ pub(super) fn validate_number(
     // stored 1.239.
     let num = number_value(field_name, value)?;
 
+    // Frappe's `non_negative` flag is an independent lower bound, not a
+    // presentation hint: a negative `Currency`/`Float`/`Percent` is refused
+    // even when no `min_value` is declared.
+    if field_meta.non_negative && num < 0.0 {
+        return Err(field_error(field_name, "Value must be >= 0"));
+    }
+
     if let Some(min_val) = &field_meta.min_value
         && let Ok(min) = min_val.parse::<f64>()
         && num < min
@@ -216,6 +223,10 @@ pub(super) fn validate_integer(
     // it the way `validate_number` parses numerics (a numeric string is
     // honoured) and refuse the shape otherwise.
     let num = integer_value(field_name, value)?;
+
+    if field_meta.non_negative && num < 0 {
+        return Err(field_error(field_name, "Value must be >= 0"));
+    }
 
     if let Some(min_val) = &field_meta.min_value
         && let Ok(min) = min_val.parse::<i64>()

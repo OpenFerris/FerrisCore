@@ -34,6 +34,43 @@ pub(super) const SEARCH_MAX_TOTAL_CAP: usize = 200;
 /// hundreds of searchable DocTypes must not pay for all of them per keystroke.
 const SEARCH_MAX_DOCTYPES: usize = 32;
 
+/// DocTypes the palette always includes, even when their declaration did not
+/// opt into `Global Search`.
+///
+/// Pages and saved reports are navigation targets in Frappe's Awesomebar, not
+/// only documents somebody tagged as searchable. They still go through the
+/// engine as the caller, so `Permission::Read` is what decides whether a row
+/// appears.
+const CATEGORY_DOCTYPES: &[&str] = &["Page", "Web Page", "Report"];
+
+/// The kind the client groups one hit under.
+pub(super) fn search_kind(doctype: &str) -> &'static str {
+    match doctype {
+        "Page" | "Web Page" => "page",
+        "Report" => "report",
+        _ => "document",
+    }
+}
+
+/// Where a hit opens.
+///
+/// Every stored row opens the generic document form. That is the only route
+/// the Desk SPA always serves for a row: a `Web Page`'s public URL is rendered
+/// by the website server on a full load, not by the client router, and its form
+/// carries the "view on site" link.
+pub(super) fn search_route(meta: &ferris_schema::DoctypeMeta, name: &str) -> String {
+    format!("/desk/{}/{}/{}", meta.module, meta.name, name)
+}
+
+/// Whether a DocType contributes hits to this endpoint.
+pub(super) fn is_searchable(meta: &ferris_schema::DoctypeMeta) -> bool {
+    !meta.hidden
+        && !meta.is_child_table
+        && !meta.is_virtual
+        && !meta.is_single
+        && (meta.in_global_search || CATEGORY_DOCTYPES.contains(&meta.name.as_str()))
+}
+
 /// `GET /api/search?q=...` — case-insensitive search across the DocTypes that
 /// opt in with `in_global_search`, returning name/title/route hits grouped by
 /// the client.
@@ -55,9 +92,32 @@ pub async fn search(
     State(state): State<std::sync::Arc<ApiState>>,
     Query(qs): Query<SearchQuery>,
 ) -> Response {
-    let q = qs.q.trim().to_string();
+    match run_search(&state.pool, &qs.q, None).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(error) => crate::router::error_response(error),
+    }
+}
+
+/// Run the global search as the ambient caller.
+///
+/// `limit` overrides the stored `Global Search Settings.max_results`; both are
+/// still clamped to [`SEARCH_MAX_TOTAL_CAP`], so a caller can ask for fewer
+/// hits but never for an unbounded response. The HTTP route and the
+/// `search.query` base method share this runner, so both walk the same
+/// DocTypes under the same `Permission::Read` policy.
+///
+/// # Errors
+///
+/// A storage, validation or serialization failure from a DocType the caller
+/// may read. A DocType the caller cannot read is skipped as "no match".
+pub async fn run_search(
+    pool: &ferris_db::Db,
+    q: &str,
+    limit: Option<usize>,
+) -> ferris_core::Result<Vec<Value>> {
+    let q = q.trim().to_string();
     if q.is_empty() {
-        return Json(Vec::<Value>::new()).into_response();
+        return Ok(Vec::new());
     }
 
     // `Global Search Settings` (Build) is the install-wide switch for this
@@ -66,33 +126,36 @@ pub async fn search(
     // setting for everyone, so a caller without `Read` on it must still feel
     // its effect. A missing row simply means "use the compiled defaults".
     // A search is a GET: never materialise the settings row here.
-    let settings =
-        crate::store::DocStore::read_single_system(&state.pool, "Global Search Settings")
-            .await
-            .ok();
+    let settings = crate::store::DocStore::read_single_system(pool, "Global Search Settings")
+        .await
+        .ok();
     if settings
         .as_ref()
         .and_then(|s| s.get("enabled"))
         .and_then(Value::as_bool)
         == Some(false)
     {
-        return Json(Vec::<Value>::new()).into_response();
+        return Ok(Vec::new());
     }
-    let max_total = resolve_max_total(settings.as_ref());
+    let max_total = match limit {
+        Some(limit) => limit.clamp(1, SEARCH_MAX_TOTAL_CAP),
+        None => resolve_max_total(settings.as_ref()),
+    };
 
     let mut out: Vec<Value> = Vec::new();
     let mut scanned = 0usize;
-    for name in ferris_schema::list_doctypes() {
+    // Pages and reports are navigation targets, so the bounded scan visits them
+    // before it can spend its budget on ordinary documents.
+    let mut doctypes = ferris_schema::list_doctypes();
+    doctypes.sort_by_key(|name| (!CATEGORY_DOCTYPES.contains(&name.as_str()), name.clone()));
+    for name in doctypes {
         if out.len() >= max_total || scanned >= SEARCH_MAX_DOCTYPES {
             break;
         }
         let Some(meta) = ferris_schema::get_doctype(&name) else {
             continue;
         };
-        if meta.hidden || meta.is_child_table || meta.is_virtual || meta.is_single {
-            continue;
-        }
-        if !meta.in_global_search {
+        if !is_searchable(&meta) {
             continue;
         }
         scanned += 1;
@@ -119,7 +182,7 @@ pub async fn search(
         // engine's intermediate documents must still be redacted.
         read_ctx.meta = Some(meta.as_ref());
         read_ctx.user = ferris_document::current_user();
-        let docs = match ferris_document::DocumentEngine::new(state.pool.clone())
+        let docs = match ferris_document::DocumentEngine::new(pool.clone())
             .list(&read_ctx, &params)
             .await
         {
@@ -127,7 +190,7 @@ pub async fn search(
             // A denied DocType is "no match"; leaking that it exists is worse.
             Err(Error::Authz(_)) => continue,
             // A storage/validation failure is not "no results": report it.
-            Err(e) => return crate::router::error_response(e),
+            Err(e) => return Err(e),
         };
         for doc in docs {
             if out.len() >= max_total {
@@ -139,8 +202,9 @@ pub async fn search(
                 .unwrap_or("")
                 .to_string();
             let title = search_title(&meta, &doc, &rec_name);
-            let route = format!("/desk/{}/{}/{}", meta.module, name, rec_name);
+            let route = search_route(&meta, &rec_name);
             out.push(Value::from(serde_json::json!({
+                "kind": search_kind(&name),
                 "doctype": name.clone(),
                 "name": rec_name,
                 "title": title,
@@ -149,7 +213,7 @@ pub async fn search(
             })));
         }
     }
-    Json(out).into_response()
+    Ok(out)
 }
 
 fn search_title(meta: &ferris_schema::DoctypeMeta, doc: &Value, name: &str) -> String {

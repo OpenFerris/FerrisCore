@@ -478,6 +478,7 @@ fn workspace<'a>(layout: &'a DeskLayout, name: &str) -> &'a DeskModule {
 
 #[cfg(test)]
 mod search_tests {
+    use super::super::search::{is_searchable, search_kind, search_route};
     use super::*;
 
     #[test]
@@ -497,5 +498,42 @@ mod search_tests {
 
         let huge = settings(serde_json::json!({ "max_results": 10_000 }));
         assert_eq!(resolve_max_total(Some(&huge)), SEARCH_MAX_TOTAL_CAP);
+    }
+
+    #[test]
+    fn pages_and_reports_are_searchable_even_without_the_document_flag() {
+        for name in ["Page", "Web Page", "Report"] {
+            let mut meta = ferris_schema::DoctypeMeta::new(name, "Build");
+            meta.in_global_search = false;
+            assert!(is_searchable(&meta), "{name} is a navigation target");
+        }
+
+        let mut plain = ferris_schema::DoctypeMeta::new("Private Note", "Build");
+        plain.in_global_search = false;
+        assert!(!is_searchable(&plain), "a non-opted document stays out");
+
+        let mut single = ferris_schema::DoctypeMeta::new("Settings", "Build");
+        single.in_global_search = true;
+        single.is_single = true;
+        assert!(!is_searchable(&single));
+    }
+
+    #[test]
+    fn hits_are_classified_and_routed_by_their_kind() {
+        assert_eq!(search_kind("Page"), "page");
+        assert_eq!(search_kind("Web Page"), "page");
+        assert_eq!(search_kind("Report"), "report");
+        assert_eq!(search_kind("Task"), "document");
+
+        let mut web = ferris_schema::DoctypeMeta::new("Web Page", "Website");
+        web.in_global_search = true;
+        assert_eq!(
+            search_route(&web, "home"),
+            "/desk/Website/Web Page/home",
+            "a stored page opens its form; the public URL is a full server load"
+        );
+
+        let report = ferris_schema::DoctypeMeta::new("Report", "Build");
+        assert_eq!(search_route(&report, "Ops"), "/desk/Build/Report/Ops");
     }
 }

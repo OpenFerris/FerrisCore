@@ -290,6 +290,9 @@ fn cascade_fixture(parent: &str, child: &str) {
     lines.options = Some(child.to_string());
     ferris_schema::register_doctype(DoctypeMeta {
         name: parent.to_string(),
+        // The purge test submits and cancels its parent; a doctype without the
+        // lifecycle could not reach the deletion path it exercises.
+        is_submittable: true,
         fields: vec![field("title", "Data"), lines],
         ..Default::default()
     });

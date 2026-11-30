@@ -557,18 +557,38 @@ impl DocumentEngine {
         }
 
         // Frappe's `before_validate` runs before schema validation, so it can
-        // fill a field the validator would otherwise reject as missing. The
-        // name is re-read afterwards: a hook that changes it must be what the
-        // row and the after-hooks see.
+        // fill a field the validator would otherwise reject as missing.
         let mut document = fields_to_value(fields);
         run_hooks(ctx, &name, &mut document, true, HookPoint::BeforeValidate).await?;
-        let fields = to_fields(&document)?;
-        let name = field_str(&fields, "name").unwrap_or_default();
+
+        // `before_insert` runs **before** schema validation, as Frappe's
+        // `before_insert` does: a hook may fill or rewrite a field the schema
+        // validator would reject, and the value it leaves is the one validated
+        // and persisted. It runs after `before_validate` so a field computed
+        // there is visible here, and the name is re-read because a hook may
+        // change it.
+        let name = document
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        run_hooks(ctx, &name, &mut document, true, HookPoint::BeforeInsert).await?;
+        let name = document
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
 
         validate(ctx.meta, &document)?;
 
+        // `Validate` stays after the schema check: it is the controller's
+        // business validation and never masks an undeclared or ill-typed field.
         run_hooks(ctx, &name, &mut document, true, HookPoint::Validate).await?;
-        run_hooks(ctx, &name, &mut document, true, HookPoint::BeforeInsert).await?;
+        let name = document
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
 
         Ok(PreparedInsert {
             table,
