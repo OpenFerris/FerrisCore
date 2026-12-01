@@ -41,7 +41,6 @@ pub(in crate::engine) use perm::*;
 pub(in crate::engine) use shape::{DocShape, effective_context, normalized_fieldtype};
 pub(in crate::engine) use sink::{
     canonical_blob, insert_row, read_row_via, read_row_with_shape_via, run_after_insert_hooks,
-    write_prepared,
 };
 pub(in crate::engine) use typed::{
     column_list, column_placeholders, column_values, delete_children_via, nullable_column,

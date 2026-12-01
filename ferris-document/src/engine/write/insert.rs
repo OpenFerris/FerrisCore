@@ -254,6 +254,11 @@ impl DocumentEngine {
     /// the whole batch back, so a sensor burst cannot leave a half-written
     /// page behind.
     ///
+    /// The after-insert points (`AfterInsert` → `OnUpdate`) are collected with
+    /// the written rows and delivered once the transaction commits, one
+    /// sequence per document in batch order — the same contract as
+    /// [`Self::apply`]. A reverted batch announces nothing.
+    ///
     /// Anonymous and empty batches are no-ops; an empty list of rows still
     /// commits an empty transaction, which keeps the caller's "everything is
     /// stored" contract unambiguous.
@@ -284,46 +289,85 @@ impl DocumentEngine {
                 },
             ));
         }
-        // Prepare (naming/permissions/hooks) *before* opening the transaction:
-        // a validation error aborts the batch with nothing written and the
-        // least amount of work wasted. Every body in the batch has the same
-        // DocType, so the physical shape is resolved once and shared: resolving
-        // it per row cloned the whole metadata and re-classified every field.
+        // Prepare (naming/permissions/hooks) *inside* the transaction, like
+        // `apply`'s upsert does: a mint that commits on its own connection
+        // would burn a series number when a later body (or the write itself)
+        // fails and the whole batch rolls back. Every body in the batch has the
+        // same DocType, so the physical shape is resolved once and shared:
+        // resolving it per row cloned the whole metadata and re-classified every
+        // field.
         let shape = std::sync::Arc::new(
             DocShape::resolve(&self.db, &ctx.doctype, self.db.dialect(), ctx.meta).await?,
         );
-        let mut prepared = Vec::with_capacity(values.len());
-        for data in values {
-            prepared.push(
-                self.prepare_insert(ctx, None, data, &mut WriteSink::Db(&self.db), Some(&shape))
-                    .await?,
-            );
-        }
-        // The history table is ensured before the transaction, like `apply` does
-        // for the doctype tables, so recording inside it runs no DDL (DOC7).
+        // The table must exist (and be cached as ensured) before the
+        // transaction opens: `prepare_insert` re-checks it, and that check must
+        // not run DDL — nor grab a second connection — while the transaction
+        // holds the pool's connection.
+        self.ensure_table_with(&ctx.doctype, ctx.meta).await?;
+        // The history and naming tables are ensured before the transaction,
+        // like `apply` does for the doctype tables, so both the counter mint and
+        // version recording run no DDL (DOC7). `bump_via` deliberately runs no
+        // DDL once it is handed a transaction.
         self.ensure_runtime_tables().await?;
+        crate::naming::NamingSeriesStore::ensure_table(&self.db).await?;
         let mut tx = self.db.begin().await?;
-        let mut out = Vec::with_capacity(prepared.len());
-        for batch in &prepared {
-            let mut sink = WriteSink::Tx(&mut tx);
-            let document = write_prepared(&mut sink, batch, ctx).await?;
-            let name = document
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            self.record_version(
-                &mut sink,
-                ctx,
-                &name,
-                &document,
-                crate::versioning::ChangeType::Create,
-            )
-            .await?;
-            out.push(document);
+        let mut out = Vec::with_capacity(values.len());
+        let outcome: Result<()> = async {
+            for data in values {
+                // The naming sink and the row sink are the same transaction, but
+                // separate borrows: prepare (which mints) releases it before the
+                // row write borrows it again.
+                let prepared = {
+                    let mut naming = WriteSink::Tx(&mut tx);
+                    self.prepare_insert(ctx, None, data, &mut naming, Some(&shape))
+                        .await?
+                };
+                let mut sink = WriteSink::Tx(&mut tx);
+                // Row and version only: the after-points run after `COMMIT`,
+                // exactly like the single `create` path and `apply`.
+                let document = insert_row(&mut sink, &prepared, ctx).await?;
+                let name = document
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                self.record_version(
+                    &mut sink,
+                    ctx,
+                    &name,
+                    &document,
+                    crate::versioning::ChangeType::Create,
+                )
+                .await?;
+                out.push(document);
+            }
+            Ok(())
         }
-        tx.commit().await?;
-        Ok(out)
+        .await;
+        match outcome {
+            Ok(()) => {
+                tx.commit().await?;
+                // Deliver the collected lifecycle now that every row is
+                // committed: one `AfterInsert` → `OnUpdate` sequence per
+                // document, in batch order, then the virtual projection.
+                let mut projected = Vec::with_capacity(out.len());
+                for mut document in out {
+                    let name = document
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    run_after_insert_hooks(ctx, &name, &mut document).await?;
+                    projected.push(virtual_read(ctx, document)?);
+                }
+                Ok(projected)
+            }
+            Err(error) => {
+                // Keep the original failure; a failed rollback must not hide it.
+                let _ = tx.rollback().await;
+                Err(error)
+            }
+        }
     }
 
     /// Everything `insert` computes before the row write: name resolution,

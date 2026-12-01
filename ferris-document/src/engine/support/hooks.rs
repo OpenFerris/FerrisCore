@@ -27,6 +27,10 @@
 //!   [`HookPoint::OnTrash`] → [`HookPoint::AfterDelete`]. The batch path
 //!   (`DocumentEngine::apply`) runs the same two post-delete points after its
 //!   transaction commits, so a batched delete is not silent.
+//! * **Batch** (`DocumentEngine::apply`, `DocumentEngine::create_bulk`): the
+//!   same per-document sequence, but every `after_*` point is collected inside
+//!   the batch transaction and delivered once it commits, in document/op order.
+//!   A reverted batch announces nothing.
 //! * **Rename**: [`HookPoint::BeforeRename`] → rename → [`HookPoint::AfterRename`].
 //!
 //! `BeforeInsert` deliberately runs **before** schema validation, as Frappe's

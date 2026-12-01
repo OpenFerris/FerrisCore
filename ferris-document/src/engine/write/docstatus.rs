@@ -34,9 +34,16 @@ impl DocumentEngine {
             .set_docstatus_in_tx(&mut tx, ctx, &table, name, target, &shape)
             .await
         {
-            Ok(document) => {
+            Ok(mut document) => {
                 tx.commit().await?;
-                Ok(document)
+                // The after-points of a transition observe the committed row: a
+                // handler that re-reads the document sees the new `docstatus`,
+                // and a rolled-back transition announces nothing. The sequence
+                // itself is unchanged (see `after_docstatus_points`).
+                for point in after_docstatus_points(target) {
+                    run_hooks(ctx, name, &mut document, false, *point).await?;
+                }
+                Ok(redact_read(ctx, document))
             }
             Err(e) => {
                 tx.rollback().await.ok();
@@ -171,22 +178,27 @@ impl DocumentEngine {
         )
         .await?;
 
-        let after = match target {
-            // A submit is a save, so the update and change listeners see it too.
-            // This is what makes a listener registered for `OnUpdate`/`OnChange`
-            // observe the transition instead of only the edits around it.
-            DocStatus::Submitted => &[
-                HookPoint::OnSubmit,
-                HookPoint::OnUpdate,
-                HookPoint::OnChange,
-            ][..],
-            // Cancel changes `docstatus`, so `OnChange` observes it as well.
-            DocStatus::Cancelled => &[HookPoint::OnCancel, HookPoint::OnChange][..],
-            DocStatus::Draft => &[HookPoint::AfterSave][..],
-        };
-        for point in after {
-            run_hooks(ctx, name, &mut document, false, *point).await?;
-        }
-        Ok(redact_read(ctx, document))
+        // The points themselves belong to the committed row: `set_docstatus`
+        // runs them after `COMMIT`, so a handler re-reading the document sees
+        // the transition instead of the stale in-memory copy.
+        Ok(document)
+    }
+}
+
+/// The after-points a committed transition emits, in order.
+///
+/// A submit is a save, so the update and change listeners see it too; this is
+/// what makes a listener registered for `OnUpdate`/`OnChange` observe the
+/// transition instead of only the edits around it. Cancel changes `docstatus`,
+/// so `OnChange` observes it as well. `Draft` is a plain save.
+fn after_docstatus_points(target: DocStatus) -> &'static [HookPoint] {
+    match target {
+        DocStatus::Submitted => &[
+            HookPoint::OnSubmit,
+            HookPoint::OnUpdate,
+            HookPoint::OnChange,
+        ],
+        DocStatus::Cancelled => &[HookPoint::OnCancel, HookPoint::OnChange],
+        DocStatus::Draft => &[HookPoint::AfterSave],
     }
 }
