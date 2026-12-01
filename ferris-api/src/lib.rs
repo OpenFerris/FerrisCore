@@ -3,6 +3,7 @@
 pub mod activity;
 pub mod aggregate;
 pub mod api_keys;
+pub mod app_metadata;
 pub mod auth_sessions;
 pub mod authz;
 pub mod collab;
