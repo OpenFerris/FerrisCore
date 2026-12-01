@@ -98,10 +98,42 @@ pub(super) async fn update(
     }
 }
 
+/// `PATCH /api/resource/{doctype}/{name}` — explicit partial write.
+///
+/// Same engine as `PUT` (hooks, validation, permissions), but the contract is a
+/// field patch: only the supplied fields change and `name`/`owner`/`docstatus`
+/// are refused. This is the REST equivalent of Frappe's `doc.db_set`.
+pub(super) async fn patch(
+    State(state): State<Arc<ApiState>>,
+    Path((doctype, name)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    match DocStore::patch(&state.pool, &doctype, &name, body).await {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// The runtime lifecycle (`DELETE /api/doctype/{name}`) owns a `DocType` row:
+/// the generic resource delete would remove only the metadata document and
+/// leave the physical table and the registry entry behind. Refuse it with the
+/// route that does the whole job instead of allowing an orphan.
+fn reject_doctype_metadata_write(action: &str) -> Response {
+    error_response(ferris_core::Error::Validation(
+        ferris_core::ValidationError::Invalid(format!(
+            "use {action} to change a DocType's lifecycle; the generic resource \
+             route would leave its table and registry entry behind"
+        )),
+    ))
+}
+
 pub(super) async fn remove(
     State(state): State<Arc<ApiState>>,
     Path((doctype, name)): Path<(String, String)>,
 ) -> Response {
+    if doctype == ferris_document::doctypes::DOCTYPE {
+        return reject_doctype_metadata_write("DELETE /api/doctype/<name>");
+    }
     match DocStore::delete(&state.pool, &doctype, &name).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => error_response(e),
@@ -194,6 +226,13 @@ pub(super) async fn rename(
     Path((doctype, name)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> Response {
+    // The name is the physical table (`tab<name>`) and the registry key. A
+    // rename through the generic route would leave both pointing at the old
+    // name, so it is refused rather than half-applied. DocType names are
+    // immutable by design (ADR 0001); recreate instead.
+    if doctype == ferris_document::doctypes::DOCTYPE {
+        return reject_doctype_metadata_write("the DocType builder");
+    }
     let new_name = body
         .get("new_name")
         .and_then(Value::as_str)

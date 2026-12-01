@@ -1,7 +1,9 @@
 //! Ferris API - generic REST layer over the JSON document store.
 
 pub mod activity;
+pub mod aggregate;
 pub mod api_keys;
+pub mod auth_sessions;
 pub mod authz;
 pub mod collab;
 pub mod core_doctypes;
@@ -30,7 +32,9 @@ pub mod notify;
 pub mod oauth;
 pub mod openapi;
 pub mod panel;
+pub mod password_policy;
 pub mod permission_admin;
+pub mod preferences;
 pub mod recovery;
 pub mod router;
 pub mod rpc;
@@ -45,11 +49,13 @@ pub mod themes;
 pub mod types;
 pub mod ui;
 pub mod widgets;
+pub mod workspace_pages;
 pub mod workspace_store;
 pub mod workspaces;
 
-pub use activity::activity;
+pub use activity::{activity, feed as activity_feed};
 pub use api_keys::{create_api_key, delete_api_key, list_api_keys};
+pub use auth_sessions::{change_password, delete_session, list_sessions};
 pub use authz::{PolicyInstall, PolicySource, install_policies, install_policies_from_path};
 pub use collab::{
     add_assignment, add_attachment, add_share, list_assignments, list_attachments, list_shares,
@@ -78,6 +84,7 @@ pub use panel::{
     events, get_notification_settings, mark_notifications_read, notifications,
     put_notification_settings,
 };
+pub use preferences::{get_desk_preferences, put_desk_preferences};
 pub use recovery::{
     confirm_email_verification, confirm_password_reset, request_email_verification,
     request_password_reset,
@@ -97,7 +104,10 @@ pub use themes::{
 pub use types::{ApiError, ListParams, ListResponse, Order};
 pub use ui::ui_extensions;
 pub use widgets::{script_by_name, script_by_path, stylesheet_by_name};
-pub use workspace_store::{WorkspaceSeedReport, load_workspaces, seed_workspaces};
+pub use workspace_store::{
+    StoredWorkspace, WorkspaceFlags, WorkspaceSeedReport, load_page, load_pages_for,
+    load_workspaces, load_workspaces_for, reset_workspace, seed_workspaces, visible_to,
+};
 
 #[cfg(test)]
 pub(crate) mod test_support;

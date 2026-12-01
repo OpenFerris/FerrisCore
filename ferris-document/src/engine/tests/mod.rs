@@ -38,6 +38,7 @@ mod search;
 mod single;
 mod trash;
 mod typed;
+mod virtual_doctype;
 
 async fn engine() -> DocumentEngine {
     register_common_doctypes();
@@ -93,7 +94,6 @@ pub(crate) fn register_common_doctypes() {
         ("NestedSealProbe", &["title", "sealed"][..]),
         ("Shared", &["title"][..]),
         ("ListShared", &["title"][..]),
-        ("History", &["title"][..]),
         ("Versioned", &["title"][..]),
         ("Masked", &["title", "secret", "password"][..]),
         ("AuthorizeFirstProbe", &["title"][..]),
@@ -102,6 +102,14 @@ pub(crate) fn register_common_doctypes() {
     ] {
         ferris_schema::register_doctype(simple(name, fields));
     }
+    // Submittable fixtures are declared separately: the `simple` helper keeps
+    // the default (a plain document), and `History` drives the docstatus chain.
+    ferris_schema::register_doctype(DoctypeMeta {
+        name: "History".to_string(),
+        is_submittable: true,
+        fields: vec![field_meta("title", "Data", 0)],
+        ..Default::default()
+    });
 }
 
 fn field_meta(fieldname: &str, fieldtype: &str, permlevel: u8) -> ferris_schema::FieldMeta {
@@ -206,7 +214,9 @@ pub(crate) mod user_permission_source {
         UserPermissionRule, UserPermissionRules, UserPermissionSource,
         clear_user_permission_source, set_user_permission_source,
     };
-    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::sync::Arc;
+
+    use crate::test_scope::ScopeGuard;
 
     struct Static(Vec<UserPermissionRule>);
 
@@ -222,10 +232,8 @@ pub(crate) mod user_permission_source {
         }
     }
 
-    static SERIALISE: Mutex<()> = Mutex::new(());
-
     pub(crate) struct Installed {
-        _guard: MutexGuard<'static, ()>,
+        _guard: ScopeGuard,
     }
 
     impl Drop for Installed {
@@ -235,9 +243,7 @@ pub(crate) mod user_permission_source {
     }
 
     pub(crate) fn install(rules: Vec<UserPermissionRule>) -> Installed {
-        let guard = SERIALISE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = crate::test_scope::lock();
         set_user_permission_source(Arc::new(Static(rules)));
         Installed { _guard: guard }
     }

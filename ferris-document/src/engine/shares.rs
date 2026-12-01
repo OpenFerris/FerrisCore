@@ -22,8 +22,7 @@
 use ferris_core::Result;
 use ferris_core::Value;
 use ferris_core::permissions::{
-    Decision, OWNER_CONDITION, Permission, SYSTEM_MANAGER_ROLE, caller_principals,
-    global_engine_ref,
+    Decision, OWNER_CONDITION, Permission, caller_principals, global_engine_ref,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
@@ -41,6 +40,15 @@ use crate::sharing::{ShareManager, SharePermission, TAB_SHARE, share_table};
 /// retries instead of hiding a broken schema.
 static RUNTIME_TABLES: LazyLock<Mutex<HashSet<(u64, &'static str)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Serializes the first-time DDL.
+///
+/// Several requests can reach a cold engine at once (a form opens its document,
+/// metadata, neighbours and engagement together). The readiness set is checked
+/// before an `await`, so without this lock every caller runs
+/// `CREATE TABLE IF NOT EXISTS` and SQLite answers `database is locked` to all
+/// but one. The DDL is rare and bounded, so one global async mutex is enough.
+static RUNTIME_TABLE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn runtime_table_ready(db: &ferris_db::Db, table: &'static str) -> bool {
     RUNTIME_TABLES
@@ -67,6 +75,7 @@ impl DocumentEngine {
     /// every read.
     pub(super) async fn ensure_runtime_tables(&self) -> Result<()> {
         let db = self.db();
+        let _guard = RUNTIME_TABLE_LOCK.lock().await;
         if !runtime_table_ready(db, "tab_version") {
             crate::runtime::ensure_version_table(db).await?;
             mark_runtime_table_ready(db, "tab_version");
@@ -107,10 +116,15 @@ impl DocumentEngine {
                 super::support::check_permission(ctx, name, trusted_owner, action)
             }
             RoleDecision::NoOpinion => {
-                if let Some(permission) = share_permission_for(action)
-                    && self.share_allows(ctx, name, permission).await?
-                {
-                    return Ok(());
+                if let Some(permission) = share_permission_for(action) {
+                    // A share table that was never created means "no shares",
+                    // not a storage fault. A Virtual DocType reaches this path
+                    // without opening a document table first (audit A9), so the
+                    // runtime tables are materialised here instead.
+                    self.ensure_runtime_tables().await?;
+                    if self.share_allows(ctx, name, permission).await? {
+                        return Ok(());
+                    }
                 }
                 // Neither path allowed it. Re-run the role check to produce its
                 // typed error, so the message the caller sees is the one the
@@ -199,7 +213,12 @@ const fn share_permission_for(action: Permission) -> Option<SharePermission> {
             Some(SharePermission::Write)
         }
         Permission::Share | Permission::Manage => Some(SharePermission::Share),
-        Permission::Submit | Permission::Cancel | Permission::Delete => None,
+        // A share delegates document access, never the right to manage the
+        // site's `User Permission` rows.
+        Permission::Submit
+        | Permission::Cancel
+        | Permission::Delete
+        | Permission::SetUserPermissions => None,
     }
 }
 
@@ -241,7 +260,7 @@ fn role_decision(
             RoleDecision::Deny
         };
     };
-    if user.has_role(SYSTEM_MANAGER_ROLE) {
+    if ferris_core::permissions::is_superuser(user) {
         return RoleDecision::Allow;
     }
     let resource = ferris_core::permissions::Resource::new(&ctx.doctype, name)
@@ -284,11 +303,9 @@ mod tests {
     };
     use ferris_core::{Result as CoreResult, Value};
 
-    /// The engine is process-wide; serialise the tests that swap it.
-    static SERIALISE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    /// The engine is process-wide; the suite shares one lock per binary.
     struct Restore {
-        _serialised: std::sync::MutexGuard<'static, ()>,
+        _serialised: crate::test_scope::ScopeGuard,
         previous: PermissionEngine,
     }
 
@@ -299,9 +316,7 @@ mod tests {
     }
 
     fn deny_scope(doctype: &str, role: &str) -> Restore {
-        let serialised = SERIALISE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let serialised = crate::test_scope::lock();
         let previous = global_engine_ref()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -383,9 +398,7 @@ mod tests {
         // awaits below would be the exact lint (`await_holding_lock`) this
         // shape avoids while still serialising the engine swap.
         let _restore = {
-            let serialised = SERIALISE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let serialised = crate::test_scope::lock();
             let previous = global_engine_ref()
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

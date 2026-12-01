@@ -112,6 +112,39 @@ impl SchemaRegistry {
             .cloned()
     }
 
+    /// Remove one `DocType` from every index, returning its metadata when it
+    /// was registered.
+    ///
+    /// The registry is process-global and normally append-only (`register`
+    /// replaces by name). The runtime lifecycle is the one exception: deleting a
+    /// custom `DocType` must make the very next `get_doctype` miss, or the
+    /// engine keeps serving a table that no longer exists. Lock order matches
+    /// [`Self::insert_meta`]: `origins` → `doctypes` → `by_module`.
+    pub fn unregister(&self, name: &str) -> Option<Arc<DoctypeMeta>> {
+        self.origins
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(name);
+        let removed = self
+            .doctypes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(name)?;
+        {
+            let mut by_module = self
+                .by_module
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entries) = by_module.get_mut(&removed.module) {
+                entries.retain(|entry| entry != name);
+                if entries.is_empty() {
+                    by_module.remove(&removed.module);
+                }
+            }
+        }
+        Some(removed)
+    }
+
     pub fn list(&self) -> Vec<String> {
         self.doctypes
             .read()
@@ -174,6 +207,16 @@ pub fn register_doctype(meta: DoctypeMeta) {
 
 pub fn get_doctype(name: &str) -> Option<Arc<DoctypeMeta>> {
     REGISTRY.get(name)
+}
+
+/// Remove one DocType from the process-global registry.
+///
+/// Returns the removed metadata, or `None` when the name was not registered.
+/// Callers are the runtime lifecycle (deleting a custom `DocType`); compiled
+/// declarations come back on the next boot and are refused before reaching
+/// here.
+pub fn unregister_doctype(name: &str) -> Option<Arc<DoctypeMeta>> {
+    REGISTRY.unregister(name)
 }
 
 pub fn list_doctypes() -> Vec<String> {

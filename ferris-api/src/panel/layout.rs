@@ -36,8 +36,14 @@ where
     let user_id = user.0.id.clone();
     let saved = stored_layout(&state.pool, &user_id).await;
     Json(
-        crate::desk::load_layout_localized(&state.pool, saved.as_deref(), &state.i18n, &locale)
-            .await,
+        crate::desk::load_layout_localized_for(
+            &state.pool,
+            saved.as_deref(),
+            Some(&user.0),
+            &state.i18n,
+            &locale,
+        )
+        .await,
     )
     .into_response()
 }
@@ -59,11 +65,10 @@ where
     ferris_auth::AuthState: FromRef<S>,
     S: Send + Sync,
 {
-    let user_id = user.0.id.clone();
     let icons = body.get("icons").cloned().unwrap_or(Value::Null);
     let saved: Vec<DeskIconPlacement> = serde_json::from_value(icons.to_json()).unwrap_or_default();
 
-    match save_layout(&state.pool, &user_id, &saved).await {
+    match save_layout_for(&state.pool, &user.0, &saved).await {
         Ok(layout) => Json(layout).into_response(),
         Err(e) => crate::router::error_response(e),
     }
@@ -76,12 +81,32 @@ where
 /// install no longer has are dropped, and workspaces the arrangement never
 /// mentioned are appended. Sending that back is what stops the client from
 /// drawing a grid the server will not reproduce on the next load.
+#[cfg(test)]
 pub(super) async fn save_layout(
     pool: &Db,
     user_id: &str,
     saved: &[DeskIconPlacement],
 ) -> ferris_core::Result<DeskLayout> {
-    let effective = crate::desk::load_layout(pool, Some(saved)).await;
+    let viewer = ferris_auth::User {
+        id: user_id.to_string(),
+        ..Default::default()
+    };
+    save_layout_for(pool, &viewer, saved).await
+}
+
+/// Store `user`'s arrangement and answer with the grid it produced, filtered to
+/// what that user may see.
+///
+/// The effective grid is built as the caller, not as the system: a save must not
+/// disclose a private workspace the user could never have had on their desk, and
+/// the returned grid has to be exactly what the next load will draw.
+pub(super) async fn save_layout_for(
+    pool: &Db,
+    user: &ferris_auth::User,
+    saved: &[DeskIconPlacement],
+) -> ferris_core::Result<DeskLayout> {
+    let user_id = user.id.as_str();
+    let effective = crate::desk::load_layout_for(pool, Some(saved), Some(user)).await;
     let layout_json =
         serde_json::to_string(&placements_of(&effective)).unwrap_or_else(|_| "[]".to_string());
 

@@ -6,6 +6,7 @@
 //! resolved before validation.
 
 mod crud;
+mod customization_bridge;
 mod lifecycle;
 mod meta;
 mod query;

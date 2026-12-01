@@ -288,16 +288,11 @@ fn into_contract(ui: registry::AppUi) -> contract::AppUi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    /// The core registry is process-global: the tests in this module must not
-    /// interleave their registrations (each assertion reads the whole feed).
-    static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
-
-    fn lock() -> std::sync::MutexGuard<'static, ()> {
-        REGISTRY_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// The core registry is process-global: these tests take the shared process
+    /// lock (each assertion reads the whole feed).
+    fn lock() -> crate::test_support::ScopeGuard {
+        crate::test_support::process_lock()
     }
 
     /// The full sample app the round trip reads back: one of everything the

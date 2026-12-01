@@ -9,6 +9,14 @@ use ferris_db::Db;
 use std::collections::HashSet;
 use std::sync::RwLock;
 
+/// Serializes the first `ensure_table` of each database.
+///
+/// The readiness set is shared per `Db`, but the check and the `CREATE TABLE`
+/// are separated by an `await`. A cold form opens the document, its neighbours
+/// and its engagement at once; without this lock they all run the same DDL and
+/// SQLite rejects every writer but one with `database is locked`.
+static ENSURE_TABLE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 impl DocumentEngine {
     /// The document engine over `db`.
     ///
@@ -48,12 +56,17 @@ impl DocumentEngine {
         fallback: Option<&DoctypeMeta>,
     ) -> Result<String> {
         let table = table_name(doctype)?;
-        if self
-            .ensured_tables()
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&table)
-        {
+        let ready = || {
+            self.ensured_tables()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&table)
+        };
+        if ready() {
+            return Ok(table);
+        }
+        let _guard = ENSURE_TABLE_LOCK.lock().await;
+        if ready() {
             return Ok(table);
         }
         let dialect = self.db.dialect();
@@ -155,6 +168,28 @@ impl DocumentEngine {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&table);
         self.ensure_table(doctype).await
+    }
+
+    /// Forget that `doctype`'s table was ensured, without recreating it.
+    ///
+    /// The runtime `DocType` lifecycle drops the table and then calls this: a
+    /// cache entry left behind would make the next write skip `CREATE TABLE`
+    /// and fail on a table that no longer exists for no visible reason. Kept
+    /// separate from [`Self::refresh_table`] because this path must not create
+    /// anything.
+    ///
+    /// # Errors
+    ///
+    /// [`ferris_core::ValidationError::Invalid`] when `doctype` is not a valid
+    /// table name.
+    #[allow(clippy::result_large_err)] // `ferris_core::Error` is the shared taxonomy.
+    pub fn forget_table(&self, doctype: &str) -> Result<()> {
+        let table = table_name(doctype)?;
+        self.ensured_tables()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&table);
+        Ok(())
     }
 
     /// Rebuild the full-text index for one `DocType`.
@@ -376,7 +411,10 @@ impl DocumentEngine {
         if is_virtual(ctx) {
             // The provider owns filtering, ordering and pagination (see
             // `VirtualDoctypeProvider::list`); the engine still enforces the
-            // DocType-level `Read` rule before handing it the query.
+            // DocType-level `Read` rule before handing it the query. The total
+            // is the provider's `count`, never the page length: a paginating
+            // provider would otherwise report 2 rows for `limit=2` on a
+            // 10-row source (audit A9).
             self.authorize(ctx, ctx.doctype.as_str(), None, Permission::Read)
                 .await?;
             let provider = virtual_doctype_provider(&ctx.doctype).ok_or_else(|| {
@@ -385,7 +423,7 @@ impl DocumentEngine {
                 })
             })?;
             let documents = provider.list(ctx, params)?;
-            let total = documents.len() as u64;
+            let total = provider.count(ctx, params)?;
             let documents = documents
                 .into_iter()
                 .map(|value| virtual_read(ctx, value))

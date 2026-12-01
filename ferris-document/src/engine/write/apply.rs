@@ -1,5 +1,6 @@
 use super::super::support::*;
 use super::super::*;
+use ferris_core::hooks::HookPoint;
 use ferris_core::{DocumentError, Error, Result, Value};
 use ferris_db::Tx;
 
@@ -11,9 +12,12 @@ impl DocumentEngine {
     /// and rolls the whole thing back, so a multi-DocType hook cannot leave a
     /// half-written page behind. Per-document before-hooks run as usual;
     /// after-hooks (`AfterInsert`/`AfterSave`/`OnUpdate`) run inside the
-    /// transaction, exactly like [`Self::create_bulk`]. Returns the documents
-    /// written by `Upsert`/`Update` ops, in op order (`Delete` contributes
-    /// none).
+    /// transaction, exactly like [`Self::create_bulk`]. A `Delete` op is
+    /// persisted inside the transaction but its `OnTrash`/`AfterDelete` hooks
+    /// run once the whole batch has committed (the row must be gone, and a hook
+    /// error must not roll back a delete the caller already sees as done).
+    /// Returns the documents written by `Upsert`/`Update` ops, in op order
+    /// (`Delete` contributes none).
     ///
     /// # Errors
     ///
@@ -52,10 +56,14 @@ impl DocumentEngine {
 
         let mut tx = self.db.begin().await?;
         let mut out = Vec::with_capacity(ops.len());
-        let result = self.apply_all(&mut tx, &ops, &side_tables, &mut out).await;
+        let mut deleted: Vec<Option<Value>> = Vec::with_capacity(ops.len());
+        let result = self
+            .apply_all(&mut tx, &ops, &side_tables, &mut out, &mut deleted)
+            .await;
         match result {
             Ok(()) => {
                 tx.commit().await?;
+                run_deleted_hooks(&ops, &mut deleted).await?;
                 Ok(out)
             }
             Err(e) => {
@@ -74,12 +82,14 @@ impl DocumentEngine {
         ops: &[ApplyOp<'_>],
         side_tables: &[String],
         out: &mut Vec<Value>,
+        deleted: &mut Vec<Option<Value>>,
     ) -> Result<()> {
         for op in ops {
             let mut sink = WriteSink::Tx(&mut *tx);
             match &op.op {
                 ApplyKind::Upsert(data) => {
                     out.push(self.apply_upsert(&mut sink, &op.ctx, data.clone()).await?);
+                    deleted.push(None);
                 }
                 ApplyKind::Update { name, data } => {
                     let table = table_name(&op.ctx.doctype)?;
@@ -87,11 +97,14 @@ impl DocumentEngine {
                         self.update_via(&mut sink, &table, &op.ctx, name, data.clone())
                             .await?,
                     );
+                    deleted.push(None);
                 }
                 ApplyKind::Delete { name } => {
                     let table = table_name(&op.ctx.doctype)?;
-                    self.delete_via(&mut sink, &table, &op.ctx, name, side_tables)
+                    let removed = self
+                        .delete_via(&mut sink, &table, &op.ctx, name, side_tables)
                         .await?;
+                    deleted.push(Some(removed));
                 }
             }
         }
@@ -148,4 +161,26 @@ impl DocumentEngine {
             Err(e) => Err(e),
         }
     }
+}
+
+/// Run the post-delete lifecycle for every `Delete` op, **after** the batch
+/// committed.
+///
+/// `OnTrash` first (the historical Ferris point), then `AfterDelete` (Frappe's
+/// `after_delete`). Each op keeps its own context, so `write-disposition.silent`
+/// on a delete suppresses only the plugin forwarder of that op; the other global
+/// hooks still observe the removal. A hook error surfaces after the commit, the
+/// same contract as a single [`DocumentEngine::delete`].
+async fn run_deleted_hooks(ops: &[ApplyOp<'_>], deleted: &mut [Option<Value>]) -> Result<()> {
+    for (op, document) in ops.iter().zip(deleted.iter_mut()) {
+        let ApplyKind::Delete { name } = &op.op else {
+            continue;
+        };
+        let Some(document) = document.as_mut() else {
+            continue;
+        };
+        run_hooks(&op.ctx, name, document, false, HookPoint::OnTrash).await?;
+        run_hooks(&op.ctx, name, document, false, HookPoint::AfterDelete).await?;
+    }
+    Ok(())
 }

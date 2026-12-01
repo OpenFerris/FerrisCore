@@ -49,12 +49,60 @@ pub fn user_meta() -> DoctypeMeta {
              names, written and read by the login and permission paths. No other \
              table grants a role.",
         ))
+        .field(
+            FieldMeta::json("allow_modules")
+                .label("Allow Modules")
+                .default_value("[]")
+                .description(
+                    "Optional JSON array of module names this account may see in \
+                     the Desk. Empty means every module. Does not grant access: \
+                     the server still authorizes each document.",
+                ),
+        )
         // Credentials and secrets. A `Password` field is hashed on write and
         // masked on read by the document engine (`ferris_core::password`); a
         // `permlevel` of 1 makes the field administrator-only, so it is stripped
         // from any read a non-administrator performs.
         .field(FieldMeta::data("language").label("Language"))
         .field(FieldMeta::data("timezone").label("Timezone"))
+        // Per-user Desk preferences. These are ordinary, `permlevel` 0 fields
+        // (not secrets and not authorization state) so the User form can render
+        // them and the Desk can own them through `/api/auth/preferences`. The
+        // JSON columns hold opaque objects the UI defines; the server only
+        // guarantees they are objects.
+        .field(FieldMeta::tab_break("tab_preferences").label("Preferences"))
+        .field(FieldMeta::section_break("section_desk").label("Desk"))
+        .field(
+            FieldMeta::data("theme")
+                .label("Theme")
+                .max_length(64)
+                .description("Desk theme id. Empty follows the browser preference."),
+        )
+        .field(
+            FieldMeta::json("sidebar_preferences")
+                .label("Sidebar Preferences")
+                .default_value("{}"),
+        )
+        .field(
+            FieldMeta::json("mobile_preferences")
+                .label("Mobile Preferences")
+                .default_value("{}"),
+        )
+        .field(
+            FieldMeta::json("view_preferences")
+                .label("Saved View Preferences")
+                .default_value("{}"),
+        )
+        .field(
+            FieldMeta::json("search_preferences")
+                .label("Search Preferences")
+                .default_value("{}"),
+        )
+        .field(
+            FieldMeta::json("tree_preferences")
+                .label("Tree Preferences")
+                .default_value("{}"),
+        )
         .field(FieldMeta::tab_break("tab_security").label("Security"))
         .field(FieldMeta::section_break("section_credentials").label("Credentials"))
         .field(

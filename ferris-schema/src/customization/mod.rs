@@ -123,10 +123,25 @@ pub(crate) fn cache_meta(pool_id: u64, doctype: &str, generation: (u64, u64), me
         );
 }
 
+/// Serializes the first customization-table creation.
+///
+/// Several cold requests resolve effective metadata at once; the readiness set
+/// is checked before an `await`, so without this lock they all run `init()` and
+/// SQLite refuses every DDL but one.
+static INIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Create the customization tables once per database handle.
 // `Error` is the crate-wide type; boxing it would leak into every caller.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn ensure_tables(pool: &Db) -> Result<()> {
+    if meta_initialised()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&pool.id())
+    {
+        return Ok(());
+    }
+    let _guard = INIT_LOCK.lock().await;
     if meta_initialised()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

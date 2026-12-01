@@ -13,6 +13,7 @@ mfa_code = "Código de verificación"
 mfa_verify = "Verificar"
 error.empty_credentials = "Introduce tu correo y contraseña"
 error.empty_code = "Introduce el código de verificación"
+forgot = "¿Olvidaste tu contraseña?"
 oauth_continue = "o continúa con"
 
 [common]
@@ -21,6 +22,8 @@ save = "Guardar"
 close = "Cerrar"
 loading = "Cargando…"
 error = "Algo salió mal"
+skip_to_content = "Saltar al contenido"
+back = "Atrás"
 
 [nav]
 desk = "Escritorio"

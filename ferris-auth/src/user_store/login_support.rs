@@ -258,7 +258,7 @@ impl UserStore {
 /// `locked_until` is native `TIMESTAMP`/`DATETIME` on Postgres and MySQL; the
 /// space-separated string the write binds only lands there through the cast.
 /// SQLite stores dates as text and takes the value directly.
-const fn datetime_placeholder(dialect: Dialect) -> &'static str {
+pub(crate) const fn datetime_placeholder(dialect: Dialect) -> &'static str {
     match dialect {
         Dialect::Postgres => "CAST(? AS TIMESTAMP)",
         Dialect::MySQL => "CAST(? AS DATETIME)",

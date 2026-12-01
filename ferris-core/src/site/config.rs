@@ -91,6 +91,23 @@ pub struct SiteConfig {
     pub default_locale: String,
     /// Locales this site advertises through `GET /api/i18n`.
     pub supported_locales: Vec<String>,
+    /// `allow_cors` from the effective config (site over common). `None` keeps
+    /// the bench's `[server] enable_cors`; `Some(false)` disables it.
+    pub allow_cors: Option<bool>,
+    /// `max_file_size` in **bytes**, as Frappe stores it. The CLI maps it to
+    /// the engine's `max_file_size_mb`; `None` keeps `[files]`.
+    pub max_file_size: Option<u64>,
+    /// Arbitrary keys from this site's `site_config.json` — the `frappe.conf`
+    /// equivalent. Kept verbatim so a key this build does not know survives a
+    /// read/write round trip.
+    pub extra: BTreeMap<String, serde_json::Value>,
+    /// The optional `extra_config` object, also preserved verbatim and applied
+    /// after [`SiteConfig::extra`] when looking a key up.
+    pub extra_config: BTreeMap<String, serde_json::Value>,
+    /// Arbitrary keys from `common_site_config.json`, the deployment-wide
+    /// defaults. They are **not** written back into `site_config.json`; the
+    /// site's own keys win. [`SiteConfig::conf`] exposes the merged view.
+    pub common: BTreeMap<String, serde_json::Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -114,6 +131,11 @@ impl SiteConfig {
             app_versions: BTreeMap::new(),
             default_locale: DEFAULT_LOCALE.to_string(),
             supported_locales: default_supported_locales(),
+            allow_cors: None,
+            max_file_size: None,
+            extra: BTreeMap::new(),
+            extra_config: BTreeMap::new(),
+            common: BTreeMap::new(),
             created_at: now,
             updated_at: now,
         }
@@ -131,61 +153,136 @@ impl SiteConfig {
     /// implement (an unknown `db_type` or `db_ssl_mode`) — reported instead of
     /// silently falling back to Postgres.
     pub fn from_json(json: &str, name_hint: &str) -> Result<Self> {
-        let file: SiteFile = serde_json::from_str(json)?;
-        let name = if file.name.trim().is_empty() {
+        Self::from_json_with_common(json, None, name_hint)
+    }
+
+    /// Parse a site file merged under `common_site_config.json`.
+    ///
+    /// The merge follows Frappe's precedence inside the files themselves:
+    /// `site_config.json` > `common_site_config.json` > the documented
+    /// default. Environment variables are applied later by the CLI (and win
+    /// over both). A missing or blank common file is not an error.
+    ///
+    /// Unknown keys are preserved: the site's own keys live in
+    /// [`SiteConfig::extra`]/[`SiteConfig::extra_config`], the common ones in
+    /// [`SiteConfig::common`]. Only the site's keys are written back by
+    /// [`SiteConfig::to_json`], so loading a site never copies the deployment
+    /// defaults into its own file.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`SiteConfig::from_json`], plus a malformed common file.
+    pub fn from_json_with_common(
+        json: &str,
+        common_json: Option<&str>,
+        name_hint: &str,
+    ) -> Result<Self> {
+        let site_raw: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json)?;
+        let site_file: SiteFile =
+            serde_json::from_value(serde_json::Value::Object(site_raw.clone()))?;
+
+        let mut common_file = None;
+        let mut effective = site_file.clone();
+        if let Some(common_json) = common_json
+            && !common_json.trim().is_empty()
+        {
+            let common_raw: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(common_json)?;
+            let parsed: SiteFile =
+                serde_json::from_value(serde_json::Value::Object(common_raw.clone()))?;
+            let mut merged = common_raw;
+            merged.extend(site_raw);
+            effective = serde_json::from_value(serde_json::Value::Object(merged))?;
+            common_file = Some(parsed);
+        }
+
+        // `name` is the directory identity, never a deployment-wide default.
+        let name = if site_file.name.trim().is_empty() {
             name_hint.to_string()
         } else {
-            file.name
+            site_file.name
         };
         if !is_valid_site_name(&name) {
             return Err(Error::Validation(ValidationError::Invalid(format!(
                 "invalid site name `{name}`: use letters, digits, `.`, `-` or `_`"
             ))));
         }
-        let r#type = parse_db_type(&file.db_type)?;
-        let db_name = if file.db_name.trim().is_empty() {
+        let r#type = parse_db_type(&effective.db_type)?;
+        let db_name = if effective.db_name.trim().is_empty() {
             database_name(&name)
         } else {
-            file.db_name
+            effective.db_name
         };
         let database = DatabaseConfig {
             r#type,
-            host: non_empty(file.db_host, "127.0.0.1"),
-            port: if file.db_port == 0 {
+            host: non_empty(effective.db_host, "127.0.0.1"),
+            port: if effective.db_port == 0 {
                 default_port(r#type)
             } else {
-                file.db_port
+                effective.db_port
             },
             name: db_name.clone(),
-            user: non_empty(file.db_user, &db_name),
-            password: file.db_password,
+            user: non_empty(effective.db_user, &db_name),
+            password: effective.db_password,
             max_connections: 10,
             min_connections: 2,
             connect_timeout_secs: 10,
             idle_timeout_secs: 300,
             max_lifetime_secs: 1800,
-            ssl_mode: parse_ssl_mode(&file.db_ssl_mode)?,
+            ssl_mode: parse_ssl_mode(&effective.db_ssl_mode)?,
             schema: None,
         };
+        let mut common = common_file
+            .as_ref()
+            .map(|file| file.extra.clone())
+            .unwrap_or_default();
+        if let Some(file) = &common_file {
+            common.extend(file.extra_config.clone());
+        }
         Ok(Self {
-            host_name: if file.host_name.trim().is_empty() {
+            host_name: if effective.host_name.trim().is_empty() {
                 name.clone()
             } else {
-                file.host_name
+                effective.host_name
             },
             name,
-            enabled: file.enabled,
+            enabled: effective.enabled,
             database,
-            redis_url: non_empty(file.redis_url, DEFAULT_REDIS_URL),
-            files_path: PathBuf::from(file.files_path),
-            apps: file.apps,
-            plugins: file.plugins,
-            app_versions: file.app_versions,
-            default_locale: non_empty(file.default_locale, DEFAULT_LOCALE),
-            supported_locales: normalize_locales(file.supported_locales),
-            created_at: file.created_at.unwrap_or_else(Utc::now),
-            updated_at: file.updated_at.unwrap_or_else(Utc::now),
+            redis_url: non_empty(effective.redis_url, DEFAULT_REDIS_URL),
+            files_path: PathBuf::from(effective.files_path),
+            apps: effective.apps,
+            plugins: effective.plugins,
+            app_versions: effective.app_versions,
+            default_locale: non_empty(effective.default_locale, DEFAULT_LOCALE),
+            supported_locales: normalize_locales(effective.supported_locales),
+            allow_cors: effective.allow_cors,
+            max_file_size: effective.max_file_size,
+            extra: site_file.extra,
+            extra_config: site_file.extra_config,
+            common,
+            created_at: effective.created_at.unwrap_or_else(Utc::now),
+            updated_at: effective.updated_at.unwrap_or_else(Utc::now),
         })
+    }
+
+    /// A value from the arbitrary (`frappe.conf`) layer: the site's own
+    /// `extra_config` wins over its top-level unknown keys, and both win over
+    /// the common file.
+    #[must_use]
+    pub fn conf(&self, key: &str) -> Option<&serde_json::Value> {
+        self.extra_config
+            .get(key)
+            .or_else(|| self.extra.get(key))
+            .or_else(|| self.common.get(key))
+    }
+
+    /// The effective arbitrary keys, site over common, sorted by name.
+    #[must_use]
+    pub fn conf_values(&self) -> BTreeMap<String, serde_json::Value> {
+        let mut values = self.common.clone();
+        values.extend(self.extra_config.clone());
+        values.extend(self.extra.clone());
+        values
     }
 
     /// Render the JSON written to `site_config.json`.
@@ -206,6 +303,10 @@ impl SiteConfig {
             app_versions: self.app_versions.clone(),
             default_locale: self.default_locale.clone(),
             supported_locales: self.supported_locales.clone(),
+            allow_cors: self.allow_cors,
+            max_file_size: self.max_file_size,
+            extra_config: self.extra_config.clone(),
+            extra: self.extra.clone(),
             created_at: Some(self.created_at),
             updated_at: Some(self.updated_at),
             db_name: self.database.name.clone(),
@@ -221,7 +322,10 @@ impl SiteConfig {
 }
 
 /// The on-disk shape: Ferris keys plus Frappe's flat database keys.
-#[derive(Debug, Serialize, Deserialize)]
+///
+/// `extra` is a `flatten` map on purpose: a key this build does not know is
+/// kept and written back instead of being silently discarded.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct SiteFile {
     // `name` is kept so a file can move with its directory; the directory name
     // is authoritative and fills it when the key is absent.
@@ -245,6 +349,17 @@ struct SiteFile {
     default_locale: String,
     #[serde(default = "default_supported_locales")]
     supported_locales: Vec<String>,
+    // Engine-mapped Frappe keys. `None` keeps the bench value; the CLI maps
+    // both onto its own config. Keys without an engine equivalent stay in
+    // `extra` and are documented as not mapped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allow_cors: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_file_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    extra_config: BTreeMap<String, serde_json::Value>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     created_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -264,6 +379,17 @@ struct SiteFile {
     db_password: String,
     #[serde(default)]
     db_ssl_mode: String,
+}
+
+/// The arbitrary keys of a JSON object (used for `common_site_config.json`,
+/// whose `default_site`/`serve_default_site` are read by [`SiteManager`]).
+///
+/// [`SiteManager`]: super::SiteManager
+pub(super) fn extra_values(json: &str) -> Result<BTreeMap<String, serde_json::Value>> {
+    let file: SiteFile = serde_json::from_str(json)?;
+    let mut values = file.extra;
+    values.extend(file.extra_config);
+    Ok(values)
 }
 
 fn non_empty(value: String, fallback: &str) -> String {

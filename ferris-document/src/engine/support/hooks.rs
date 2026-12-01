@@ -8,16 +8,45 @@
 //! The order, once, for every write:
 //!
 //! * **Insert**: [`HookPoint::BeforeNaming`] → [`HookPoint::BeforeValidate`] →
-//!   [`HookPoint::Validate`] → [`HookPoint::BeforeInsert`] → row write →
-//!   [`HookPoint::AfterInsert`] → [`HookPoint::OnUpdate`].
-//! * **Update**: [`HookPoint::BeforeValidate`] → [`HookPoint::Validate`] →
-//!   [`HookPoint::BeforeSave`] →
+//!   [`HookPoint::BeforeInsert`] → schema validation → [`HookPoint::Validate`]
+//!   → row write → [`HookPoint::AfterInsert`] → [`HookPoint::OnUpdate`].
+//! * **Update**: [`HookPoint::BeforeValidate`] → schema validation →
+//!   [`HookPoint::Validate`] → [`HookPoint::BeforeSave`] →
 //!   [`HookPoint::BeforeUpdateAfterSubmit`] (only for a submitted row whose
 //!   non-engine fields changed) → row write → [`HookPoint::AfterSave`] →
 //!   [`HookPoint::OnUpdate`] →
 //!   [`HookPoint::OnUpdateAfterSubmit`] (same submitted/changed condition) →
 //!   [`HookPoint::OnChange`] (any non-engine change).
+//! * **Submit**: [`HookPoint::BeforeValidate`] → schema validation →
+//!   [`HookPoint::Validate`] → [`HookPoint::BeforeSubmit`] → row write →
+//!   [`HookPoint::OnSubmit`] → [`HookPoint::OnUpdate`] →
+//!   [`HookPoint::OnChange`].
+//! * **Cancel**: [`HookPoint::BeforeCancel`] → row write →
+//!   [`HookPoint::OnCancel`] → [`HookPoint::OnChange`].
+//! * **Delete**: [`HookPoint::BeforeDelete`] → row delete → commit →
+//!   [`HookPoint::OnTrash`] → [`HookPoint::AfterDelete`]. The batch path
+//!   (`DocumentEngine::apply`) runs the same two post-delete points after its
+//!   transaction commits, so a batched delete is not silent.
 //! * **Rename**: [`HookPoint::BeforeRename`] → rename → [`HookPoint::AfterRename`].
+//!
+//! `BeforeInsert` deliberately runs **before** schema validation, as Frappe's
+//! `before_insert` is documented to; a controller may fill or rewrite a field
+//! the validator would otherwise reject, and the value it leaves is the one
+//! validated and persisted. `Validate` still runs after the schema check, so a
+//! `Validate` hook never masks an undeclared/ill-typed field.
+//!
+//! Frappe's `autoname`, `db_insert` and `db_update` have **no** hook here:
+//! naming is driven by the declared `NamingType` (`ferris-schema` metadata) and
+//! the physical insert/update is the engine's own. When a data source lives
+//! outside the document tables, the equivalent extension point is
+//! [`VirtualDoctypeProvider`](crate::VirtualDoctypeProvider), whose
+//! `create`/`update` methods own that storage. Empty controller hooks are
+//! deliberately not declared.
+//!
+//! `OnChange` is **not** emitted by an insert: a create has no previous state
+//! to diff. Frappe fires the field-change event on the initial assignment; the
+//! divergence is documented and the persisted write is the authoritative state.
+//! An update and a submit (which changes `docstatus`) do emit it once.
 //!
 //! [`run_hooks_with_metadata`] is the metadata-carrying form. Rename needs the
 //! old and new names in `HookContext.metadata`; every existing call site keeps

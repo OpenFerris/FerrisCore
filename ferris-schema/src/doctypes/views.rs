@@ -32,7 +32,20 @@ pub fn report_meta() -> DoctypeMeta {
             .in_list_view(),
         )
         .field(FieldMeta::code("query").label("Query"))
-        .field(FieldMeta::code("script").label("Script").options("Python"))
+        .field(FieldMeta::code("script")
+                .label("Script")
+                .options("Rhai")
+                .description("Rhai source. For a Script Report, return #{ columns, rows } or an array of maps; query(sql) is read-only."))
+        .field(
+            FieldMeta::json("allowed_roles")
+                .label("Allowed Roles")
+                .default_value("[]")
+                .description(
+                    "JSON array of roles allowed to open this report. Empty means \
+                     `System Manager` only; `All` opens it to every authenticated \
+                     user. The server rechecks it; hiding the report is not a grant.",
+                ),
+        )
         .permission(system_manager())
 }
 
@@ -402,5 +415,9 @@ pub fn page_meta() -> DoctypeMeta {
         .field(FieldMeta::data("icon").label("Icon"))
         .field(FieldMeta::link("module", "Module Def").label("Module"))
         .field(FieldMeta::check("standard").label("Standard"))
+        // Page visibility is the ordinary `DocPerm` matrix: a role granted
+        // `read` on `Page` opens it, and System Manager keeps the declaration's
+        // blanket grant. A second `allowed_roles` field here would be a
+        // parallel policy the generic resource route does not read.
         .permission(system_manager())
 }

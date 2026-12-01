@@ -136,6 +136,15 @@ pub struct Db {
 /// Source of [`Db::id`] values.
 static NEXT_DB_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Serializes schema writes (DDL) process-wide.
+///
+/// Several cold requests can create lazily-ensured tables or add columns at the
+/// same time. SQLite allows one writer and rejects the rest with
+/// `database is locked`; PostgreSQL can deadlock on concurrent `ALTER TABLE`.
+/// DDL is rare, so one async mutex is cheap and makes the schema path
+/// deterministic.
+static DDL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 impl std::fmt::Debug for Db {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Db")
@@ -221,11 +230,15 @@ impl Db {
     /// Run a statement, returning how many rows it changed.
     pub async fn execute(&self, stmt: &Stmt) -> Result<Affected> {
         let stmt = stmt.for_dialect(self.dialect);
-        match &self.pool {
+        let result = match &self.pool {
             DbPool::Sqlite(pool) => driver::execute::<Sqlite, _>(pool, stmt.as_ref()).await,
             DbPool::Postgres(pool) => driver::execute::<Postgres, _>(pool, stmt.as_ref()).await,
             DbPool::MySql(pool) => driver::execute::<MySql, _>(pool, stmt.as_ref()).await,
+        };
+        if let Err(error) = &result {
+            tracing::debug!(statement = stmt.sql(), %error, "query failed");
         }
+        result
     }
 
     /// Run a DDL script, tolerating an index/column that already exists.
@@ -235,6 +248,8 @@ impl Db {
     /// normal idempotent case, not an error. Migrations use the strict
     /// [`Self::execute_script`] instead.
     pub async fn execute_script_tolerant(&self, sql: &str) -> Result<()> {
+        // `execute_script` takes the schema lock; taking it here too would
+        // deadlock on the same task.
         match self.execute_script(sql).await {
             Ok(()) => Ok(()),
             Err(error) if is_duplicate_index(&error) || is_duplicate_column(&error) => Ok(()),
@@ -247,43 +262,60 @@ impl Db {
     /// Dialect-aware DDL needs this: a table plus its indexes is more than one
     /// statement.
     pub async fn execute_script(&self, sql: &str) -> Result<()> {
-        match &self.pool {
+        let _guard = DDL_LOCK.lock().await;
+        let result = match &self.pool {
             DbPool::Sqlite(pool) => driver::script::<Sqlite, _>(pool, sql).await,
             DbPool::Postgres(pool) => driver::script::<Postgres, _>(pool, sql).await,
             DbPool::MySql(pool) => driver::script::<MySql, _>(pool, sql).await,
+        };
+        if let Err(error) = &result {
+            tracing::debug!(statement = sql, %error, "script failed");
         }
+        result
     }
 
     /// Fetch every row.
     pub async fn fetch_all(&self, stmt: &Stmt) -> Result<Vec<Row>> {
         let stmt = stmt.for_dialect(self.dialect);
-        match &self.pool {
+        let result = match &self.pool {
             DbPool::Sqlite(pool) => driver::fetch_all::<Sqlite, _>(pool, stmt.as_ref()).await,
             DbPool::Postgres(pool) => driver::fetch_all::<Postgres, _>(pool, stmt.as_ref()).await,
             DbPool::MySql(pool) => driver::fetch_all::<MySql, _>(pool, stmt.as_ref()).await,
+        };
+        if let Err(error) = &result {
+            tracing::debug!(statement = stmt.sql(), %error, "query failed");
         }
+        result
     }
 
     /// Fetch the first row, or `None` when there is none.
     pub async fn fetch_optional(&self, stmt: &Stmt) -> Result<Option<Row>> {
         let stmt = stmt.for_dialect(self.dialect);
-        match &self.pool {
+        let result = match &self.pool {
             DbPool::Sqlite(pool) => driver::fetch_optional::<Sqlite, _>(pool, stmt.as_ref()).await,
             DbPool::Postgres(pool) => {
                 driver::fetch_optional::<Postgres, _>(pool, stmt.as_ref()).await
             }
             DbPool::MySql(pool) => driver::fetch_optional::<MySql, _>(pool, stmt.as_ref()).await,
+        };
+        if let Err(error) = &result {
+            tracing::debug!(statement = stmt.sql(), %error, "query failed");
         }
+        result
     }
 
     /// Fetch exactly one row, erroring when there is none.
     pub async fn fetch_one(&self, stmt: &Stmt) -> Result<Row> {
         let stmt = stmt.for_dialect(self.dialect);
-        match &self.pool {
+        let result = match &self.pool {
             DbPool::Sqlite(pool) => driver::fetch_one::<Sqlite, _>(pool, stmt.as_ref()).await,
             DbPool::Postgres(pool) => driver::fetch_one::<Postgres, _>(pool, stmt.as_ref()).await,
             DbPool::MySql(pool) => driver::fetch_one::<MySql, _>(pool, stmt.as_ref()).await,
+        };
+        if let Err(error) = &result {
+            tracing::debug!(statement = stmt.sql(), %error, "query failed");
         }
+        result
     }
 
     /// Fetch a single scalar from the first column of the first row.
@@ -297,13 +329,17 @@ impl Db {
             + Type<MySql>,
     {
         let stmt = stmt.for_dialect(self.dialect);
-        match &self.pool {
+        let result = match &self.pool {
             DbPool::Sqlite(pool) => driver::fetch_scalar::<Sqlite, _, T>(pool, stmt.as_ref()).await,
             DbPool::Postgres(pool) => {
                 driver::fetch_scalar::<Postgres, _, T>(pool, stmt.as_ref()).await
             }
             DbPool::MySql(pool) => driver::fetch_scalar::<MySql, _, T>(pool, stmt.as_ref()).await,
+        };
+        if let Err(error) = &result {
+            tracing::debug!(statement = stmt.sql(), %error, "query failed");
         }
+        result
     }
 
     /// How many rows `stmt` matches.
@@ -337,6 +373,7 @@ impl Db {
 
     /// Create `table` if absent.
     pub async fn ensure_table(&self, table: &str, columns: &[crate::sql::Column]) -> Result<()> {
+        let _guard = DDL_LOCK.lock().await;
         let sql = crate::sql::create_table(self.dialect, table, columns)?;
         self.execute(&Stmt::raw(sql)).await.map(|_| ())
     }
@@ -366,6 +403,27 @@ impl Db {
         Ok(row.is_some())
     }
 
+    /// Drop `table`, if it exists.
+    ///
+    /// Only the runtime `DocType` lifecycle calls this: dropping a document
+    /// table is the irreversible half of deleting a custom `DocType`. The name
+    /// is validated through [`Ident`](crate::sql::Ident) and quoted by the
+    /// dialect, so it can never carry SQL. `IF EXISTS` keeps a re-run idempotent
+    /// when a previous attempt dropped the table but failed to clean the
+    /// metadata.
+    ///
+    /// # Errors
+    ///
+    /// An invalid table name or a database failure from the `DROP TABLE`.
+    #[allow(clippy::result_large_err)] // `ferris_core::Error` is the shared taxonomy.
+    pub async fn drop_table(&self, table: &str) -> Result<()> {
+        let _guard = DDL_LOCK.lock().await;
+        let quoted = crate::sql::Ident::new(table)?.quote(self.dialect);
+        self.execute(&Stmt::raw(format!("DROP TABLE IF EXISTS {quoted}")))
+            .await
+            .map(|_| ())
+    }
+
     /// Create index `name` if absent.
     ///
     /// Tolerates a duplicate-name error, which is what makes it idempotent on
@@ -377,6 +435,7 @@ impl Db {
         columns: &[&str],
         unique: bool,
     ) -> Result<()> {
+        let _guard = DDL_LOCK.lock().await;
         let sql = crate::sql::ensure_index(self.dialect, name, table, columns, unique)?;
         match self.execute(&Stmt::raw(sql)).await {
             Ok(_) => Ok(()),
@@ -399,6 +458,7 @@ impl Db {
         field: &str,
         unique: bool,
     ) -> Result<()> {
+        let _guard = DDL_LOCK.lock().await;
         for sql in crate::sql::ensure_json_index(self.dialect, name, table, field, unique)? {
             match self.execute(&Stmt::raw(sql)).await {
                 Ok(_) => {}
@@ -422,6 +482,7 @@ impl Db {
     /// is consumed and reported as success.
     #[allow(clippy::result_large_err)] // the crate-wide `Error` type is intentionally unchanged
     pub async fn ensure_column(&self, table: &str, column: &crate::sql::Column) -> Result<()> {
+        let _guard = DDL_LOCK.lock().await;
         let sql = crate::sql::add_column(self.dialect, table, column)?;
         match self.execute(&Stmt::raw(sql)).await {
             Ok(_) => Ok(()),

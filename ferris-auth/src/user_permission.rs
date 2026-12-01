@@ -326,6 +326,7 @@ pub async fn install(db: &Db) -> Result<()> {
 
 /// Forget every loaded rule. Tests use it; a server keeps the snapshot.
 pub fn clear() {
+    cache::stop_background();
     SNAPSHOT
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -503,7 +504,16 @@ fn register_hooks(db: &Db) {
 }
 
 /// Reject `hide_descendants` on a target that is not a tree `DocType`.
-fn validate_rule_values(hide: bool, allow: &str) -> Result<()> {
+///
+/// Public so the admin API (`ferris-api`) applies the same rule before it
+/// stores a row when the store was built without the boot-time hooks. The
+/// `BeforeValidate` hook and this function are one policy, not two.
+///
+/// # Errors
+///
+/// [`Error::Validation`] when `hide` is set and `allow` is empty, unknown or
+/// not a tree `DocType`.
+pub fn validate_rule_values(hide: bool, allow: &str) -> Result<()> {
     if !hide {
         return Ok(());
     }

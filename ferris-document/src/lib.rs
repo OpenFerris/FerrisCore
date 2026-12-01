@@ -33,8 +33,9 @@ pub use document::{ChildDocument, Document, DocumentExt};
 pub use engagement::{CommentStore, DocComment, EngagementPage, LikeState, LikeStore};
 pub use engine::{
     ApplyKind, ApplyOp, DocumentEngine, EngineContext, ListQuery, SYSTEM_FIELDS,
-    VirtualDoctypeProvider, VirtualFieldProvider, register_virtual_doctype, register_virtual_field,
-    table_name,
+    VirtualDoctypeProvider, VirtualFieldContextProvider, VirtualFieldProvider,
+    register_virtual_doctype, register_virtual_field, register_virtual_field_with_context,
+    table_name, user_permission_allows_document,
 };
 pub use ferris_core::DocStatus;
 pub use filters::{FilterOp, ListFilter, parse_list_filters};
@@ -50,3 +51,47 @@ pub use workflow::{
 /// The schema-of-schema DocTypes (`DocType`, `DocField`), owned by the document
 /// engine crate and registered by the host's DocType catalog.
 pub use doctypes::{DOCFIELD, DOCTYPE, DoctypeStore, SyncReport};
+
+/// One process-wide lock for the tests that mutate process-wide state.
+///
+/// The permission engine and the `User Permission` source are globals with no
+/// per-test reset; a test binary that installs them from two threads reads the
+/// other test's policies. Test modules take this lock for the whole body
+/// instead of each keeping a private mutex that cannot see the others.
+#[cfg(test)]
+pub(crate) mod test_scope {
+    use std::cell::Cell;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    static PROCESS: Mutex<()> = Mutex::new(());
+
+    thread_local! {
+        /// How many scopes this thread holds. A test that nests two fixtures
+        /// (a policy engine and a `User Permission` source, say) takes the
+        /// process lock once instead of deadlocking on a non-reentrant mutex.
+        static DEPTH: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// A held scope; the outermost `lock()` owns the real mutex.
+    pub(crate) struct ScopeGuard {
+        // Held for its `Drop`; never read.
+        _guard: Option<MutexGuard<'static, ()>>,
+    }
+
+    impl Drop for ScopeGuard {
+        fn drop(&mut self) {
+            DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+
+    /// Hold the process-wide test lock until the returned guard is dropped.
+    pub(crate) fn lock() -> ScopeGuard {
+        let depth = DEPTH.with(|depth| {
+            let current = depth.get();
+            depth.set(current + 1);
+            current
+        });
+        let guard = (depth == 0).then(|| PROCESS.lock().unwrap_or_else(PoisonError::into_inner));
+        ScopeGuard { _guard: guard }
+    }
+}

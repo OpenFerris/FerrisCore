@@ -430,8 +430,21 @@ mod write;
 pub use support::SYSTEM_FIELDS;
 pub(crate) use support::is_engine_field;
 pub use support::{
-    VirtualDoctypeProvider, VirtualFieldProvider, register_virtual_doctype, register_virtual_field,
+    VirtualDoctypeProvider, VirtualFieldContextProvider, VirtualFieldProvider,
+    register_virtual_doctype, register_virtual_field, register_virtual_field_with_context,
 };
+
+/// Whether the installed `User Permission` rules admit `document`.
+///
+/// This is the same predicate the engine applies row by row on reads and
+/// writes, exposed so `platform.can` can answer a row-level question instead of
+/// only the DocType-level policy. `ctx.meta` must be the effective metadata
+/// (the link fields are what make a rule about another DocType reachable), and
+/// `ctx.user` is the caller being asked about; a superuser is unrestricted.
+#[must_use]
+pub fn user_permission_allows_document(ctx: &EngineContext<'_>, document: &Value) -> bool {
+    support::user_permission_allows(ctx, document)
+}
 
 #[cfg(test)]
 mod tests;

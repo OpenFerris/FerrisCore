@@ -90,11 +90,110 @@ fn paths(methods: &[String]) -> Value {
                 "requestBody": json_body("Document"),
                 "responses": { "200": response_with("Document") }
             },
+            "patch": {
+                "summary": "Patch the supplied fields of a document (db_set)",
+                "tags": ["resource"],
+                "parameters": [path_param("doctype"), path_param("name")],
+                "requestBody": json_body("Document"),
+                "responses": {
+                    "200": response_with("Document"),
+                    "400": response_with("Error"),
+                    "403": response_with("Error")
+                }
+            },
             "delete": {
                 "summary": "Delete a document",
                 "tags": ["resource"],
                 "parameters": [path_param("doctype"), path_param("name")],
                 "responses": { "204": json!({ "description": "Deleted" }) }
+            }
+        },
+        "/api/resource/{doctype}/aggregate": {
+            "post": {
+                "summary": "One aggregate (count/sum/avg/min/max), optionally grouped by fields",
+                "tags": ["resource"],
+                "parameters": [path_param("doctype")],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": { "$ref": "#/components/schemas/AggregateRequest" }
+                        }
+                    }
+                },
+                "responses": { "200": response_with("AggregateResponse") }
+            }
+        },
+        "/api/workspaces": {
+            "get": {
+                "summary": "List the workspace pages the caller may see",
+                "tags": ["desk"],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "array",
+                                    "items": { "$ref": "#/components/schemas/WorkspacePage" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/api/workspace/{name}": {
+            "get": {
+                "summary": "Read one workspace page with its blocks",
+                "tags": ["desk"],
+                "parameters": [path_param("name")],
+                "responses": {
+                    "200": response_with("WorkspacePage"),
+                    "404": response_with("Error")
+                }
+            },
+            "put": {
+                "summary": "Save a workspace page and regenerate its content",
+                "tags": ["desk"],
+                "parameters": [path_param("name")],
+                "requestBody": json_body("WorkspacePage"),
+                "responses": {
+                    "200": response_with("WorkspacePage"),
+                    "403": response_with("Error")
+                }
+            },
+            "delete": {
+                "summary": "Delete a non-standard workspace page",
+                "tags": ["desk"],
+                "parameters": [path_param("name")],
+                "responses": {
+                    "204": json!({ "description": "Deleted" }),
+                    "400": response_with("Error")
+                }
+            }
+        },
+        "/api/workspace/{name}/reset": {
+            "post": {
+                "summary": "Reapply a standard workspace declaration in place",
+                "tags": ["desk"],
+                "parameters": [path_param("name")],
+                "responses": {
+                    "200": response_with("WorkspacePage"),
+                    "400": response_with("Error")
+                }
+            }
+        },
+        "/api/method/run_doc_method": {
+            "post": {
+                "summary": "Invoke a registered method on one document",
+                "tags": ["method"],
+                "requestBody": json_body("Document"),
+                "responses": {
+                    "200": response_with("Document"),
+                    "403": response_with("Error"),
+                    "404": response_with("Error")
+                }
             }
         },
         "/api/method/{method}": {
@@ -171,6 +270,86 @@ fn paths(methods: &[String]) -> Value {
 fn schemas() -> Value {
     json!({
                 "Document": { "type": "object", "additionalProperties": true },
+                "WorkspacePage": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "properties": {
+                        "name": { "type": "string" },
+                        "label": { "type": "string" },
+                        "module": { "type": "string" },
+                        "standard": { "type": "boolean" },
+                        "public": { "type": "boolean" },
+                        "for_user": { "type": "string" },
+                        "hidden": { "type": "boolean" },
+                        "roles": { "type": "array", "items": { "type": "string" } },
+                        "items": { "type": "array", "items": { "$ref": "#/components/schemas/Document" } },
+                        "blocks": { "$ref": "#/components/schemas/Document" }
+                    }
+                },
+                "AggregateRequest": {
+                    "type": "object",
+                    "properties": {
+                        "operation": { "type": "string" },
+                        "field": { "type": "string", "nullable": true },
+                        "filters": { "description": "Structural filter string, array or object" },
+                        "search": { "type": "string", "nullable": true },
+                        "limit": { "type": "integer", "format": "int32" },
+                        "group_by": {
+                            "oneOf": [
+                                { "type": "string" },
+                                { "type": "array", "items": { "type": "string" } }
+                            ]
+                        },
+                        "aggregates": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["func"],
+                                "properties": {
+                                    "func": { "type": "string" },
+                                    "field": { "type": "string", "nullable": true },
+                                    "alias": { "type": "string", "nullable": true }
+                                }
+                            }
+                        }
+                    }
+                },
+                "AggregateResponse": {
+                    "type": "object",
+                    "properties": {
+                        "doctype": { "type": "string" },
+                        "operation": { "type": "string" },
+                        "field": { "type": "string", "nullable": true },
+                        "value": { "type": "number", "nullable": true },
+                        "count": { "type": "integer", "format": "int64" },
+                        "scanned": { "type": "integer", "format": "int64" },
+                        "total": { "type": "integer", "format": "int64" },
+                        "truncated": { "type": "boolean" },
+                        "group_by": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        },
+                        "columns": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "fieldname": { "type": "string" },
+                                    "label": { "type": "string" },
+                                    "fieldtype": { "type": "string" },
+                                    "kind": { "type": "string", "enum": ["group", "aggregate"] }
+                                }
+                            }
+                        },
+                        "rows": {
+                            "type": "array",
+                            "items": { "type": "object" }
+                        },
+                        "totals": { "type": "object" },
+                        "groups": { "type": "integer", "format": "int64" },
+                        "limit": { "type": "integer", "format": "int32" }
+                    }
+                },
                 "ListResponse": {
                     "type": "object",
                     "properties": {
@@ -278,6 +457,11 @@ mod tests {
         for path in [
             "/api/resource/{doctype}",
             "/api/resource/{doctype}/{name}",
+            "/api/resource/{doctype}/aggregate",
+            "/api/workspaces",
+            "/api/workspace/{name}",
+            "/api/workspace/{name}/reset",
+            "/api/method/run_doc_method",
             "/api/method/{method}",
             "/api/method/ping",
             "/api/method/demo.echo",

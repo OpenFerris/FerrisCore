@@ -40,6 +40,9 @@ fn role_permission_body() -> String {
 /// handler and performs the mutation.
 #[tokio::test]
 async fn cookie_mutations_carry_the_session_csrf_token() {
+    // A valid POST reaches the role-permission handler, which rebuilds the
+    // process-wide engine: hold the shared scope for the whole test.
+    let _scope = crate::test_support::engine_scope();
     let state = test_state().await;
     let login = login_as(&state, &["System Manager"]).await;
     let body = role_permission_body();
@@ -144,6 +147,9 @@ async fn cookie_gets_skip_the_csrf_gate() {
 /// the CSRF gate.
 #[tokio::test]
 async fn api_key_mutations_authenticate_and_skip_csrf() {
+    // A valid POST reaches the role-permission handler, which rebuilds the
+    // process-wide engine: hold the shared scope for the whole test.
+    let _scope = crate::test_support::engine_scope();
     use std::sync::Arc;
 
     let mut state = test_state().await;

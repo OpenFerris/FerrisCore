@@ -233,7 +233,7 @@ async fn distinct_tags_do_not_evict_each_other() {
 /// They were not (`beforeinsert` vs `before_insert`), so this pins the pair.
 #[test]
 fn hook_point_serializes_exactly_as_as_str() {
-    const ALL: [HookPoint; 19] = [
+    const ALL: [HookPoint; 20] = [
         HookPoint::BeforeInsert,
         HookPoint::AfterInsert,
         HookPoint::BeforeSave,
@@ -246,6 +246,7 @@ fn hook_point_serializes_exactly_as_as_str() {
         HookPoint::Validate,
         HookPoint::OnUpdate,
         HookPoint::OnTrash,
+        HookPoint::AfterDelete,
         HookPoint::BeforeNaming,
         HookPoint::BeforeValidate,
         HookPoint::BeforeUpdateAfterSubmit,

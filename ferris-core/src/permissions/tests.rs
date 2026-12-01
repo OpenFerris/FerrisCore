@@ -48,6 +48,147 @@ fn permlevel_access_follows_the_field_rules() {
     assert!(has_permlevel_access(&rules, &admin, Permission::Read, 7));
 }
 
+/// C2: the three delegated/bulk rights survive the row → policy translation
+/// and `set_user_permissions` is a real, parseable permission.
+#[test]
+fn bulk_and_delegated_rights_translate_into_the_policy() {
+    use super::policy::doc_type_policy;
+    use std::str::FromStr;
+    assert_eq!(
+        "set_user_permissions".parse::<Permission>().unwrap(),
+        Permission::SetUserPermissions
+    );
+    let rule = PermissionRule {
+        role: "Delegator".into(),
+        export: true,
+        import: true,
+        set_user_permissions: true,
+        ..Default::default()
+    };
+    let policy = doc_type_policy(
+        "Order",
+        &[rule],
+        super::policy::DocTypeCaps {
+            submittable: false,
+            allow_import: true,
+            allow_export: true,
+        },
+    );
+    let actions = &policy.statements[0].actions;
+    assert!(actions.contains(&Permission::Export));
+    assert!(actions.contains(&Permission::Import));
+    assert!(actions.contains(&Permission::SetUserPermissions));
+
+    // The DocType capabilities still suppress the two bulk rights.
+    let capped = doc_type_policy(
+        "Order",
+        &[PermissionRule {
+            role: "Delegator".into(),
+            export: true,
+            import: true,
+            set_user_permissions: true,
+            ..Default::default()
+        }],
+        super::policy::DocTypeCaps {
+            submittable: false,
+            allow_import: false,
+            allow_export: false,
+        },
+    );
+    let actions = &capped.statements[0].actions;
+    assert!(!actions.contains(&Permission::Export));
+    assert!(!actions.contains(&Permission::Import));
+    assert!(
+        actions.contains(&Permission::SetUserPermissions),
+        "the capability filter must not strip the delegated right"
+    );
+    assert_eq!(
+        Permission::from_str("set_user_permissions").unwrap(),
+        Permission::SetUserPermissions
+    );
+}
+
+/// C6: `Administrator` bypasses every decision like `System Manager`, `Guest`
+/// only reaches a rule that names it, and `All` still reaches an ordinary
+/// signed-in caller.
+#[test]
+fn automatic_roles_have_the_documented_reach() {
+    let engine = PermissionEngine::new();
+    let everyone = Principal::everyone();
+    let guest = user_with_roles(&[GUEST_ROLE]);
+    let member = user_with_roles(&[DESK_USER_ROLE]);
+    let administrator = user_with_roles(&[ADMINISTRATOR_ROLE]);
+
+    // `All` is the authenticated caller's role, not a universal grant by
+    // itself; a policy must still name it.
+    let mut all_engine = PermissionEngine::new();
+    all_engine.add_policy(Policy::new(vec![PolicyStatement::allow(
+        vec![everyone],
+        vec![Permission::Read],
+        vec![Resource::new("doctype", "Notice")],
+    )]));
+    assert_eq!(
+        all_engine.check_principals(
+            &caller_principals(&member),
+            Permission::Read,
+            &Resource::new("doctype", "Notice"),
+            &HashMap::new(),
+        ),
+        Decision::Allow
+    );
+    assert_eq!(
+        all_engine.check_principals(
+            &caller_principals(&guest),
+            Permission::Read,
+            &Resource::new("doctype", "Notice"),
+            &HashMap::new(),
+        ),
+        Decision::Allow,
+        "the engine's `All` is a principal pattern; production only calls it \
+         with an explicit `Guest` identity"
+    );
+
+    // A `Guest` row is a normal role: it reaches only the guest identity.
+    let mut guest_engine = PermissionEngine::new();
+    guest_engine.add_policy(Policy::new(vec![PolicyStatement::allow(
+        vec![Principal::role(GUEST_ROLE)],
+        vec![Permission::Read],
+        vec![Resource::new("doctype", "Public Notice")],
+    )]));
+    assert_eq!(
+        guest_engine.check_principals(
+            &caller_principals(&guest),
+            Permission::Read,
+            &Resource::new("doctype", "Public Notice"),
+            &HashMap::new(),
+        ),
+        Decision::Allow
+    );
+    assert_eq!(
+        guest_engine.check_principals(
+            &caller_principals(&member),
+            Permission::Read,
+            &Resource::new("doctype", "Public Notice"),
+            &HashMap::new(),
+        ),
+        Decision::NotApplicable
+    );
+
+    // Administrator is a bypass in `check_permission`, independent of policy.
+    assert!(is_superuser(&administrator));
+    assert!(is_superuser(&user_with_roles(&[SYSTEM_MANAGER_ROLE])));
+    assert!(!is_superuser(&member));
+    assert_eq!(
+        engine.check(
+            &Principal::role("Nobody"),
+            Permission::Read,
+            &Resource::new("doctype", "Anything"),
+            &HashMap::new(),
+        ),
+        Decision::NotApplicable
+    );
+}
+
 /// `All` is Frappe's "every signed-in user", so its field rule reaches a
 /// caller who does not literally hold the role.
 #[test]
@@ -378,7 +519,7 @@ fn manage_is_rwdelete_on_a_row_and_everything_in_a_policy() {
 
     // …but translating the row must not hand that expansion out: the
     // level-0 rights list omits `Manage`, so a three-right row yields
-    // exactly three rights and never thirteen.
+    // exactly three rights and never fourteen.
     let rights: Vec<Permission> = DOC_RIGHTS
         .iter()
         .copied()

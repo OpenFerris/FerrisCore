@@ -68,7 +68,7 @@ pub async fn has_custom_permission_on(
     owner: Option<&str>,
     perm_type: &str,
 ) -> Result<bool> {
-    if user.has_role(ferris_core::permissions::SYSTEM_MANAGER_ROLE) {
+    if ferris_core::permissions::is_superuser(user) {
         return Ok(true);
     }
     let Some(rules) = effective_permissions(pool, doctype).await? else {
@@ -280,6 +280,7 @@ pub fn rule_from_row(row: &Row) -> Result<(PermissionRule, bool)> {
             report: flag("report"),
             import: flag("import"),
             export: flag("export"),
+            set_user_permissions: flag("set_user_permissions"),
             permlevel,
             if_owner: flag("if_owner"),
             apply_to_all_doctypes: false,

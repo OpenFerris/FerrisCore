@@ -106,6 +106,20 @@ pub fn spawn_background_refresh(db: &Db) {
     }
 }
 
+/// Stop the periodic reload, if one is running.
+///
+/// [`super::clear`] calls it: a snapshot that was cleared because the store is
+/// gone (tests, or an embedder tearing down) must not be repopulated by a task
+/// still holding the old database.
+pub(super) fn stop_background() {
+    let mut slot = BACKGROUND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(task) = slot.take() {
+        task.abort();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

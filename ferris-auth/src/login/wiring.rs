@@ -16,7 +16,8 @@ use tower_sessions::{Expiry, Session, SessionManagerLayer};
 use crate::User;
 
 use super::keys::{
-    ABSOLUTE_EXPIRY_KEY, CSRF_TOKEN_KEY, EMAIL_KEY, MFA_PENDING_KEY, ROLES_KEY, USER_ID_KEY,
+    ABSOLUTE_EXPIRY_KEY, CLIENT_IP_KEY, CSRF_TOKEN_KEY, EMAIL_KEY, MFA_PENDING_KEY, ROLES_KEY,
+    USER_AGENT_KEY, USER_ID_KEY,
 };
 use super::{Backend, DbSessionStore, SessionConfig};
 
@@ -65,7 +66,12 @@ pub async fn principal_from_extensions(extensions: &axum::http::Extensions) -> O
     let auth = extensions.get::<AuthSession<Backend>>()?;
     let session = extensions.get::<Session>()?;
     if !session_is_live(session).await {
-        let _ = session.flush().await;
+        // An anonymous request has a `Session` extension with no id yet.
+        // Flushing it would only make tower-sessions warn ("called delete with
+        // no session id") on every unauthenticated poll.
+        if session.id().is_some() {
+            let _ = session.flush().await;
+        }
         return None;
     }
     Some(auth.user().await?.into_user())
@@ -139,6 +145,31 @@ pub async fn stamp_session(
         .timestamp()
         .saturating_add(i64::try_from(config.timeout_minutes).unwrap_or(i64::MAX) * 60);
     session.insert(ABSOLUTE_EXPIRY_KEY, expires_at).await?;
+    Ok(())
+}
+
+/// Record the client facts the account's own session list shows.
+///
+/// Both values are informational: no decision reads them. They are written into
+/// the `tower-sessions` record so [`DbSessionStore`] can denormalise them into
+/// its columns without the store needing a request (it only sees the record).
+/// An empty value is treated as "not recorded" rather than stored as an empty
+/// string.
+///
+/// # Errors
+///
+/// `tower_sessions::session::Error` when the session cannot be written.
+pub async fn stamp_client(
+    session: &Session,
+    ip: Option<&str>,
+    user_agent: Option<&str>,
+) -> std::result::Result<(), tower_sessions::session::Error> {
+    if let Some(ip) = ip.map(str::trim).filter(|value| !value.is_empty()) {
+        session.insert(CLIENT_IP_KEY, ip).await?;
+    }
+    if let Some(user_agent) = user_agent.map(str::trim).filter(|value| !value.is_empty()) {
+        session.insert(USER_AGENT_KEY, user_agent).await?;
+    }
     Ok(())
 }
 

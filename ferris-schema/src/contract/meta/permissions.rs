@@ -36,6 +36,9 @@ pub struct DynPermissionRule {
     pub import: bool,
     #[serde(default)]
     pub export: bool,
+    /// Frappe's `set_user_permissions`: delegate `User Permission` management.
+    #[serde(default)]
+    pub set_user_permissions: bool,
     #[serde(default)]
     pub permlevel: u8,
     #[serde(default)]

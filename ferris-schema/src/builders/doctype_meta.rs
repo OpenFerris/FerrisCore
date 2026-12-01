@@ -12,6 +12,9 @@ impl DoctypeMeta {
         Self {
             name: name.into(),
             module: module.into(),
+            // The historical picker always showed `title_field`; the flag is
+            // opt-out, so a freshly built DocType keeps that behaviour.
+            show_title_field_in_link: true,
             ..Self::default()
         }
     }
@@ -385,6 +388,15 @@ impl DoctypeMeta {
     #[must_use]
     pub fn title_field(mut self, field: impl Into<String>) -> Self {
         self.title_field = Some(field.into());
+        self
+    }
+
+    /// Whether a `Link` to this `DocType` shows `title_field` (true, the
+    /// default) or the document's `name` (false). See
+    /// [`DoctypeMeta::link_label_field`].
+    #[must_use]
+    pub const fn show_title_field_in_link(mut self, show: bool) -> Self {
+        self.show_title_field_in_link = show;
         self
     }
 

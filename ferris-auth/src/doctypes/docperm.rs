@@ -83,6 +83,15 @@ pub fn docperm_meta() -> DoctypeMeta {
                 .label("Export")
                 .default_value("0"),
         )
+        .field(
+            FieldMeta::check("set_user_permissions")
+                .label("Set User Permissions")
+                .default_value("0")
+                .description(
+                    "May manage `User Permission` rows: narrow other users to \
+                     specific linked values without holding the role matrix.",
+                ),
+        )
         .field(FieldMeta::tab_break("tab_advanced").label("Advanced"))
         .field(FieldMeta::section_break("section_overrides").label("Overrides"))
         .field(

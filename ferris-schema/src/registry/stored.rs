@@ -16,6 +16,7 @@
 // caller match on a Box it never inspects.
 #![allow(clippy::result_large_err)]
 
+use ferris_core::permissions::PermissionRule;
 use ferris_core::{Error, Result, SerializationError, ValidationError, Value};
 use ferris_db::sql::Ident;
 use ferris_db::{Db, Stmt};
@@ -196,8 +197,71 @@ pub async fn permission_types(pool: &Db, doctype: &str) -> Result<Vec<DynCustomP
     Ok(permissions)
 }
 
+/// The runtime `DocPerm` rows of one `DocType`, as permission rules.
+///
+/// `DocPerm` is written by the Role Permission Manager (`ferris-auth`'s
+/// `DocPermStore`) and by the generic resource route. Its level-0 rows already
+/// reach the runtime policy through the install path; folding them into the
+/// effective metadata is what makes a level > 0 row restrict its field too.
+/// Before this, a row created by the manager was stored, translated as
+/// "untranslated permlevel", and the field check only ever saw the compiled
+/// declaration plus `Custom DocPerm`.
+///
+/// A missing table reads as "no rows": a process that never booted the auth
+/// store is a valid empty install, not a metadata failure.
+async fn runtime_docperms(pool: &Db, doctype: &str) -> Result<Vec<PermissionRule>> {
+    const TABLE: &str = "tabDocPerm";
+    if !pool.table_exists(TABLE).await? {
+        return Ok(Vec::new());
+    }
+    let quoted = Ident::new(TABLE)?.quote(pool.dialect());
+    let rows = pool
+        .fetch_all(&Stmt::new(
+            format!("SELECT * FROM {quoted} WHERE doc_type = ? ORDER BY role, permlevel"),
+            vec![Value::from(doctype)],
+        ))
+        .await?;
+    let mut rules = Vec::with_capacity(rows.len());
+    for row in rows {
+        let role = row.opt_str("role").unwrap_or_default().trim().to_string();
+        if role.is_empty() {
+            continue;
+        }
+        let flag = |name: &str| row.opt_bool(name).unwrap_or(false);
+        let permlevel = row.opt_i64("permlevel").unwrap_or(0);
+        let permlevel = u8::try_from(permlevel).map_err(|_| {
+            Error::Validation(ValidationError::Invalid(format!(
+                "DocPerm permlevel {permlevel} is out of range"
+            )))
+        })?;
+        rules.push(PermissionRule {
+            role,
+            read: flag("read"),
+            write: flag("write"),
+            create: flag("create"),
+            delete: flag("delete"),
+            submit: flag("submit"),
+            cancel: flag("cancel"),
+            amend: flag("amend"),
+            print: flag("print"),
+            email: flag("email"),
+            share: flag("share"),
+            report: flag("report"),
+            import: flag("import"),
+            export: flag("export"),
+            set_user_permissions: flag("set_user_permissions"),
+            permlevel,
+            if_owner: flag("if_owner"),
+            apply_to_all_doctypes: flag("apply_to_all_doctypes"),
+            custom_permissions: Vec::new(),
+        });
+    }
+    Ok(rules)
+}
+
 /// Effective metadata for `doctype`: the registry definition with the site's
-/// custom fields, property setters and `Custom DocPerm` overrides applied.
+/// custom fields, property setters, runtime `DocPerm` rows and
+/// `Custom DocPerm` overrides applied.
 ///
 /// This is the same merge the REST endpoint and the SSR bridge use. A caller
 /// that only needs the compiled shape uses [`super::get_doctype`]; a caller
@@ -221,6 +285,11 @@ pub async fn effective_meta(pool: &Db, doctype: &str) -> Result<Option<DoctypeMe
     crate::customization::ensure_tables(pool).await?;
     let store = CustomizationStore::with_db(pool.clone());
     let mut meta = store.apply(&meta).await?;
+    // Runtime rows first, then site overrides: the order the policy install
+    // uses, so a `select` Custom DocPerm revokes both the compiled and the
+    // persisted rule for its role.
+    meta.permissions
+        .extend(runtime_docperms(pool, doctype).await?);
     crate::custom_docperm::apply(pool, doctype, &mut meta).await?;
     crate::customization::cache_meta(pool.id(), doctype, generation, &meta);
     Ok(Some(meta))
@@ -263,6 +332,74 @@ mod tests {
 
     fn document(value: serde_json::Value) -> Value {
         serde_json::from_value(value).expect("the fixture is a Value")
+    }
+
+    /// C3: a level > 0 row written by the Role Permission Manager (into
+    /// `tabDocPerm`) reaches `effective_meta`, so the field check sees it. A
+    /// role without the level is refused; the role named by the row is allowed.
+    #[tokio::test]
+    async fn runtime_docperm_level_rules_reach_the_field_check() {
+        use ferris_core::permissions::{Permission, has_permlevel_access};
+        use ferris_core::user::User;
+        use ferris_db::Stmt;
+
+        let doctype = "C3 PermLevel Doc";
+        crate::register_doctype(DoctypeMeta {
+            name: doctype.to_string(),
+            module: "Test".to_string(),
+            fields: vec![crate::FieldMeta::data("secret").permlevel(1)],
+            permissions: vec![PermissionRule {
+                role: "Reader".into(),
+                read: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let pool = ferris_db::memory_db().await.unwrap();
+        pool.execute(&Stmt::new(
+            "CREATE TABLE tabDocPerm (\
+                 name TEXT PRIMARY KEY, doc_type TEXT, role TEXT, permlevel INTEGER, \
+                 read BOOLEAN, write BOOLEAN)",
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+        pool.execute(&Stmt::new(
+            "INSERT INTO tabDocPerm (name, doc_type, role, permlevel, read, write) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+            vec![
+                Value::from("C3|Auditor|1"),
+                Value::from(doctype),
+                Value::from("Auditor"),
+                Value::from(1_i64),
+                Value::Bool(true),
+                Value::Bool(false),
+            ],
+        ))
+        .await
+        .unwrap();
+
+        let meta = effective_meta(&pool, doctype)
+            .await
+            .unwrap()
+            .expect("the fixture is registered");
+        let reader = User {
+            roles: vec!["Reader".into()],
+            ..User::system_user("reader@local".into(), "Reader".into())
+        };
+        let auditor = User {
+            roles: vec!["Auditor".into()],
+            ..User::system_user("auditor@local".into(), "Auditor".into())
+        };
+        assert!(
+            !has_permlevel_access(&meta.permissions, &reader, Permission::Read, 1),
+            "the reader has no level-1 row"
+        );
+        assert!(
+            has_permlevel_access(&meta.permissions, &auditor, Permission::Read, 1),
+            "the manager-written row must grant the level"
+        );
     }
 
     #[test]

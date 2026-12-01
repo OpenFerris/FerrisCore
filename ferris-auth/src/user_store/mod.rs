@@ -19,8 +19,13 @@
 
 mod login_support;
 mod mfa;
+mod preferences;
 
 pub use login_support::LoginRecord;
+pub use preferences::{
+    DeskPreferences, DeskPreferencesPatch, MAX_PREFERENCES_BYTES, MAX_THEME_CHARS,
+    PreferencesObject,
+};
 
 #[cfg(test)]
 mod tests;
@@ -51,6 +56,8 @@ pub struct StoredUser {
     pub email_verified: bool,
     pub mfa_enabled: bool,
     pub roles: Vec<String>,
+    /// `User.allow_modules`: an optional module whitelist for the Desk.
+    pub allow_modules: Vec<String>,
     pub last_login: Option<String>,
     pub login_count: u32,
     /// The account's chosen locale; `None` follows `Accept-Language`.
@@ -78,17 +85,35 @@ impl StoredUser {
             "Guest" => UserType::Guest,
             _ => UserType::SystemUser,
         };
-        User {
+        // Frappe gives every `SystemUser` the `Desk User` role. Doing it here
+        // (and on create) keeps `User.roles` the stored source of truth while
+        // an account written before this rule still gets the role on its next
+        // session.
+        let mut roles = self.roles.clone();
+        if user_type == UserType::SystemUser && !roles.iter().any(|role| role == "Desk User") {
+            roles.push("Desk User".to_string());
+        }
+        let mut user = User {
             id: self.id.clone(),
             email: self.email.clone(),
             username: self.username.clone(),
             full_name: self.full_name.clone(),
             user_type,
             enabled: self.enabled,
-            roles: self.roles.clone(),
+            roles,
             language: self.language.clone(),
             ..User::guest() // guest() seeds defaults for the remaining fields
-        }
+        };
+        user.metadata.insert(
+            "allow_modules".to_string(),
+            Value::Array(
+                self.allow_modules
+                    .iter()
+                    .map(|module| Value::from(module.as_str()))
+                    .collect(),
+            ),
+        );
+        user
     }
 }
 
@@ -117,6 +142,16 @@ fn document_to_stored(document: &Value) -> Result<StoredUser> {
             .to_string()
     };
     let roles: Vec<String> = serde_json::from_str(&text("roles")).unwrap_or_default();
+    // A `JSON` field comes back as a parsed array; a row written by a partial
+    // legacy path may still carry the JSON text. Accept both.
+    let allow_modules: Vec<String> = match document.get("allow_modules") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect(),
+        Some(Value::String(raw)) => serde_json::from_str(raw).unwrap_or_default(),
+        _ => Vec::new(),
+    };
     Ok(StoredUser {
         id: text("name"),
         email: text("email"),
@@ -139,6 +174,7 @@ fn document_to_stored(document: &Value) -> Result<StoredUser> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         roles,
+        allow_modules,
         last_login: document
             .get("last_login")
             .and_then(Value::as_str)
@@ -338,13 +374,58 @@ impl UserStore {
         password: &str,
         roles: &[String],
     ) -> Result<StoredUser> {
+        self.create_with_password(email, full_name, username, user_type, Some(password), roles)
+            .await
+    }
+
+    /// Persist an account that has no local password.
+    ///
+    /// Directory- and provider-provisioned users are authenticated elsewhere;
+    /// writing a random or empty password would make them look locally
+    /// loggable. The engine accepts a `User` without a `Password` value, and
+    /// [`crate::login::Backend`] refuses the empty stored hash, so the only way
+    /// into the account is the external provider.
+    ///
+    /// # Errors
+    ///
+    /// Validation, permission or storage errors from the engine.
+    pub async fn create_external(
+        &self,
+        email: &str,
+        full_name: &str,
+        username: Option<&str>,
+        user_type: UserType,
+        roles: &[String],
+    ) -> Result<StoredUser> {
+        self.create_with_password(email, full_name, username, user_type, None, roles)
+            .await
+    }
+
+    /// Shared implementation of [`Self::create`] / [`Self::create_external`].
+    #[allow(clippy::too_many_arguments)]
+    async fn create_with_password(
+        &self,
+        email: &str,
+        full_name: &str,
+        username: Option<&str>,
+        user_type: UserType,
+        password: Option<&str>,
+        roles: &[String],
+    ) -> Result<StoredUser> {
         let id = uuid::Uuid::new_v4().to_string();
+        // `Desk User` is automatic for a `SystemUser`; the explicit list is
+        // still the source of truth, so it is persisted rather than derived at
+        // every read. `to_user` backfills rows created before this rule.
+        let mut roles = roles.to_vec();
+        if user_type == UserType::SystemUser && !roles.iter().any(|role| role == "Desk User") {
+            roles.push("Desk User".to_string());
+        }
         let user_type = match user_type {
             UserType::WebsiteUser => "WebsiteUser",
             UserType::Guest => "Guest",
             UserType::SystemUser => "SystemUser",
         };
-        let roles_json = serde_json::to_string(roles)
+        let roles_json = serde_json::to_string(&roles)
             .map_err(|e| Error::Serialization(SerializationError::Json(e)))?;
         let mut map = Map::new();
         map.insert("name".to_string(), Value::from(id.as_str()));
@@ -356,13 +437,49 @@ impl UserStore {
         map.insert("mfa_enabled".to_string(), Value::from(false));
         map.insert("roles".to_string(), Value::from(roles_json.as_str()));
         map.insert("login_count".to_string(), Value::from(0_i64));
-        // Plaintext: the engine hashes `Password` fields on write.
-        map.insert("password".to_string(), Value::from(password));
+        if let Some(password) = password {
+            // Plaintext: the engine hashes `Password` fields on write.
+            map.insert("password".to_string(), Value::from(password));
+        }
 
         let meta = crate::doctypes::user_meta();
         let ctx = system_context(&meta);
         let created = self.engine.create(&ctx, Value::Object(map)).await?;
         document_to_stored(&created)
+    }
+
+    /// Refresh the directory-owned identity fields of `id`.
+    ///
+    /// Only `email` and `full_name` are written; in particular `roles` is
+    /// deliberately absent. An external directory must never turn into a role
+    /// bypass: once an account exists, `User.roles` belongs to the local
+    /// install. Empty values are skipped so a directory with an unpopulated
+    /// attribute cannot erase a local value.
+    ///
+    /// A no-op for an unknown user, like [`Self::patch`].
+    ///
+    /// # Errors
+    ///
+    /// Storage or validation errors from the engine.
+    pub async fn sync_external_profile(
+        &self,
+        id: &str,
+        email: &str,
+        full_name: &str,
+    ) -> Result<()> {
+        let mut fields = Map::new();
+        let email = email.trim();
+        if !email.is_empty() {
+            fields.insert("email".to_string(), Value::from(email));
+        }
+        let full_name = full_name.trim();
+        if !full_name.is_empty() {
+            fields.insert("full_name".to_string(), Value::from(full_name));
+        }
+        if fields.is_empty() {
+            return Ok(());
+        }
+        self.patch(id, fields).await
     }
 
     /// Seed a default operator. No-op once the table already has a user.
@@ -539,21 +656,32 @@ impl UserStore {
     ///
     /// Storage errors.
     pub async fn record_login(&self, id: &str) -> Result<()> {
-        let Some(document) = self.load(id).await? else {
-            return Ok(());
+        // Telemetry is not a document edit: writing it through the engine would
+        // append a `tab_version` row on every sign-in, turning `last_login` and
+        // `login_count` into history entries. The counter is a display
+        // statistic, so this single atomic UPDATE is both cheaper and honest:
+        // it never claims a user edited the account. The failed-login counter
+        // already uses the same path (`login_support`).
+        let table = self.user_table()?;
+        let name = self.user_column("name")?;
+        let last = self.user_column("last_login")?;
+        let count = self.user_column("login_count")?;
+        let dialect = self.db().dialect();
+        let placeholder = login_support::datetime_placeholder(dialect);
+        // Native TIMESTAMP/DATETIME columns take the space-separated form; the
+        // SQLite text column keeps the RFC 3339 spelling the rest of the row
+        // uses.
+        let now = match dialect {
+            ferris_db::Dialect::SQLite => chrono::Utc::now().to_rfc3339(),
+            _ => chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         };
-        let logins = document
-            .get("login_count")
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-            + 1;
-        let mut fields = Map::new();
-        fields.insert(
-            "last_login".to_string(),
-            Value::from(chrono::Utc::now().to_rfc3339()),
+        let sql = format!(
+            "UPDATE {table} SET {last} = {placeholder},              {count} = COALESCE({count}, 0) + 1 WHERE {name} = ?"
         );
-        fields.insert("login_count".to_string(), Value::from(logins));
-        self.patch(id, fields).await
+        self.db()
+            .execute(&Stmt::new(sql, vec![Value::from(now), Value::from(id)]))
+            .await?;
+        Ok(())
     }
 
     /// Verify credentials against the stored Argon2 hash.

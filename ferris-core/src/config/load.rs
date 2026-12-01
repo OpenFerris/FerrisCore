@@ -149,6 +149,7 @@ impl Default for AuthConfig {
             password_require_lowercase: true,
             password_require_numbers: true,
             password_require_symbols: false,
+            password_min_score: 0,
             max_login_attempts: 5,
             lockout_duration_minutes: 15,
             mfa_issuer: "Ferris".into(),

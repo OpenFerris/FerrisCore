@@ -319,6 +319,14 @@ impl DocumentEngine {
         run_hooks(ctx, name, &mut document, false, HookPoint::Validate).await?;
         run_hooks(ctx, name, &mut document, false, HookPoint::BeforeSave).await?;
 
+        // Update-only metadata rules: a `set_only_once` value and a field made
+        // read-only by `read_only_depends_on` are compared against the stored
+        // row *after* every hook had its chance to compute them, so the check
+        // describes exactly what is about to be persisted.
+        if let Some(meta) = ctx.meta {
+            crate::validation::validate_update_rules(meta, &stored, &document)?;
+        }
+
         // Measured after the before-save hooks: they are allowed to compute
         // fields, and only the values about to be persisted are a real change.
         // Engine-owned stamps (`modified`, `modified_by`, `name`, …) never make

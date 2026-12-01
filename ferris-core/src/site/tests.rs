@@ -499,3 +499,129 @@ fn a_legacy_symlink_is_materialized_into_a_copy() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `common_site_config.json` is a real default layer, not a write-only file.
+#[test]
+fn common_site_config_is_merged_under_the_site_config() {
+    let common = r#"{
+        "redis_url": "redis://common:6379",
+        "default_site": "erp",
+        "mail_footer": "Sent by Acme",
+        "nested": { "a": 1 }
+    }"#;
+    let site = r#"{
+        "name": "acme",
+        "redis_url": "redis://site:6380",
+        "mail_footer": "Site footer"
+    }"#;
+
+    let config = SiteConfig::from_json_with_common(site, Some(common), "acme").unwrap();
+    assert_eq!(config.redis_url, "redis://site:6380", "site wins");
+    assert_eq!(
+        config.conf("mail_footer").and_then(|v| v.as_str()),
+        Some("Site footer"),
+        "site wins over common"
+    );
+    assert_eq!(
+        config.conf("nested").and_then(|v| v.get("a")),
+        Some(&json!(1)),
+        "common keys survive when the site does not override them"
+    );
+
+    // A site that omits a known key inherits the common value, which in turn
+    // wins over the built-in default.
+    let inherited = SiteConfig::from_json_with_common(
+        r#"{"name": "erp"}"#,
+        Some(r#"{"redis_url": "redis://common:6379"}"#),
+        "erp",
+    )
+    .unwrap();
+    assert_eq!(inherited.redis_url, "redis://common:6379");
+}
+
+/// Unknown keys are preserved, and a round trip does not copy the common
+/// defaults into the site's own file.
+#[test]
+fn arbitrary_site_keys_survive_a_round_trip_without_copying_common() {
+    let (manager, root) = temp_manager("conf");
+    let dir = manager.site_dir("acme").unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("site_config.json"),
+        r#"{
+            "name": "acme",
+            "timezone": "Europe/Madrid",
+            "extra_config": { "feature_flag": true }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        manager.common_config_path(),
+        r#"{ "deployment_key": "shared", "timezone": "UTC" }"#,
+    )
+    .unwrap();
+
+    let config = manager.get("acme").unwrap();
+    assert_eq!(
+        config.conf("timezone").and_then(|v| v.as_str()),
+        Some("Europe/Madrid")
+    );
+    assert_eq!(
+        config.conf("deployment_key").and_then(|v| v.as_str()),
+        Some("shared")
+    );
+    assert_eq!(
+        config
+            .conf("feature_flag")
+            .and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
+
+    let rendered: serde_json::Value = serde_json::from_str(&config.to_json().unwrap()).unwrap();
+    assert_eq!(rendered["timezone"], json!("Europe/Madrid"));
+    assert_eq!(rendered["extra_config"]["feature_flag"], json!(true));
+    assert!(
+        rendered.get("deployment_key").is_none(),
+        "common defaults are not copied into site_config.json"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `ferris site use` writes `currentsite.txt`; `default_site` uses it before
+/// the common default and honours `serve_default_site = false`.
+#[test]
+fn the_current_site_is_the_default_and_a_missing_one_falls_back_to_common() {
+    let (manager, root) = temp_manager("default-site");
+    manager.create(site("acme")).unwrap();
+    manager.create(site("erp")).unwrap();
+
+    assert_eq!(manager.default_site().unwrap(), None);
+
+    manager.set_current_site("acme").unwrap();
+    assert_eq!(manager.current_site().unwrap().as_deref(), Some("acme"));
+    assert_eq!(manager.default_site().unwrap().as_deref(), Some("acme"));
+
+    // Without the marker, `default_site` in the common file is the fallback.
+    std::fs::remove_file(manager.sites_root().join(super::CURRENT_SITE_FILE)).unwrap();
+    std::fs::write(
+        manager.common_config_path(),
+        r#"{ "default_site": "erp", "serve_default_site": true }"#,
+    )
+    .unwrap();
+    assert_eq!(manager.default_site().unwrap().as_deref(), Some("erp"));
+
+    // The switch can disable the fallback without deleting the name.
+    std::fs::write(
+        manager.common_config_path(),
+        r#"{ "default_site": "erp", "serve_default_site": false }"#,
+    )
+    .unwrap();
+    assert_eq!(manager.default_site().unwrap(), None);
+
+    // A disabled site cannot be selected.
+    manager.set_enabled("acme", false).unwrap();
+    assert!(manager.set_current_site("acme").is_err());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

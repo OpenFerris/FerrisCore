@@ -288,6 +288,7 @@ impl DocumentEngine {
             Ok(mut existing) => {
                 tx.commit().await?;
                 run_hooks(ctx, name, &mut existing, false, HookPoint::OnTrash).await?;
+                run_hooks(ctx, name, &mut existing, false, HookPoint::AfterDelete).await?;
                 Ok(())
             }
             Err(e) => {

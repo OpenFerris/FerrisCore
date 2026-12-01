@@ -3,15 +3,18 @@
 use axum::{Json, extract::State};
 use std::collections::{HashMap, HashSet};
 
+use ferris_auth::User;
+use ferris_auth::middleware::AuthenticatedUser;
 use ferris_core::i18n::{I18n, Locale, MetaTranslate};
 use ferris_core::workspaces::{DEFAULT_FOLDER_ICON, WorkspaceFolderSpec, WorkspaceSpec};
 use ferris_schema::contract::{
     DeskIcon, DeskIconPlacement, DeskLayout, DeskModule, pretty_identifier,
 };
 
-use super::modules::{auto_modules, doctype_modules, workspace_module};
+use super::modules::{auto_modules, doctype_modules, workspace_module_page};
 use crate::ApiState;
 use crate::router::RequestLocale;
+use crate::workspace_store::StoredWorkspace;
 
 /// `GET /api/modules` — the desk as the apps declared it: the seeded grid and the
 /// workspaces with their sidebar links.
@@ -35,28 +38,53 @@ use crate::router::RequestLocale;
 /// reads the personalized one.
 pub async fn modules(
     State(state): State<std::sync::Arc<ApiState>>,
+    user: AuthenticatedUser,
     RequestLocale(locale): RequestLocale,
 ) -> Json<DeskLayout> {
-    Json(load_layout_localized(&state.pool, None, &state.i18n, &locale).await)
+    Json(load_layout_localized_for(&state.pool, None, Some(&user.0), &state.i18n, &locale).await)
 }
 
-/// The desk for a signed-in request: the stored `Workspace` documents laid out,
-/// falling back to the in-code registry when none are stored (or the `DocType` is
-/// not registered, as in the DB-less tests).
+/// The desk for a signed-in request with no saved arrangement, as the
+/// framework's own context (every page visible). Kept for the DB-less callers
+/// and the tests; the HTTP path goes through [`load_layout_for`].
 pub async fn load_layout(pool: &ferris_db::Db, saved: Option<&[DeskIconPlacement]>) -> DeskLayout {
-    let declared = match crate::workspace_store::load_workspaces(pool).await {
-        Ok(specs) if !specs.is_empty() => specs,
-        Ok(_) => ferris_core::workspaces::registered_workspaces(),
+    load_layout_for(pool, saved, None).await
+}
+
+/// The desk a `viewer` may see: the stored `Workspace` documents filtered by
+/// the page flags and laid out, falling back to the in-code registry when none
+/// are stored (or the `DocType` is not registered, as in the DB-less tests).
+///
+/// `None` is the framework's own context and sees every page. The filtering is
+/// deliberately here rather than in the client: a private workspace must never
+/// be shipped to a browser that could render it.
+pub async fn load_layout_for(
+    pool: &ferris_db::Db,
+    saved: Option<&[DeskIconPlacement]>,
+    viewer: Option<&User>,
+) -> DeskLayout {
+    // The fallback is for an install whose table is empty (or unreadable), not
+    // for a viewer who happens to see no rows: falling back on a filtered-empty
+    // result would hand every signed-in user the whole declaration — including
+    // the private pages the filter just removed.
+    let pages = match crate::workspace_store::load_pages(pool).await {
+        Ok(all) if all.is_empty() => registry_pages(),
+        Ok(all) => all
+            .into_iter()
+            .filter(|page| {
+                crate::workspace_store::visible_to(&page.flags, viewer) && !page.flags.hidden
+            })
+            .collect(),
         Err(e) => {
             tracing::warn!(
                 error = %e,
                 "could not read workspaces from the database; falling back to the registry"
             );
-            ferris_core::workspaces::registered_workspaces()
+            registry_pages()
         }
     };
     let folders = ferris_core::workspaces::registered_folders();
-    layout_from(&declared, &folders, saved)
+    layout_from_pages(&pages, &folders, saved)
 }
 
 /// [`load_layout`], with workspace and link labels resolved for `locale`.
@@ -66,9 +94,29 @@ pub async fn load_layout_localized(
     i18n: &I18n,
     locale: &Locale,
 ) -> DeskLayout {
-    let mut layout = load_layout(pool, saved).await;
+    load_layout_localized_for(pool, saved, None, i18n, locale).await
+}
+
+/// [`load_layout_for`], with workspace and link labels resolved for `locale`.
+pub async fn load_layout_localized_for(
+    pool: &ferris_db::Db,
+    saved: Option<&[DeskIconPlacement]>,
+    viewer: Option<&User>,
+    i18n: &I18n,
+    locale: &Locale,
+) -> DeskLayout {
+    let mut layout = load_layout_for(pool, saved, viewer).await;
     localize_layout(&mut layout, i18n, locale);
     layout
+}
+
+/// The in-code registry as pages, for the DB-less fallback and the tests.
+fn registry_pages() -> Vec<StoredWorkspace> {
+    ferris_core::workspaces::registered_workspaces()
+        .iter()
+        .enumerate()
+        .map(|(sequence, spec)| StoredWorkspace::declared(spec, sequence))
+        .collect()
 }
 
 /// Translate every label of a built layout in place.
@@ -141,36 +189,54 @@ fn localize_icon(icon: &mut DeskIcon, t: &MetaTranslate<'_>) {
 /// for the DB-less callers (the tests, the boot diagnostics and
 /// [`load_layout`]'s own fallback).
 pub fn build_layout(saved: Option<&[DeskIconPlacement]>) -> DeskLayout {
-    layout_from(
-        &ferris_core::workspaces::registered_workspaces(),
+    layout_from_pages(
+        &registry_pages(),
         &ferris_core::workspaces::registered_folders(),
         saved,
     )
 }
 
-/// Build the desk: every workspace with its links, and the grid of icons those
-/// workspaces appear on.
+/// Build the desk from declarations, without page flags or blocks.
 ///
-/// `declared` and `folders` are passed in so the same pure builder serves both
-/// the in-code registry (`build_layout`) and the document-backed path
-/// (`load_layout`). `saved` is the signed-in user's own arrangement. `None` — a
-/// guest, or a user who has never moved an icon — gets the seed the apps
-/// declared. The declaration is the baseline either way, so an app that ships a
-/// new workspace or a new folder still shows up on a grid the user arranged last
-/// month.
+/// Kept as the pure entry point the tests and the DB-less callers use; the
+/// document-backed path goes through [`layout_from_pages`], which carries the
+/// stored flags and child tables.
 pub fn layout_from(
     declared: &[WorkspaceSpec],
     folders: &[WorkspaceFolderSpec],
     saved: Option<&[DeskIconPlacement]>,
 ) -> DeskLayout {
-    let (workspaces, seed): (Vec<DeskModule>, Vec<DeskIcon>) = if declared.is_empty() {
+    let pages: Vec<StoredWorkspace> = declared
+        .iter()
+        .enumerate()
+        .map(|(sequence, spec)| StoredWorkspace::declared(spec, sequence))
+        .collect();
+    layout_from_pages(&pages, folders, saved)
+}
+
+/// Build the desk: every workspace page with its links and blocks, and the grid
+/// of icons those workspaces appear on.
+///
+/// `pages` and `folders` are passed in so the same pure builder serves both the
+/// in-code registry (`build_layout`) and the document-backed path
+/// (`load_layout_for`). `saved` is the signed-in user's own arrangement. `None`
+/// — a guest, or a user who has never moved an icon — gets the seed the apps
+/// declared. The declaration is the baseline either way, so an app that ships a
+/// new workspace or a new folder still shows up on a grid the user arranged last
+/// month.
+pub fn layout_from_pages(
+    pages: &[StoredWorkspace],
+    folders: &[WorkspaceFolderSpec],
+    saved: Option<&[DeskIconPlacement]>,
+) -> DeskLayout {
+    let (workspaces, seed): (Vec<DeskModule>, Vec<DeskIcon>) = if pages.is_empty() {
         let modules = auto_modules();
         let icons = modules.iter().map(workspace_icon).collect();
         (modules, icons)
     } else {
-        let claimed: HashSet<&str> = declared.iter().map(|w| w.module.as_str()).collect();
-        let mut out: Vec<DeskModule> = declared.iter().map(workspace_module).collect();
-        let mut icons = folder_layout(declared, folders);
+        let claimed: HashSet<&str> = pages.iter().map(|page| page.spec.module.as_str()).collect();
+        let mut out: Vec<DeskModule> = pages.iter().map(workspace_module_page).collect();
+        let mut icons = folder_layout(pages, folders);
         // Fall back to auto-derived modules for modules no app claimed. They
         // belong on the grid too, ungrouped and after everything declared.
         let derived = doctype_modules(|meta| !claimed.contains(meta.module.as_str()));
@@ -195,27 +261,32 @@ pub fn layout_from(
 /// folder that ended up empty is dropped instead of opening an empty dialog.
 /// Doing this once at the API is also what makes the seed consistent after a hot
 /// reload removed a workspace a folder was declared for.
-fn folder_layout(declared: &[WorkspaceSpec], folders: &[WorkspaceFolderSpec]) -> Vec<DeskIcon> {
+fn folder_layout(pages: &[StoredWorkspace], folders: &[WorkspaceFolderSpec]) -> Vec<DeskIcon> {
     let known: HashSet<&str> = folders.iter().map(|f| f.name.as_str()).collect();
 
     let mut loose = Vec::new();
-    let mut members: Vec<Vec<&WorkspaceSpec>> = folders.iter().map(|_| Vec::new()).collect();
-    for ws in declared {
-        match ws.folder.as_deref().filter(|name| known.contains(name)) {
+    let mut members: Vec<Vec<&StoredWorkspace>> = folders.iter().map(|_| Vec::new()).collect();
+    for page in pages {
+        match page
+            .spec
+            .folder
+            .as_deref()
+            .filter(|name| known.contains(name))
+        {
             Some(folder) => {
                 let slot = folders
                     .iter()
                     .position(|f| f.name == folder)
                     .expect("the folder was checked against `known`");
-                members[slot].push(ws);
+                members[slot].push(page);
             }
-            None => loose.push(ws),
+            None => loose.push(page),
         }
     }
 
     let mut icons: Vec<DeskIcon> = loose
         .iter()
-        .map(|ws| workspace_icon(&workspace_module(ws)))
+        .map(|page| workspace_icon(&workspace_module_page(page)))
         .collect();
     icons.extend(
         folders
@@ -223,7 +294,7 @@ fn folder_layout(declared: &[WorkspaceSpec], folders: &[WorkspaceFolderSpec]) ->
             .zip(members)
             .filter(|(_, members)| !members.is_empty())
             .map(|(folder, members)| DeskIcon {
-                id: folder_id(&folder.name, declared),
+                id: folder_id(&folder.name, pages),
                 kind: "folder".to_string(),
                 label: label_of(&folder.label, &folder.name),
                 icon: Some(
@@ -235,7 +306,7 @@ fn folder_layout(declared: &[WorkspaceSpec], folders: &[WorkspaceFolderSpec]) ->
                 color: None,
                 items: members
                     .iter()
-                    .map(|ws| workspace_icon(&workspace_module(ws)))
+                    .map(|page| workspace_icon(&workspace_module_page(page)))
                     .collect(),
                 hidden: false,
             }),
@@ -257,8 +328,8 @@ fn folder_layout(declared: &[WorkspaceSpec], folders: &[WorkspaceFolderSpec]) ->
 /// So the declared name is kept whenever it is free, and namespaced into
 /// `folder:…` only when a workspace already answers to it. A folder's label is
 /// unaffected either way, so the grid reads the same.
-fn folder_id(name: &str, declared: &[WorkspaceSpec]) -> String {
-    if declared.iter().any(|ws| ws.name == name) {
+fn folder_id(name: &str, pages: &[StoredWorkspace]) -> String {
+    if pages.iter().any(|page| page.spec.name == name) {
         return format!("folder:{name}");
     }
     name.to_string()
@@ -421,6 +492,7 @@ mod tests {
                     entry("group", "Logs", None),
                     entry("url", "evhttps", None),
                 ],
+                ..Default::default()
             }],
         };
 
@@ -451,6 +523,7 @@ mod tests {
                 module: "custom".into(),
                 icon: None,
                 items: vec![entry("route", "app.shop.orders", None)],
+                ..Default::default()
             }],
         };
         let english = Locale::parse("en").expect("en parses");

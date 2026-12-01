@@ -8,6 +8,10 @@
 //! | `user_id` | `VARCHAR(255)` | the account behind the session, or `NULL` |
 //! | `data`    | `TEXT NOT NULL`| the session map, serialized JSON          |
 //! | `expiry`  | `BIGINT NOT NULL`| expiry as a Unix timestamp (seconds)     |
+//! | `created_at` | `BIGINT`    | when the record was first written (seconds) |
+//! | `last_seen_at` | `BIGINT`  | when the record was last written (seconds) |
+//! | `ip`      | `VARCHAR(255)` | peer address stamped at login, or `NULL` |
+//! | `user_agent` | `VARCHAR(512)` | client `User-Agent` stamped at login, or `NULL` |
 //!
 //! `user_id` is denormalised out of the JSON map (key
 //! [`USER_ID_KEY`](super::keys::USER_ID_KEY)) so "sign out everywhere" is one
@@ -51,6 +55,36 @@ pub struct SessionIdentity {
     pub session_id: String,
 }
 
+/// A session as the account's own `Security` screen sees it.
+///
+/// The `handle` is a SHA-256 digest of the `tower-sessions` id, never the id
+/// itself: the id is the cookie value, so returning it would expose a credential
+/// for another device. The digest is stable for the life of the session and
+/// enough to address it in `DELETE /api/auth/sessions/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    /// Opaque, non-reversible handle derived from the session id.
+    pub handle: String,
+    /// Unix seconds of the first write, when the row predates the column.
+    pub created_at: Option<i64>,
+    /// Unix seconds of the last write to the record.
+    pub last_seen_at: Option<i64>,
+    /// Peer address recorded at login.
+    pub ip: Option<String>,
+    /// Client `User-Agent` recorded at login.
+    pub user_agent: Option<String>,
+}
+
+/// The opaque handle a session list exposes for `id`.
+///
+/// The session id is the cookie value, so it is a credential: it is hashed with
+/// a domain separator and never leaves the server. The digest cannot be reversed
+/// and is only useful to an authenticated owner addressing their own session.
+#[must_use]
+pub fn session_handle(id: &str) -> String {
+    crate::crypto::sha256_hex(format!("ferris.auth.session.handle.v1:{id}").as_bytes())
+}
+
 /// The largest `id` the `tower-sessions` base64 encoding produces (22 bytes).
 /// `VARCHAR(255)` matches the rest of the framework's key columns.
 fn columns() -> Vec<Column> {
@@ -59,6 +93,10 @@ fn columns() -> Vec<Column> {
         Column::new("user_id", "VARCHAR(255)"),
         Column::new("data", "TEXT").not_null(),
         Column::new("expiry", "BIGINT").not_null(),
+        Column::new("created_at", "BIGINT"),
+        Column::new("last_seen_at", "BIGINT"),
+        Column::new("ip", "VARCHAR(255)"),
+        Column::new("user_agent", "VARCHAR(512)"),
     ]
 }
 
@@ -70,6 +108,17 @@ fn record_user_id(record: &Record) -> Option<&str> {
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
+}
+
+/// A trimmed string from the session map, or `None` when absent/empty.
+fn record_string(record: &Record, key: &str) -> Option<String> {
+    record
+        .data
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 /// The current Unix timestamp, in seconds.
@@ -120,6 +169,20 @@ impl DbSessionStore {
                     .ensure_column(SESSION_TABLE, &Column::new("user_id", "VARCHAR(255)"))
                     .await
                     .map_err(|error| backend(&error))?;
+                // The `Security` screen's metadata arrived after the first
+                // deployments; add each column idempotently so an upgraded
+                // database can list sessions without a rebuild.
+                for column in [
+                    Column::new("created_at", "BIGINT"),
+                    Column::new("last_seen_at", "BIGINT"),
+                    Column::new("ip", "VARCHAR(255)"),
+                    Column::new("user_agent", "VARCHAR(512)"),
+                ] {
+                    self.db
+                        .ensure_column(SESSION_TABLE, &column)
+                        .await
+                        .map_err(|error| backend(&error))?;
+                }
                 // The sweeper filters on `expiry`; without the index it scans
                 // the whole table. Idempotent, and tolerant of the duplicate
                 // index error on MySQL.
@@ -274,6 +337,160 @@ impl DbSessionStore {
             .unsigned_abs())
     }
 
+    /// The live sessions `user_id` holds, most recently written first.
+    ///
+    /// This is the read half of the account's `Security` screen. It never
+    /// returns the `tower-sessions` id (the cookie value); each row carries the
+    /// opaque [`session_handle`] instead. A row created before the metadata
+    /// columns existed reports `None` for the values that were never recorded.
+    ///
+    /// # Errors
+    ///
+    /// Database errors, or a table that cannot be created.
+    pub async fn list_user_sessions(
+        &self,
+        user_id: &str,
+    ) -> session_store::Result<Vec<SessionSummary>> {
+        self.ensure_table().await?;
+        let stmt = Stmt::new(
+            format!(
+                "SELECT id, created_at, last_seen_at, ip, user_agent FROM {} \
+                 WHERE user_id = ? AND expiry > ? \
+                 ORDER BY COALESCE(last_seen_at, 0) DESC, id",
+                self.table()?
+            ),
+            vec![Value::from(user_id), Value::from(now_unix())],
+        );
+        let rows = self
+            .db
+            .fetch_all(&stmt)
+            .await
+            .map_err(|error| backend(&error))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let id = row.opt_str("id")?;
+                Some(SessionSummary {
+                    handle: session_handle(&id),
+                    created_at: row.opt_i64("created_at"),
+                    last_seen_at: row.opt_i64("last_seen_at"),
+                    ip: row.opt_str("ip"),
+                    user_agent: row.opt_str("user_agent"),
+                })
+            })
+            .collect())
+    }
+
+    /// Delete the caller's own session addressed by `handle`.
+    ///
+    /// Answers the real `tower-sessions` id when a row was removed (so the
+    /// caller can tell the realtime listener which socket to close) and `None`
+    /// when the handle matches nothing **of that user** — the answer for an
+    /// unknown handle and for another account's session alike.
+    ///
+    /// # Errors
+    ///
+    /// Database errors, or a table that cannot be created.
+    pub async fn delete_user_session(
+        &self,
+        user_id: &str,
+        handle: &str,
+    ) -> session_store::Result<Option<String>> {
+        self.ensure_table().await?;
+        let stmt = Stmt::new(
+            format!(
+                "SELECT id FROM {} WHERE user_id = ? AND expiry > ?",
+                self.table()?
+            ),
+            vec![Value::from(user_id), Value::from(now_unix())],
+        );
+        let rows = self
+            .db
+            .fetch_all(&stmt)
+            .await
+            .map_err(|error| backend(&error))?;
+        let Some(id) = rows
+            .into_iter()
+            .filter_map(|row| row.opt_str("id"))
+            .find(|id| session_handle(id) == handle)
+        else {
+            return Ok(None);
+        };
+        let stmt = Stmt::new(
+            format!("DELETE FROM {} WHERE id = ? AND user_id = ?", self.table()?),
+            vec![Value::from(id.as_str()), Value::from(user_id)],
+        );
+        let affected = self
+            .db
+            .execute(&stmt)
+            .await
+            .map_err(|error| backend(&error))?;
+        Ok((affected.rows() > 0).then_some(id))
+    }
+
+    /// Delete every session of `user_id` except `keep`, answering the ids that
+    /// went.
+    ///
+    /// Used after a password change: the credential fingerprint changes, so every
+    /// other session would be refused on its next request anyway; deleting the
+    /// rows makes that immediate and gives the caller the ids the realtime
+    /// listener must close. `keep` is `None` for a caller with no cookie session
+    /// (an API key), where "every other session" means all of them.
+    ///
+    /// # Errors
+    ///
+    /// Database errors, or a table that cannot be created.
+    pub async fn delete_other_user_sessions(
+        &self,
+        user_id: &str,
+        keep: Option<&str>,
+    ) -> session_store::Result<Vec<String>> {
+        self.ensure_table().await?;
+        let (select, delete, params) = match keep {
+            Some(keep) => (
+                format!(
+                    "SELECT id FROM {} WHERE user_id = ? AND id <> ? AND expiry > ?",
+                    self.table()?
+                ),
+                format!(
+                    "DELETE FROM {} WHERE user_id = ? AND id <> ?",
+                    self.table()?
+                ),
+                vec![
+                    Value::from(user_id),
+                    Value::from(keep),
+                    Value::from(now_unix()),
+                ],
+            ),
+            None => (
+                format!(
+                    "SELECT id FROM {} WHERE user_id = ? AND expiry > ?",
+                    self.table()?
+                ),
+                format!("DELETE FROM {} WHERE user_id = ?", self.table()?),
+                vec![Value::from(user_id), Value::from(now_unix())],
+            ),
+        };
+        let rows = self
+            .db
+            .fetch_all(&Stmt::new(select, params))
+            .await
+            .map_err(|error| backend(&error))?;
+        let ids: Vec<String> = rows
+            .into_iter()
+            .filter_map(|row| row.opt_str("id"))
+            .collect();
+        let delete_params = keep.map_or_else(
+            || vec![Value::from(user_id)],
+            |keep| vec![Value::from(user_id), Value::from(keep)],
+        );
+        self.db
+            .execute(&Stmt::new(delete, delete_params))
+            .await
+            .map_err(|error| backend(&error))?;
+        Ok(ids)
+    }
+
     /// Whether session `id` exists, is unexpired and belongs to `user_id`.
     ///
     /// Used by the realtime engine's revalidation: the socket recorded whose
@@ -365,17 +582,42 @@ impl SessionStore for DbSessionStore {
         let data = serde_json::to_string(&record.data)
             .map_err(|error| session_store::Error::Encode(error.to_string()))?;
         let user_id = record_user_id(record).map_or(Value::Null, Value::from);
+        let now = now_unix();
+        // Keep the write inside the column on every dialect: MySQL rejects an
+        // oversized `VARCHAR` instead of truncating it.
+        let ip = record_string(record, super::keys::CLIENT_IP_KEY)
+            .map(|value| value.chars().take(255).collect::<String>())
+            .map_or(Value::Null, Value::from);
+        let user_agent = record_string(record, super::keys::USER_AGENT_KEY)
+            .map(|value| value.chars().take(512).collect::<String>())
+            .map_or(Value::Null, Value::from);
         let upsert = UpsertBuilder::new(self.db.dialect(), SESSION_TABLE)
             .values([
                 ("id", Value::from(record.id.to_string())),
                 ("user_id", user_id),
                 ("data", Value::from(data)),
                 ("expiry", Value::from(record.expiry_date.unix_timestamp())),
+                // `created_at` is written only by the insert: the update half
+                // below deliberately leaves it alone, so it keeps the instant
+                // the record was first saved.
+                ("created_at", Value::from(now)),
+                ("last_seen_at", Value::from(now)),
+                ("ip", ip),
+                ("user_agent", user_agent),
             ])
             .conflict_on(["id"])
             .on_update("user_id", UpsertSet::FromExcluded("user_id".to_string()))
             .on_update("data", UpsertSet::FromExcluded("data".to_string()))
             .on_update("expiry", UpsertSet::FromExcluded("expiry".to_string()))
+            .on_update(
+                "last_seen_at",
+                UpsertSet::FromExcluded("last_seen_at".to_string()),
+            )
+            .on_update("ip", UpsertSet::FromExcluded("ip".to_string()))
+            .on_update(
+                "user_agent",
+                UpsertSet::FromExcluded("user_agent".to_string()),
+            )
             .build()
             .map_err(|error| backend(&error))?;
         self.db

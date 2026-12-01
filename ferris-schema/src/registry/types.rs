@@ -2,6 +2,19 @@
 
 use crate::contract::meta::{CollectionView, DashboardView, DocView, NamingType};
 
+/// Serde default for [`DoctypeMeta::in_global_search`]: a JSON declaration that
+/// does not mention the flag is searchable.
+const fn default_in_global_search() -> bool {
+    true
+}
+
+/// Serde default for [`DoctypeMeta::show_title_field_in_link`]: a declaration
+/// written before the flag existed keeps using `title_field`, which is the
+/// historical behaviour.
+const fn default_show_title_field_in_link() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct DoctypeMeta {
@@ -44,6 +57,15 @@ pub struct DoctypeMeta {
     pub sort_order: Option<String>,
     pub image_field: Option<String>,
     pub title_field: Option<String>,
+    /// Frappe's `show_title_field_in_link`: when false, a `Link` to this
+    /// `DocType` shows the document's `name` instead of its `title_field`.
+    ///
+    /// Defaults to true so a declaration written before the flag existed keeps
+    /// the historical behaviour (the picker always used `title_field`). Read it
+    /// through [`DoctypeMeta::link_label_field`] rather than re-deriving the
+    /// fallback at each call site.
+    #[serde(default = "default_show_title_field_in_link")]
+    pub show_title_field_in_link: bool,
     pub subject_field: Option<String>,
     pub sender_field: Option<String>,
     pub recipient_field: Option<String>,
@@ -105,6 +127,14 @@ pub struct DoctypeMeta {
     pub in_list_view: bool,
     pub in_dialog: bool,
     pub in_preview: bool,
+    /// Whether the global `/api/search` scan includes this `DocType`.
+    ///
+    /// A declaration written as JSON (a plugin descriptor or the Desk builder's
+    /// create/update body) defaults to **searchable**; a builder that wants to
+    /// opt out sends `false` explicitly. Rust declarations built through
+    /// [`DoctypeMeta::new`] keep the historical `false` default, because their
+    /// author is expected to call [`DoctypeMeta::in_global_search`].
+    #[serde(default = "default_in_global_search")]
     pub in_global_search: bool,
     pub in_sidebar: bool,
     pub in_dashboard: bool,
@@ -184,6 +214,11 @@ pub struct FieldMeta {
     pub sort_options: bool,
     pub allow_on_submit: bool,
     pub no_copy: bool,
+    /// Frappe's `set_only_once`: the value may be set by the first save but a
+    /// later update cannot change it. The engine enforces it; the Desk reads it
+    /// to explain the lock. Defaulted so older declarations parse.
+    #[serde(default)]
+    pub set_only_once: bool,
     pub ignore_user_permissions: bool,
     pub ignore_xss_filter: bool,
     pub convert_to_user_timezone: bool,
@@ -283,5 +318,19 @@ impl DoctypeMeta {
     #[must_use]
     pub fn effective_naming_type(&self) -> NamingType {
         NamingType::resolve(self.naming_type, &self.naming_series)
+    }
+
+    /// The field a `Link` to this `DocType` must display.
+    ///
+    /// `show_title_field_in_link` is the switch: when it is false — or when no
+    /// `title_field` is declared — the link shows `name`. This is the one place
+    /// the fallback lives, so the Desk picker, the connection panel and any
+    /// server-side label projection agree.
+    #[must_use]
+    pub fn link_label_field(&self) -> &str {
+        self.title_field
+            .as_deref()
+            .filter(|field| self.show_title_field_in_link && !field.is_empty())
+            .unwrap_or("name")
     }
 }

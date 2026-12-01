@@ -579,14 +579,14 @@ async fn update_after_submit_without_metadata_locks_every_field() {
 #[tokio::test]
 async fn a_user_permission_narrows_update_and_delete() {
     use crate::engine::tests::user_permission_source::install;
+    use crate::test_scope::ScopeGuard;
     use ferris_core::permissions::{
         PermissionEngine, Policy, PolicyStatement, Principal, Resource, UserPermissionRule,
         global_engine_ref, set_global_engine,
     };
-    use std::sync::{Mutex, MutexGuard};
 
     struct Restore {
-        _serialised: MutexGuard<'static, ()>,
+        _serialised: ScopeGuard,
         previous: PermissionEngine,
     }
 
@@ -596,12 +596,8 @@ async fn a_user_permission_narrows_update_and_delete() {
         }
     }
 
-    static POLICY_SERIALISE: Mutex<()> = Mutex::new(());
-
     fn allow_delete(doctype: &str, role: &str) -> Restore {
-        let serialised = POLICY_SERIALISE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let serialised = crate::test_scope::lock();
         let previous = global_engine_ref()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

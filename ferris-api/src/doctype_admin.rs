@@ -11,6 +11,12 @@
 //! actual DDL goes through the same `doctype_columns` generator the engine uses,
 //! so a runtime `DocType` and a compiled one cannot drift.
 
+#![allow(clippy::result_large_err)] // `ferris_core::Error` is the shared taxonomy.
+
+mod delete;
+
+pub use delete::{DeletionReport, delete};
+
 use std::collections::HashSet;
 
 use ferris_core::error::{AuthzError, DocumentError, SchemaError, ValidationError};

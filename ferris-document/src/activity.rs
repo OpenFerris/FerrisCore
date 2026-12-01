@@ -1,10 +1,12 @@
 //! The activity timeline of one document.
 //!
 //! Composes the side tables that already record history — `tab_version` (the
-//! write log), `tab_comment` and `tab_like` — into the single, time-ordered
-//! [`ActivityEntry`] feed the Desk renders. Nothing new is stored here: a
-//! dedicated activity table would be a second source of truth for events that
-//! the version/comment/like tables already own, and the two would drift.
+//! write log), `tab_comment`, `tab_like` and the `Communication` rows that
+//! reference the document — into the single, time-ordered [`ActivityEntry`] feed
+//! the Desk renders. Nothing new is stored here: a dedicated activity table
+//! would be a second source of truth for events that the
+//! version/comment/like/Communication tables already own, and the two would
+//! drift.
 //!
 //! This lives in `ferris-document` (not `ferris-api`) because it reads the
 //! stores directly and, for the "which fields changed" summary, reuses the
@@ -13,7 +15,7 @@
 use std::collections::HashMap;
 
 use ferris_core::{Result, Value};
-use ferris_db::Db;
+use ferris_db::{Db, Stmt};
 
 use crate::engagement::{CommentStore, LikeStore};
 use crate::versioning::{ChangeType, VersionManager};
@@ -112,6 +114,57 @@ impl ActivityStore {
                 detail: None,
                 fields: Vec::new(),
             });
+        }
+
+        // --- emails ---
+        //
+        // A `Communication` row already records the message; the timeline reads
+        // the ones that name this document instead of duplicating them in a
+        // second table. The table is declared by the email vertical, so a build
+        // or install without it has simply no email rows: a missing table is an
+        // empty source, not a broken timeline.
+        if self
+            .db
+            .table_exists("tabCommunication")
+            .await
+            .unwrap_or(false)
+        {
+            let rows = self
+                .db
+                .fetch_all(&Stmt::new(
+                    "SELECT subject, sender, recipients, creation, owner \
+                     FROM tabCommunication \
+                     WHERE reference_doctype = ? AND reference_name = ?",
+                    vec![Value::from(doctype), Value::from(name)],
+                ))
+                .await?;
+            for row in rows {
+                let at = row.opt_str("creation").unwrap_or_default();
+                if at.is_empty() {
+                    continue;
+                }
+                let subject = row.opt_str("subject").unwrap_or_default();
+                let recipients = row.opt_str("recipients").unwrap_or_default();
+                let sender = row.opt_str("sender").unwrap_or_default();
+                let owner = row.opt_str("owner").unwrap_or_default();
+                let detail = match (subject.trim(), recipients.trim()) {
+                    ("", "") => None,
+                    (subject, "") => Some(subject.to_string()),
+                    ("", recipients) => Some(recipients.to_string()),
+                    (subject, recipients) => Some(format!("{subject} · {recipients}")),
+                };
+                entries.push(ActivityEntry {
+                    kind: ActivityKind::Email,
+                    actor: if owner.trim().is_empty() {
+                        sender
+                    } else {
+                        owner
+                    },
+                    at,
+                    detail,
+                    fields: Vec::new(),
+                });
+            }
         }
 
         entries.sort_by(|a, b| a.at.cmp(&b.at));
@@ -252,5 +305,57 @@ mod tests {
         // The update carries its changed field, and only that.
         assert_eq!(feed[1].fields, vec!["title".to_string()]);
         assert_eq!(feed[2].detail.as_deref(), Some("on it"));
+    }
+
+    /// An email about the document is part of its timeline, and only the rows
+    /// that name *this* document are read.
+    #[tokio::test]
+    async fn feed_includes_communications_that_reference_the_document() {
+        let db = db().await;
+        VersionManager::with_db(db.clone()).init().await.unwrap();
+        db.execute(&Stmt::raw(
+            "CREATE TABLE tabCommunication (\
+                name VARCHAR(255), reference_doctype VARCHAR(255), \
+                reference_name VARCHAR(255), subject TEXT, sender TEXT, \
+                recipients TEXT, content TEXT, owner VARCHAR(255), \
+                creation VARCHAR(64)\
+            )",
+        ))
+        .await
+        .unwrap();
+        for (name, docname, subject, creation) in [
+            ("C-1", "TD-1", "About the task", "2026-01-01T10:00:00+00:00"),
+            (
+                "C-2",
+                "TD-2",
+                "Another document",
+                "2026-01-01T11:00:00+00:00",
+            ),
+        ] {
+            db.execute(&Stmt::new(
+                "INSERT INTO tabCommunication \
+                 (name, reference_doctype, reference_name, subject, sender, \
+                  recipients, content, owner, creation) \
+                 VALUES (?, 'ToDo', ?, ?, 'sender@example.com', \
+                  'to@example.com', 'body', 'ada@local', ?)",
+                vec![
+                    Value::from(name),
+                    Value::from(docname),
+                    Value::from(subject),
+                    Value::from(creation),
+                ],
+            ))
+            .await
+            .unwrap();
+        }
+
+        let feed = ActivityStore::new(db).feed("ToDo", "TD-1").await.unwrap();
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0].kind, ActivityKind::Email);
+        assert_eq!(feed[0].actor, "ada@local");
+        assert_eq!(
+            feed[0].detail.as_deref(),
+            Some("About the task · to@example.com")
+        );
     }
 }

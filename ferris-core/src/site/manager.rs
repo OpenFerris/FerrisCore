@@ -22,6 +22,7 @@
 //! Everything synchronous, like [`crate::TenantManager`]: this is bootstrap I/O,
 //! so it must not run on an async request path.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
@@ -38,6 +39,9 @@ pub const SITE_CONFIG_FILE: &str = "site_config.json";
 
 /// Deployment-wide defaults shared by every site.
 pub const COMMON_CONFIG_FILE: &str = "common_site_config.json";
+
+/// The site `ferris use` selected, Frappe's `sites/currentsite.txt`.
+pub const CURRENT_SITE_FILE: &str = "currentsite.txt";
 
 /// The apps installed in a site, one name per line.
 pub const APPS_FILE: &str = "apps.txt";
@@ -251,7 +255,139 @@ impl SiteManager {
     pub fn get(&self, site: &str) -> Result<SiteConfig> {
         let path = self.site_dir(site)?.join(SITE_CONFIG_FILE);
         let text = std::fs::read_to_string(&path)?;
-        SiteConfig::from_json(&text, site.trim())
+        let common = self.read_common_config()?;
+        SiteConfig::from_json_with_common(&text, common.as_deref(), site.trim())
+    }
+
+    /// `sites/common_site_config.json`.
+    #[must_use]
+    pub fn common_config_path(&self) -> PathBuf {
+        self.sites_root.join(COMMON_CONFIG_FILE)
+    }
+
+    /// Read the deployment-wide defaults; a missing or blank file is empty.
+    ///
+    /// The values are arbitrary keys (`frappe.conf`) plus the known Frappe
+    /// keys that `site_config.json` also accepts. Known fields are merged by
+    /// [`SiteManager::get`]; this method returns the arbitrary layer used for
+    /// `default_site`/`serve_default_site`.
+    ///
+    /// # Errors
+    ///
+    /// An unreadable file or invalid JSON. A broken common config is a
+    /// deployment error, not something to skip silently: every site inherits
+    /// from it.
+    pub fn common_config(&self) -> Result<BTreeMap<String, serde_json::Value>> {
+        match self.read_common_config()? {
+            Some(text) => super::config::extra_values(&text),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
+    fn read_common_config(&self) -> Result<Option<String>> {
+        let path = self.common_config_path();
+        match std::fs::read_to_string(&path) {
+            Ok(text) if text.trim().is_empty() => Ok(None),
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The site `ferris use` selected (`sites/currentsite.txt`), if any.
+    ///
+    /// # Errors
+    ///
+    /// An unreadable file, or a value that is not a valid site name. The caller
+    /// resolves the name against [`SiteManager::get`] before serving it.
+    pub fn current_site(&self) -> Result<Option<String>> {
+        let path = self.sites_root.join(CURRENT_SITE_FILE);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let name = text.trim();
+        if name.is_empty() {
+            return Ok(None);
+        }
+        if !is_valid_site_name(name) {
+            return Err(Error::Validation(ValidationError::Invalid(format!(
+                "{} contains an invalid site name `{name}`",
+                path.display()
+            ))));
+        }
+        Ok(Some(name.to_string()))
+    }
+
+    /// Record the current site in `sites/currentsite.txt`.
+    ///
+    /// `ferris site use` refuses a disabled or missing site before writing: a
+    /// default that cannot boot is worse than no default.
+    ///
+    /// # Errors
+    ///
+    /// [`SiteManager::get`] errors, a disabled site, or an I/O failure writing
+    /// the marker.
+    pub fn set_current_site(&self, site: &str) -> Result<()> {
+        let config = self.get(site)?;
+        if !config.enabled {
+            return Err(Error::Validation(ValidationError::Constraint(format!(
+                "site `{}` is disabled; run `ferris site enable {}` before selecting it",
+                config.name, config.name
+            ))));
+        }
+        create_private_dir(&self.sites_root)?;
+        write_private(
+            &self.sites_root.join(CURRENT_SITE_FILE),
+            &format!("{}\n", config.name),
+        )?;
+        Ok(())
+    }
+
+    /// The site a bare `ferris serve` should use.
+    ///
+    /// Priority: `sites/currentsite.txt` (`ferris site use`/`ferris use`),
+    /// then `default_site` in `common_site_config.json`, unless
+    /// `serve_default_site` is explicitly `false`. No default is `None`, which
+    /// keeps the pre-existing behaviour of serving the bench config.
+    ///
+    /// # Errors
+    ///
+    /// A malformed marker or common file, or a `default_site` that is not a
+    /// string or not a usable site name. Whether the named site actually exists
+    /// and is enabled is checked by `apply_site_by_name`, which produces the
+    /// actionable message.
+    pub fn default_site(&self) -> Result<Option<String>> {
+        if let Some(current) = self.current_site()? {
+            return Ok(Some(current));
+        }
+        let common = self.common_config()?;
+        if common
+            .get("serve_default_site")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+        {
+            return Ok(None);
+        }
+        let Some(value) = common.get("default_site") else {
+            return Ok(None);
+        };
+        let Some(name) = value.as_str() else {
+            return Err(Error::Validation(ValidationError::Invalid(
+                "common_site_config.json: `default_site` must be a string".to_string(),
+            )));
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            return Ok(None);
+        }
+        if !is_valid_site_name(name) {
+            return Err(Error::Validation(ValidationError::Invalid(format!(
+                "common_site_config.json: invalid default site name `{name}`"
+            ))));
+        }
+        Ok(Some(name.to_string()))
     }
 
     /// Whether a site directory with a config file exists.

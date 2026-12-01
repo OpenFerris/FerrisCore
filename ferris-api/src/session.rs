@@ -75,7 +75,7 @@ use std::sync::Arc;
 use axum::{
     Json,
     extract::{ConnectInfo, Extension, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use axum_login::AuthSession;
@@ -86,8 +86,12 @@ use serde::Deserialize;
 use tower_sessions::Session;
 use tracing::warn;
 
-use ferris_auth::login::{Backend, PendingMfa as StoredPendingMfa, SessionConfig, SessionUser};
+use ferris_auth::login::{
+    Backend, ExternalLogin, ExternalLoginProvider, PendingMfa as StoredPendingMfa, SessionConfig,
+    SessionUser,
+};
 use ferris_auth::middleware::account_lockout;
+use ferris_auth::user_store::LoginRecord;
 use ferris_auth::{
     DbSessionStore, MfaConfig, MfaManager, RateLimiter, StoredUser, TotpAlgorithm, TotpConfig,
     UserStore,
@@ -104,7 +108,7 @@ pub(crate) use support::{
 use support::{
     StartSessionError, account_key, any_blocked, cleared_cookie_response, connection_ip,
     email_not_verified, internal, internal_login, internal_message, login_response, public_user,
-    rate_limited, record_failure, record_success, refuse_login, unauthorized,
+    rate_limited, record_failure, record_success, refuse_login, unauthorized, user_agent,
 };
 
 /// Identity + login plumbing for the Desk.
@@ -138,6 +142,10 @@ pub struct SessionHandlers {
     /// password (and the second factor, when configured) is proven, so it never
     /// reveals whether an account exists.
     pub require_email_verification: bool,
+    /// A host-installed directory (LDAP) that authenticates before the local
+    /// password. `None` (the default) keeps the endpoint local-only: no
+    /// configuration means no external attempt.
+    pub external_login: Option<Arc<dyn ExternalLoginProvider>>,
 }
 
 impl SessionHandlers {
@@ -160,6 +168,7 @@ impl SessionHandlers {
             }),
             mailer: None,
             require_email_verification: false,
+            external_login: None,
         }
     }
 
@@ -202,6 +211,24 @@ impl SessionHandlers {
     #[must_use]
     pub fn mailer(&self) -> Option<&Arc<dyn MailerPort>> {
         self.mailer.as_ref()
+    }
+
+    /// Install an external directory provider (LDAP) for `POST /api/auth/login`.
+    ///
+    /// The server calls this only when a directory is configured and validated
+    /// at boot. Without it the login endpoint never performs an external
+    /// attempt: a missing configuration cannot silently make an unreachable
+    /// directory look like a local login.
+    #[must_use]
+    pub fn with_external_login(mut self, provider: Arc<dyn ExternalLoginProvider>) -> Self {
+        self.external_login = Some(provider);
+        self
+    }
+
+    /// The installed external directory provider, if any.
+    #[must_use]
+    pub fn external_login(&self) -> Option<&Arc<dyn ExternalLoginProvider>> {
+        self.external_login.as_ref()
     }
 }
 
@@ -247,6 +274,72 @@ fn email_unverified(h: &SessionHandlers, user: &StoredUser) -> bool {
     h.require_email_verification && !user.email_verified
 }
 
+/// Finish a proven first factor: clear the lockout and open the session.
+async fn complete_login(
+    h: &SessionHandlers,
+    auth_session: &AuthSession<Backend>,
+    session: &Session,
+    headers: &HeaderMap,
+    keys: &[&str],
+    user: SessionUser,
+    ip: Option<String>,
+) -> Response {
+    record_success(h, keys);
+    let agent = user_agent(headers);
+    match start_session(auth_session, session, h, &user, ip, agent).await {
+        Ok(()) => login_response(session, user.user()).await,
+        Err(StartSessionError::TooManySessions(max)) => {
+            crate::router::error_response(Error::Auth(ferris_core::AuthError::TooManySessions(max)))
+        }
+        Err(StartSessionError::Login(error)) => {
+            warn!(%error, "could not open the session");
+            internal_message(INTERNAL_ERROR)
+        }
+    }
+}
+
+/// Mint the pending-MFA challenge for an account whose first factor is already
+/// proven (the local password, or an external directory bind).
+async fn mfa_challenge(
+    h: &SessionHandlers,
+    session: &Session,
+    record: &LoginRecord,
+    keys: &[&str],
+    ip: Option<&str>,
+) -> Response {
+    // A row with `mfa_enabled` but no secret is a provisioning accident.
+    // Refuse it instead of silently opening a password-only session: the
+    // account asked for a second factor and cannot get one.
+    if record.mfa_secret.is_none() {
+        warn!(user.id = %record.user.id, "MFA is enabled without a TOTP secret; refusing the login");
+        refuse_login(h, Some(&record.user.id), ip).await;
+        record_failure(h, keys);
+        return unauthorized("account cannot complete two-factor login");
+    }
+    // The email-verification policy runs after the first factor is proven, so
+    // the refusal tells nothing to a caller that could not authenticate: no
+    // pending challenge is minted for an account that could never complete it.
+    if email_unverified(h, &record.user) {
+        warn!(user.id = %record.user.id, "email verification is required; refusing the login");
+        return email_not_verified();
+    }
+    let challenge = uuid::Uuid::new_v4().to_string();
+    let pending = StoredPendingMfa {
+        user_id: record.user.id.clone(),
+        challenge: challenge.clone(),
+        expires_at: Utc::now().timestamp() + MFA_GRACE_SECONDS,
+    };
+    if let Err(error) = ferris_auth::login::set_pending_mfa(session, &pending).await {
+        warn!(%error, "could not store the pending MFA challenge");
+        return internal_message(INTERNAL_ERROR);
+    }
+    Json(serde_json::json!({
+        "mfa_required": true,
+        "challenge": challenge,
+    }))
+    .into_response()
+}
+
 /// `POST /api/auth/login` — validate credentials, open a session (or demand
 /// the second factor), set the session cookie and answer with the user's
 /// public identity plus the session's `X-CSRF-Token`.
@@ -258,6 +351,7 @@ pub async fn login(
     State(h): State<SessionHandlers>,
     auth_session: AuthSession<Backend>,
     session: Session,
+    headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<LoginRequest>,
 ) -> Response {
@@ -304,6 +398,66 @@ pub async fn login(
         }
     }
 
+    // An external directory (LDAP) is authoritative when installed: its bind
+    // replaces the local password, and a refusal fails closed unless the
+    // operator explicitly allowed local fallback. A provider that is absent
+    // (no configuration) is never consulted, so `/api/auth/login` is local-only
+    // on an install that does not run a directory.
+    if let Some(provider) = h.external_login.clone() {
+        match provider.authenticate(&req.username, &req.password).await {
+            Ok(ExternalLogin::Authenticated(account)) => {
+                // The provider has already created/refreshed the local row.
+                // Read it back through the credential store so the session
+                // fingerprint matches what `axum-login` recomputes.
+                let record = match h.user_store.login_record_by_id(&account.id).await {
+                    Ok(Some(record)) => record,
+                    Ok(None) => {
+                        warn!(user.id = %account.id, "external directory mapped a disabled or missing account");
+                        refuse_login(&h, Some(&account.id), ip.as_deref()).await;
+                        record_failure(&h, &keys);
+                        return unauthorized("invalid username or password");
+                    }
+                    Err(e) => return internal(e),
+                };
+                if record.user.mfa_enabled {
+                    return mfa_challenge(&h, &session, &record, &keys, ip.as_deref()).await;
+                }
+                if email_unverified(&h, &record.user) {
+                    warn!(user.id = %record.user.id, "email verification is required; refusing the login");
+                    return email_not_verified();
+                }
+                let user = SessionUser::new(record.user.to_user(), record.session_auth_hash());
+                return complete_login(
+                    &h,
+                    &auth_session,
+                    &session,
+                    &headers,
+                    &keys,
+                    user,
+                    ip.clone(),
+                )
+                .await;
+            }
+            Ok(ExternalLogin::Rejected) => {
+                if !provider.allow_local_fallback() {
+                    refuse_login(&h, None, ip.as_deref()).await;
+                    record_failure(&h, &keys);
+                    return unauthorized("invalid username or password");
+                }
+            }
+            Err(error) => {
+                // The error text is written by the directory adapter and never
+                // carries the submitted password or the bind credential.
+                warn!(error = %error, "external login provider failed");
+                if !provider.allow_local_fallback() {
+                    refuse_login(&h, None, ip.as_deref()).await;
+                    record_failure(&h, &keys);
+                    return unauthorized("invalid username or password");
+                }
+            }
+        }
+    }
+
     // An MFA-enabled account cannot be authenticated in one call: the backend
     // rightly refuses a password with no code. Verify the password on its own,
     // then store the short-lived challenge in *this* session. Nothing global,
@@ -322,38 +476,7 @@ pub async fn login(
             }
             Err(e) => return internal_login(axum_login::Error::Backend(e)),
         }
-        // A row with `mfa_enabled` but no secret is a provisioning accident.
-        // Refuse it instead of silently opening a password-only session: the
-        // account asked for a second factor and cannot get one.
-        if record.mfa_secret.is_none() {
-            warn!(user.id = %record.user.id, "MFA is enabled without a TOTP secret; refusing the login");
-            refuse_login(&h, Some(&record.user.id), ip.as_deref()).await;
-            record_failure(&h, &keys);
-            return unauthorized("account cannot complete two-factor login");
-        }
-        // The email-verification policy runs after the password is proven, so
-        // the refusal tells nothing to a caller that could not authenticate:
-        // no pending challenge is minted for an account that could never
-        // complete the login.
-        if email_unverified(&h, &record.user) {
-            warn!(user.id = %record.user.id, "email verification is required; refusing the login");
-            return email_not_verified();
-        }
-        let challenge = uuid::Uuid::new_v4().to_string();
-        let pending = StoredPendingMfa {
-            user_id: record.user.id.clone(),
-            challenge: challenge.clone(),
-            expires_at: Utc::now().timestamp() + MFA_GRACE_SECONDS,
-        };
-        if let Err(error) = ferris_auth::login::set_pending_mfa(&session, &pending).await {
-            warn!(%error, "could not store the pending MFA challenge");
-            return internal_message(INTERNAL_ERROR);
-        }
-        return Json(serde_json::json!({
-            "mfa_required": true,
-            "challenge": challenge,
-        }))
-        .into_response();
+        return mfa_challenge(&h, &session, record, &keys, ip.as_deref()).await;
     }
 
     let user = match resolved {
@@ -399,17 +522,16 @@ pub async fn login(
             return unauthorized("invalid username or password");
         }
     };
-    record_success(&h, &keys);
-    match start_session(&auth_session, &session, &h, &user, ip).await {
-        Ok(()) => login_response(&session, user.user()).await,
-        Err(StartSessionError::TooManySessions(max)) => {
-            crate::router::error_response(Error::Auth(ferris_core::AuthError::TooManySessions(max)))
-        }
-        Err(StartSessionError::Login(error)) => {
-            warn!(%error, "could not open the session");
-            internal_message(INTERNAL_ERROR)
-        }
-    }
+    complete_login(
+        &h,
+        &auth_session,
+        &session,
+        &headers,
+        &keys,
+        user,
+        ip.clone(),
+    )
+    .await
 }
 
 /// `POST /api/auth/mfa/verify` — complete the second factor and open the real
@@ -419,6 +541,7 @@ pub async fn verify_mfa(
     State(h): State<SessionHandlers>,
     auth_session: AuthSession<Backend>,
     session: Session,
+    headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<MfaVerifyRequest>,
 ) -> Response {
@@ -546,7 +669,8 @@ pub async fn verify_mfa(
     }
     let session_user = SessionUser::new(record.user.to_user(), record.session_auth_hash());
     record_success(&h, &keys);
-    match start_session(&auth_session, &session, &h, &session_user, ip).await {
+    let agent = user_agent(&headers);
+    match start_session(&auth_session, &session, &h, &session_user, ip, agent).await {
         Ok(()) => login_response(&session, session_user.user()).await,
         Err(StartSessionError::TooManySessions(max)) => {
             crate::router::error_response(Error::Auth(ferris_core::AuthError::TooManySessions(max)))

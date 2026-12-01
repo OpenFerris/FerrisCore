@@ -5,6 +5,7 @@ use ferris_schema::contract::Neighbors;
 
 use crate::types::{ListParams, ListRequest, ListResponse};
 
+use super::customization_bridge::{is_customization_doctype, sync_after_write};
 use super::meta::context;
 use super::query::{neighbor, normalize_order_by};
 use super::{effective_meta, ensure_readable, validate_doctype, validate_name};
@@ -16,7 +17,14 @@ use super::{effective_meta, ensure_readable, validate_doctype, validate_name};
 /// write them through this generic path, and `Custom DocPerm` only exists here,
 /// so a successful write must drop the metadata cache rather than leave a
 /// merge that no longer matches the rows (PERF-03).
-const META_DOCTYPES: &[&str] = &["Custom Field", "Property Setter", "Custom DocPerm"];
+const META_DOCTYPES: &[&str] = &[
+    "Custom Field",
+    "Property Setter",
+    "Custom DocPerm",
+    // Runtime `DocPerm` rows participate in `effective_meta`'s field rules
+    // (permission levels), so a generic write must drop the cached merge.
+    "DocPerm",
+];
 
 /// Drop the cached effective metadata after a write to [`META_DOCTYPES`].
 ///
@@ -201,7 +209,7 @@ impl DocStore {
             .await
     }
 
-    pub async fn create(pool: &Db, doctype: &str, data: Value) -> Result<Value> {
+    pub async fn create(pool: &Db, doctype: &str, mut data: Value) -> Result<Value> {
         validate_doctype(doctype)?;
         // M7: unlike update/delete, `create` takes the name from the request
         // body, so the client-chosen primary key goes through the same gates as
@@ -212,6 +220,17 @@ impl DocStore {
                 validate_name(name)?;
             }
         }
+        if doctype == crate::workspace_store::WORKSPACE {
+            // A workspace's `content` is derived, never authored: rewrite it
+            // from the columns this write is about to store so the feed reads
+            // the same document the form saved.
+            let name = data
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            crate::workspace_store::prepare_write(pool, &name, &mut data).await?;
+        }
         let meta = effective_meta(pool, doctype).await?;
         let naming_series = meta
             .as_ref()
@@ -220,6 +239,12 @@ impl DocStore {
         let value = DocumentEngine::new(pool.clone())
             .create(&context(doctype, &naming_series, meta.as_ref()), data)
             .await?;
+        // A DocType row is a projection for the operator; the store is what the
+        // engine actually reads. Mirror it so `/api/resource/Custom Field` is
+        // not a silent no-op (H1/A13).
+        if is_customization_doctype(doctype) {
+            sync_after_write(pool, doctype, None, Some(&value)).await?;
+        }
         invalidate_meta_after_write(doctype);
         if let Some(name) = value.get("name").and_then(Value::as_str) {
             crate::notify::notify_doc_insert(doctype, name, &value);
@@ -227,13 +252,26 @@ impl DocStore {
         Ok(value)
     }
 
-    pub async fn update(pool: &Db, doctype: &str, name: &str, data: Value) -> Result<Value> {
+    pub async fn update(pool: &Db, doctype: &str, name: &str, mut data: Value) -> Result<Value> {
         validate_doctype(doctype)?;
         validate_name(name)?;
+        if doctype == crate::workspace_store::WORKSPACE {
+            crate::workspace_store::prepare_write(pool, name, &mut data).await?;
+        }
+        // The customization bridge needs the row as it was to remove a field
+        // that moved (`dt`/`fieldname`) or to see a property that disappeared.
+        let before = if is_customization_doctype(doctype) {
+            Some(Self::get(pool, doctype, name).await?)
+        } else {
+            None
+        };
         let meta = effective_meta(pool, doctype).await?;
         let value = DocumentEngine::new(pool.clone())
             .update(&context(doctype, "", meta.as_ref()), name, data)
             .await?;
+        if is_customization_doctype(doctype) {
+            sync_after_write(pool, doctype, before.as_ref(), Some(&value)).await?;
+        }
         invalidate_meta_after_write(doctype);
         // The changed-field diff is not available here; the emitted event still
         // carries the full new document so subscribers can re-render.
@@ -241,13 +279,69 @@ impl DocStore {
         Ok(value)
     }
 
+    /// Explicit partial write (`PATCH /api/resource/{doctype}/{name}`, the
+    /// functional equivalent of Frappe's `doc.db_set`).
+    ///
+    /// Only the fields present in the body change; the rest of the stored
+    /// document survives. The write is the ordinary engine update, so it runs
+    /// validation, field permissions and the full lifecycle (`OnChange`
+    /// included) exactly like `PUT`. What makes it a distinct verb is the
+    /// contract: it is a field patch, not a document round-trip, so the
+    /// engine-owned identity/bookkeeping fields are refused outright instead
+    /// of being silently ignored or accepted when they happen to repeat the
+    /// stored value. `PUT` keeps its read-modify-write tolerance.
+    ///
+    /// `name`, `owner` and `docstatus` have their own lifecycle
+    /// (`rename`/`create_owned_by`/`set_docstatus`); allowing them here would
+    /// let a patch forge lineage or skip the submit/cancel transition.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error for a malformed doctype/name or a protected
+    /// field in the body, and the engine's own permission, validation or
+    /// storage error from the update it delegates to.
+    #[allow(clippy::result_large_err)] // the crate-wide `Error`; siblings share it
+    pub async fn patch(pool: &Db, doctype: &str, name: &str, data: Value) -> Result<Value> {
+        validate_doctype(doctype)?;
+        validate_name(name)?;
+        if let Some(incoming) = data.as_object() {
+            for protected in ["name", "owner", "docstatus"] {
+                if incoming.contains_key(protected) {
+                    return Err(ferris_core::Error::Validation(
+                        ferris_core::ValidationError::Invalid(format!(
+                            "`{protected}` cannot be changed by a PATCH; use the dedicated \
+                             rename/ownership/docstatus operation"
+                        )),
+                    ));
+                }
+            }
+        }
+        Self::update(pool, doctype, name, data).await
+    }
+
     pub async fn delete(pool: &Db, doctype: &str, name: &str) -> Result<()> {
         validate_doctype(doctype)?;
         validate_name(name)?;
+        if doctype == crate::workspace_store::WORKSPACE {
+            // A standard page is re-seeded on boot and is the app's declaration:
+            // deleting it would make it vanish until a restart, and `reset`
+            // exists for undoing an edit without removing the row.
+            crate::workspace_store::ensure_deletable(pool, name).await?;
+        }
+        let before = if is_customization_doctype(doctype) {
+            Some(Self::get(pool, doctype, name).await?)
+        } else {
+            None
+        };
         let meta = effective_meta(pool, doctype).await?;
         DocumentEngine::new(pool.clone())
             .delete(&context(doctype, "", meta.as_ref()), name)
             .await?;
+        // Removing the DocType row removes the customization it projected; a
+        // deleted field must disappear from `effective_meta` on the next read.
+        if is_customization_doctype(doctype) {
+            sync_after_write(pool, doctype, before.as_ref(), None).await?;
+        }
         invalidate_meta_after_write(doctype);
         // The document is gone, so its own activity feed is no longer readable
         // (the endpoint gates on `Read`); the engine recorded the tombstone in

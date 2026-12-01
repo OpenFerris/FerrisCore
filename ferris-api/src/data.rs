@@ -18,13 +18,16 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use ferris_core::{Error, Result, ValidationError, Value};
+use ferris_auth::User;
+use ferris_auth::middleware::AuthenticatedUser;
+use ferris_core::permissions::{Permission, Resource, check_permission, is_superuser};
+use ferris_core::{AuthzError, Error, Result, ValidationError, Value};
 use ferris_db::Db;
 use serde::{Deserialize, Serialize};
 
 use crate::router::{ApiState, error_response};
 use crate::store::{DocStore, effective_meta, validate_doctype};
-use crate::types::ListParams;
+use crate::types::ListRequest;
 
 /// Rows accepted by one `POST /api/data/import/{doctype}`.
 pub const MAX_IMPORT_ROWS: usize = 1_000;
@@ -44,6 +47,37 @@ const EXPORT_PAGE: u32 = 1_000;
 
 /// Field types that describe layout rather than data.
 const LAYOUT_FIELDTYPES: &[&str] = &["Tab Break", "Section Break", "Column Break"];
+
+/// Authorize one bulk data right on `doctype`.
+///
+/// The role policy alone is not enough: `doc_type_policy` drops `import` when
+/// `allow_import` is off and `export` when `allow_export` is off, but the
+/// stored engine can be older than the current declaration, so the handler
+/// rechecks the capability it reads from `effective_meta`. A superuser keeps
+/// the bypass every other engine decision grants them.
+pub async fn authorize_data_action(
+    pool: &Db,
+    user: &User,
+    doctype: &str,
+    action: Permission,
+) -> Result<()> {
+    if !is_superuser(user) {
+        let meta = effective_meta(pool, doctype).await?;
+        let capability = match action {
+            Permission::Import => meta.as_ref().is_some_and(|meta| meta.allow_import),
+            Permission::Export => meta.as_ref().is_some_and(|meta| meta.allow_export),
+            _ => true,
+        };
+        if !capability || !check_permission(user, &Resource::new(doctype, "*"), action) {
+            return Err(Error::Authz(AuthzError::PermissionDenied {
+                action: action.as_str().to_string(),
+                resource: doctype.to_string(),
+            }));
+        }
+        return Ok(());
+    }
+    Ok(())
+}
 
 /// How an import treats a row that carries a `name`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +227,29 @@ pub struct BulkUpdateReport {
     pub errors: Vec<BulkRowError>,
 }
 
+/// Body of `POST /api/data/bulk-delete/{doctype}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkDeleteRequest {
+    /// Document names to delete, in order.
+    #[serde(default)]
+    pub names: Vec<String>,
+}
+
+/// A document that could not be deleted, with the server's reason.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkDeleteError {
+    pub name: String,
+    pub error: String,
+}
+
+/// Outcome of one bulk delete; the batch always finishes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkDeleteReport {
+    /// Documents deleted by this run, in the order they were named.
+    pub deleted: Vec<String>,
+    pub errors: Vec<BulkDeleteError>,
+}
+
 /// Apply `values` to every name, authorizing each document on its own.
 ///
 /// [`DocStore::update`] enforces `Permission::Write` per document, so a caller
@@ -241,8 +298,50 @@ pub async fn run_bulk_update(
     Ok(report)
 }
 
-/// Query parameters of `GET /api/data/export/{doctype}`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Delete every named document, authorizing each one on its own.
+///
+/// [`DocStore::delete`] enforces `Permission::Delete` per document, so a caller
+/// who may delete one row cannot use this endpoint to delete another. A failed
+/// document is recorded with its reason and the next one still runs: the Desk
+/// keeps the failures selected for a retry instead of losing the whole batch to
+/// the first locked row.
+///
+/// # Errors
+///
+/// Returns a validation error for a malformed doctype or more than
+/// [`MAX_BULK_NAMES`] names. Per-document failures are not errors here: they
+/// land in [`BulkDeleteReport::errors`].
+pub async fn run_bulk_delete(
+    pool: &Db,
+    doctype: &str,
+    req: &BulkDeleteRequest,
+) -> Result<BulkDeleteReport> {
+    validate_doctype(doctype)?;
+    if req.names.len() > MAX_BULK_NAMES {
+        return Err(ValidationError::Invalid(format!(
+            "too many documents: {} (maximum {MAX_BULK_NAMES} per request)",
+            req.names.len()
+        ))
+        .into());
+    }
+
+    let mut report = BulkDeleteReport {
+        deleted: Vec::new(),
+        errors: Vec::new(),
+    };
+    for name in &req.names {
+        match DocStore::delete(pool, doctype, name).await {
+            Ok(()) => report.deleted.push(name.clone()),
+            Err(e) => report.errors.push(BulkDeleteError {
+                name: name.clone(),
+                error: row_error_message(&e),
+            }),
+        }
+    }
+    Ok(report)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExportQuery {
     /// `csv` (default) or `json`.
     #[serde(default)]
@@ -250,6 +349,17 @@ pub struct ExportQuery {
     /// Row cap; clamped to [`MAX_EXPORT_ROWS`].
     #[serde(default)]
     pub limit: Option<u32>,
+    /// Structural filters, byte for byte the JSON string
+    /// `POST /api/resource/{doctype}/list` accepts (`[[field, op, value, or]]`).
+    #[serde(default)]
+    pub filters: Option<String>,
+    /// The list's order expression (`"creation desc"`). Defaults to `name asc`
+    /// so paging through the export is stable.
+    #[serde(default)]
+    pub order_by: Option<String>,
+    /// The list's server-side search term.
+    #[serde(default)]
+    pub search: Option<String>,
 }
 
 /// The header row and the documents of one export.
@@ -279,38 +389,80 @@ async fn export_columns(pool: &Db, doctype: &str) -> Result<Vec<String>> {
 
 /// Read up to `limit` documents authorized as the ambient caller.
 ///
-/// [`DocStore::list`] applies `Permission::Read` row by row (plus user
-/// permissions and shares), so an export never contains a document the caller
-/// could not open. The store clamps one page to 1000 rows, hence the paging
-/// loop; `name asc` keeps the pages stable.
+/// [`DocStore::list_requested`] applies `Permission::Read` row by row (plus
+/// user permissions and shares), so an export never contains a document the
+/// caller could not open. The store clamps one page to 1000 rows, hence the
+/// paging loop; `name asc` keeps the pages stable.
 ///
 /// # Errors
 ///
 /// Returns a validation error for a malformed doctype and the store's own
 /// metadata/storage error while resolving or listing the `DocType`.
 pub async fn collect_export(pool: &Db, doctype: &str, limit: u32) -> Result<ExportData> {
+    let query = ExportQuery {
+        limit: Some(limit),
+        ..ExportQuery::default()
+    };
+    collect_export_filtered(pool, doctype, &query).await
+}
+
+/// Read the filtered set for one export.
+///
+/// The filters, ordering and search are the list's, handed to the same
+/// [`DocStore::list_requested`] the visible list uses, so an export can never
+/// describe a different set from the one on screen. `limit` is clamped to
+/// [`MAX_EXPORT_ROWS`].
+///
+/// # Errors
+///
+/// Returns a validation error for a malformed doctype and the store's own
+/// metadata/storage or filter error.
+pub async fn collect_export_filtered(
+    pool: &Db,
+    doctype: &str,
+    query: &ExportQuery,
+) -> Result<ExportData> {
     validate_doctype(doctype)?;
-    let limit = limit.clamp(1, MAX_EXPORT_ROWS);
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_EXPORT_LIMIT)
+        .clamp(1, MAX_EXPORT_ROWS);
     let columns = export_columns(pool, doctype).await?;
     let projection = Some(columns.clone());
+    let order_by = Some(
+        query
+            .order_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|order| !order.is_empty())
+            .unwrap_or("name asc")
+            .to_string(),
+    );
+    let search = query
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|term| !term.is_empty())
+        .map(str::to_string);
 
     let mut rows: Vec<Value> = Vec::new();
-    let mut collected: u32 = 0;
     let mut offset: u32 = 0;
-    while collected < limit {
+    while u32::try_from(rows.len()).unwrap_or(u32::MAX) < limit {
+        let collected = u32::try_from(rows.len()).unwrap_or(u32::MAX);
         let take = (limit - collected).min(EXPORT_PAGE);
-        let params = ListParams {
+        let params = ListRequest {
+            limit_start: u64::from(offset),
+            limit_page_length: u64::from(take),
+            filters: query.filters.clone(),
+            order_by: order_by.clone(),
+            search: search.clone(),
             fields: projection.clone(),
-            limit: Some(take),
-            offset: Some(offset),
-            order_by: Some("name asc".to_string()),
-            ..Default::default()
+            only_liked: None,
         };
-        let page = DocStore::list(pool, doctype, &params).await?;
+        let page = DocStore::list_requested(pool, doctype, &params, None).await?;
         // The store clamps one page to 1000 rows, so `returned` fits in `u32`.
         let returned = u32::try_from(page.data.len()).unwrap_or(u32::MAX);
         rows.extend(page.data);
-        collected = collected.saturating_add(returned);
         if returned < take {
             break;
         }
@@ -407,9 +559,15 @@ fn attachment_response(content_type: &str, filename: &str, body: String) -> Resp
 /// `POST /api/data/import/{doctype}`.
 pub async fn import(
     State(state): State<Arc<ApiState>>,
+    AuthenticatedUser(user): AuthenticatedUser,
     Path(doctype): Path<String>,
     Json(req): Json<ImportRequest>,
 ) -> Response {
+    if let Err(error) =
+        authorize_data_action(&state.pool, &user, &doctype, Permission::Import).await
+    {
+        return error_response(error);
+    }
     match run_import(&state.pool, &doctype, &req).await {
         Ok(report) => Json(report).into_response(),
         Err(e) => error_response(e),
@@ -419,24 +577,47 @@ pub async fn import(
 /// `POST /api/data/bulk-update/{doctype}`.
 pub async fn bulk_update(
     State(state): State<Arc<ApiState>>,
+    AuthenticatedUser(user): AuthenticatedUser,
     Path(doctype): Path<String>,
     Json(req): Json<BulkUpdateRequest>,
 ) -> Response {
+    if let Err(error) =
+        authorize_data_action(&state.pool, &user, &doctype, Permission::Import).await
+    {
+        return error_response(error);
+    }
     match run_bulk_update(&state.pool, &doctype, &req).await {
         Ok(report) => Json(report).into_response(),
         Err(e) => error_response(e),
     }
 }
 
-/// `GET /api/data/export/{doctype}?format=csv|json&limit=…`.
+/// `POST /api/data/bulk-delete/{doctype}`.
+pub async fn bulk_delete(
+    State(state): State<Arc<ApiState>>,
+    Path(doctype): Path<String>,
+    Json(req): Json<BulkDeleteRequest>,
+) -> Response {
+    match run_bulk_delete(&state.pool, &doctype, &req).await {
+        Ok(report) => Json(report).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// `GET /api/data/export/{doctype}?format=csv|json&limit=…&filters=…&order_by=…&search=…`.
 pub async fn export(
     State(state): State<Arc<ApiState>>,
+    AuthenticatedUser(user): AuthenticatedUser,
     Path(doctype): Path<String>,
     Query(query): Query<ExportQuery>,
 ) -> Response {
+    if let Err(error) =
+        authorize_data_action(&state.pool, &user, &doctype, Permission::Export).await
+    {
+        return error_response(error);
+    }
     let format = query.format.as_deref().unwrap_or("csv");
-    let limit = query.limit.unwrap_or(DEFAULT_EXPORT_LIMIT);
-    let data = match collect_export(&state.pool, &doctype, limit).await {
+    let data = match collect_export_filtered(&state.pool, &doctype, &query).await {
         Ok(data) => data,
         Err(e) => return error_response(e),
     };
@@ -537,6 +718,102 @@ mod tests {
             );
             let csv = to_csv(&data.columns, &data.rows);
             assert_eq!(csv.lines().count(), 3, "header plus two rows");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn export_applies_the_list_filters_and_search() {
+        register_probe();
+        let pool = pool().await;
+        ferris_document::with_user(Some(admin()), async {
+            for (name, title) in [("EXP-1", "one"), ("EXP-2", "two"), ("EXP-3", "three")] {
+                DocStore::create(
+                    &pool,
+                    "Probe",
+                    ferris_core::value!({ "name": name, "title": title }),
+                )
+                .await
+                .unwrap();
+            }
+            let filtered = ExportQuery {
+                filters: Some(r#"[["title","equals","two",false]]"#.to_string()),
+                limit: Some(10),
+                ..ExportQuery::default()
+            };
+            let data = collect_export_filtered(&pool, "Probe", &filtered)
+                .await
+                .unwrap();
+            assert_eq!(data.rows.len(), 1);
+            assert_eq!(
+                data.rows[0].get("name").and_then(Value::as_str),
+                Some("EXP-2")
+            );
+
+            let searched = ExportQuery {
+                search: Some("EXP-3".to_string()),
+                limit: Some(10),
+                ..ExportQuery::default()
+            };
+            let data = collect_export_filtered(&pool, "Probe", &searched)
+                .await
+                .unwrap();
+            assert_eq!(data.rows.len(), 1);
+            assert_eq!(
+                data.rows[0].get("name").and_then(Value::as_str),
+                Some("EXP-3")
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_finishes_the_batch_and_reports_each_failure() {
+        register_probe();
+        let pool = pool().await;
+        ferris_document::with_user(Some(admin()), async {
+            for name in ["DEL-1", "DEL-2", "DEL-3"] {
+                DocStore::create(&pool, "Probe", ferris_core::value!({ "name": name }))
+                    .await
+                    .unwrap();
+            }
+            let report = run_bulk_delete(
+                &pool,
+                "Probe",
+                &BulkDeleteRequest {
+                    names: vec![
+                        "DEL-1".to_string(),
+                        "DEL-MISSING".to_string(),
+                        "DEL-2".to_string(),
+                    ],
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                report.deleted,
+                vec!["DEL-1".to_string(), "DEL-2".to_string()]
+            );
+            assert_eq!(report.errors.len(), 1);
+            assert_eq!(report.errors[0].name, "DEL-MISSING");
+        })
+        .await;
+
+        // The delete right is per document: a role without it receives one
+        // error per name and the batch still answers instead of failing whole.
+        ferris_document::with_user(Some(guest()), async {
+            let report = run_bulk_delete(
+                &pool,
+                "Probe",
+                &BulkDeleteRequest {
+                    names: vec!["DEL-3".to_string()],
+                },
+            )
+            .await
+            .unwrap();
+            assert!(report.deleted.is_empty());
+            assert_eq!(report.errors.len(), 1);
+            assert_eq!(report.errors[0].name, "DEL-3");
         })
         .await;
     }

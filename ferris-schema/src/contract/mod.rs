@@ -44,6 +44,7 @@ pub use customization::{CustomFieldSpec, Customization, ExportScope, PropertySet
 pub use desk::{
     DeskEvent, DeskIcon, DeskIconPlacement, DeskLayout, DeskModule, DeskSearchHit,
     DeskSidebarEntry, EventFeed, Notification, NotificationFeed, NotificationSettings,
+    WorkspaceBlock, WorkspaceBlocks,
 };
 pub use engagement::{EngagementPage, LikeState};
 pub use identity::WebUser;

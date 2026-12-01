@@ -16,7 +16,7 @@ mod validate;
 pub use standard::{TAGS_FIELD, add_standard_fields, standard_fields, tags_field};
 pub use store::{
     SchemaRegistry, get_doctype, list_doctypes, list_doctypes_by_module, list_doctypes_metas,
-    register_doctype,
+    register_doctype, unregister_doctype,
 };
 pub use stored::{
     doc_actions, doc_links, dyn_meta, dyn_meta_json, effective_meta, permission_types,

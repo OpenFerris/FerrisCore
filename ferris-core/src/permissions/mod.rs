@@ -13,9 +13,10 @@ mod user_permission;
 
 pub use engine::{Decision, PermissionEngine, ReadScope};
 pub use permission::{
-    ALL_USER_ROLE, OWNER_CONDITION, ParsePermissionError, Permission, PermissionRule,
-    STANDARD_ROLES, SYSTEM_MANAGER_ROLE, caller_principals, check_permission, global_engine_ref,
-    has_permlevel_access, is_standard_role, principals_for, read_scope, set_global_engine,
+    ADMINISTRATOR_ROLE, ALL_USER_ROLE, DESK_USER_ROLE, GUEST_ROLE, OWNER_CONDITION,
+    ParsePermissionError, Permission, PermissionRule, STANDARD_ROLES, SYSTEM_MANAGER_ROLE,
+    caller_principals, check_permission, global_engine_ref, has_permlevel_access, is_standard_role,
+    is_superuser, principals_for, read_scope, set_global_engine,
 };
 pub use policy::{
     DocTypeCaps, DocTypePolicy, Effect, Policy, PolicyStatement, SkippedRule, Untranslated,

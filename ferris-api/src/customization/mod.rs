@@ -483,23 +483,10 @@ pub use export::{ExportRequest, export, export_customization, export_customizati
 mod fieldtype_tests {
     use super::*;
     use ferris_core::permissions::{
-        PermissionEngine, Policy, PolicyStatement, Principal, Resource, global_engine_ref,
-        set_global_engine,
+        PermissionEngine, Policy, PolicyStatement, Principal, Resource, set_global_engine,
     };
 
-    /// The permission engine is process-wide; serialise the test that swaps it.
-    static SERIALISE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct Restore {
-        _serialised: std::sync::MutexGuard<'static, ()>,
-        previous: PermissionEngine,
-    }
-
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            set_global_engine(self.previous.clone());
-        }
-    }
+    use crate::test_support::{EngineScope, engine_scope};
 
     fn user(roles: &[&str]) -> ferris_auth::User {
         let mut user =
@@ -511,14 +498,8 @@ mod fieldtype_tests {
 
     /// A `Manage` grant for `role` over `doctype`, installed as the global
     /// engine for the duration of the test.
-    fn manage_scope(doctype: &str, role: &str) -> Restore {
-        let serialised = SERIALISE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = global_engine_ref()
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+    fn manage_scope(doctype: &str, role: &str) -> EngineScope {
+        let scope = engine_scope();
         let mut engine = PermissionEngine::default();
         engine.add_policy(Policy::new(vec![PolicyStatement::allow(
             vec![Principal::role(role)],
@@ -526,10 +507,7 @@ mod fieldtype_tests {
             vec![Resource::new(doctype, "*"), Resource::new(doctype, "")],
         )]));
         set_global_engine(engine);
-        Restore {
-            _serialised: serialised,
-            previous,
-        }
+        scope
     }
 
     fn password_probe(doctype: &str) {

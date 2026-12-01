@@ -206,15 +206,17 @@ Run everything inside the dev container.
 | Format | `cargo fmt --all -- --check` | always |
 | Lint | `cargo clippy --workspace --all-targets` | always |
 | Typecheck | `cargo check --workspace --all-targets` | always |
-| Tests | `cargo test --workspace -j 2 -- --test-threads=1` | always |
+| Tests | `cargo test --workspace -j 2` | always |
 | Crate lint | `cargo clippy -p <crate> --all-targets -- -D warnings` | when touching one crate |
 | Diff review | `git diff` | always — reread your own diff |
 
 Notes:
 
-- The test suite runs with `-j 2 -- --test-threads=1`: full parallelism exceeds
-  the available memory and gets OOM-killed. This is a memory limit, not a flaky
-  workaround.
+- Tests are independent: each binary runs its tests in parallel. `-j 2` bounds
+  the **build**, which is what exceeds memory in full parallelism; it is not a
+  test-order workaround. Tests that mutate a process-wide registry or the
+  permission engine take the crate's shared `test_scope::lock()` (re-entrant
+  per thread) instead of a private mutex.
 - The HH/SSR/CLI gates live in Framework's `AGENTS.md`; they are not applicable
   here.
 - If a gate cannot be run (no DB, no network, missing tool), say so explicitly
@@ -305,7 +307,7 @@ container and their result, and anything left unverified or knowingly skipped.
 - [ ] `cargo fmt --all -- --check` clean.
 - [ ] `cargo clippy --workspace --all-targets` adds no new warnings.
 - [ ] `cargo check --workspace --all-targets` passes.
-- [ ] `cargo test --workspace -j 2 -- --test-threads=1` passes, with a
+- [ ] `cargo test --workspace -j 2` passes, with a
       regression test for any bug fixed.
 - [ ] No new `unwrap`/`expect`/panic on request paths; errors go through the
       `ferris-core` taxonomy.

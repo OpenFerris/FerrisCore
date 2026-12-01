@@ -6,9 +6,11 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use ferris_core::Value;
+use ferris_core::{DocumentError, Error, ValidationError, Value};
+use serde::Deserialize;
 
 use crate::rpc::{JsonRpcRequest, MAX_BATCH_SIZE, batch_too_large, dispatch, dispatch_batch};
+use crate::store::DocStore;
 
 use super::{ApiState, error_response};
 
@@ -18,6 +20,75 @@ pub(super) async fn call_method(
     Json(body): Json<Value>,
 ) -> Response {
     match state.methods.call(&method, body).await {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// The body of `POST /api/method/run_doc_method`.
+#[derive(Debug, Deserialize)]
+pub(super) struct RunDocMethodRequest {
+    /// The document's `DocType`.
+    doctype: String,
+    /// The document's primary key.
+    name: String,
+    /// A registered API method, either its exact name or the short name that
+    /// resolves to `{doctype}.{method}`.
+    method: String,
+    /// Extra arguments handed to the method; absent means `null`.
+    #[serde(default = "Value::null")]
+    args: Value,
+}
+
+/// `POST /api/method/run_doc_method` — invoke a registered method **on one
+/// document**, the functional equivalent of Frappe's `doc.run_method`.
+///
+/// Ferris has no Python controller class; the callable is a
+/// [`MethodRegistry`](crate::method::MethodRegistry) entry. The document is
+/// loaded through [`DocStore::get`] first, so `Read` is enforced by the same
+/// engine policy as `GET /api/resource/{doctype}/{name}`: a missing row is
+/// `404` and a denied caller is `403`, before any method runs.
+///
+/// The method receives
+/// `{ "doc": <document>, "doctype": ..., "name": ..., "args": ... }` as
+/// `params`. `method` resolves to `"{doctype}.{method}"` when that entry is
+/// registered, and to the exact name otherwise, so both a per-DocType method
+/// (`Invoice.recalculate`) and a shared one (`files.list`) can be invoked.
+pub(super) async fn run_doc_method(
+    State(state): State<Arc<ApiState>>,
+    Json(request): Json<RunDocMethodRequest>,
+) -> Response {
+    if request.method.trim().is_empty() {
+        return error_response(Error::Validation(ValidationError::Required(
+            "method".to_string(),
+        )));
+    }
+    let document = match DocStore::get(&state.pool, &request.doctype, &request.name).await {
+        Ok(document) => document,
+        Err(e) => return error_response(e),
+    };
+
+    // Per-DocType first (`DocType.method`), then the exact registered name.
+    let qualified = format!("{}.{}", request.doctype, request.method);
+    let target = if state.methods.contains(&qualified) {
+        qualified
+    } else {
+        request.method
+    };
+    if !state.methods.contains(&target) {
+        return error_response(Error::Document(DocumentError::NotFound {
+            doctype: "method".to_string(),
+            name: target,
+        }));
+    }
+
+    let mut params = ferris_core::Map::new();
+    params.insert("doc".to_string(), document);
+    params.insert("doctype".to_string(), Value::from(request.doctype));
+    params.insert("name".to_string(), Value::from(request.name));
+    params.insert("args".to_string(), request.args);
+
+    match state.methods.call(&target, Value::Object(params)).await {
         Ok(value) => Json(value).into_response(),
         Err(e) => error_response(e),
     }

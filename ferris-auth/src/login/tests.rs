@@ -517,6 +517,86 @@ async fn the_table_is_created_lazily_and_idempotently() {
     assert!(first.load(&created.id).await.unwrap().is_some());
 }
 
+/// The account's session list reads the metadata stamped at login and exposes
+/// an opaque handle, never the cookie value. A handle from another account is
+/// a miss.
+#[tokio::test]
+async fn the_store_lists_and_revokes_sessions_by_an_opaque_handle() {
+    let db = ferris_db::memory_db().await.unwrap();
+    let store = DbSessionStore::new(db);
+
+    let mut first = record(&[
+        (keys::USER_ID_KEY, json!("user-a")),
+        (keys::CLIENT_IP_KEY, json!("203.0.113.5")),
+        (keys::USER_AGENT_KEY, json!("ferris-test/1.0")),
+    ]);
+    let mut second = record(&[(keys::USER_ID_KEY, json!("user-a"))]);
+    let mut other = record(&[(keys::USER_ID_KEY, json!("user-b"))]);
+    store.create(&mut first).await.unwrap();
+    store.create(&mut second).await.unwrap();
+    store.create(&mut other).await.unwrap();
+
+    let sessions = store.list_user_sessions("user-a").await.unwrap();
+    assert_eq!(sessions.len(), 2);
+    let listed = sessions
+        .iter()
+        .find(|session| session.handle == session_handle(&first.id.to_string()))
+        .expect("the first session is listed");
+    assert_eq!(listed.ip.as_deref(), Some("203.0.113.5"));
+    assert_eq!(listed.user_agent.as_deref(), Some("ferris-test/1.0"));
+    assert!(listed.created_at.is_some());
+    assert!(listed.last_seen_at.is_some());
+    assert!(
+        !listed.handle.contains(&first.id.to_string()),
+        "the list must not publish the cookie value"
+    );
+
+    // Another account's handle resolves to nothing.
+    assert!(
+        store
+            .delete_user_session("user-b", &listed.handle)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.list_user_sessions("user-a").await.unwrap().len(), 2);
+
+    let revoked = store
+        .delete_user_session("user-a", &listed.handle)
+        .await
+        .unwrap()
+        .expect("the owner revokes its own session");
+    assert_eq!(revoked, first.id.to_string());
+    assert_eq!(store.list_user_sessions("user-a").await.unwrap().len(), 1);
+}
+
+/// "Sign out the others" keeps the named session and reports every id it
+/// removed, so the realtime listener can close exactly those sockets.
+#[tokio::test]
+async fn deleting_the_other_sessions_keeps_the_current_one() {
+    let db = ferris_db::memory_db().await.unwrap();
+    let store = DbSessionStore::new(db);
+
+    let mut keep = record(&[(keys::USER_ID_KEY, json!("user-a"))]);
+    let mut gone = record(&[(keys::USER_ID_KEY, json!("user-a"))]);
+    let mut other = record(&[(keys::USER_ID_KEY, json!("user-b"))]);
+    store.create(&mut keep).await.unwrap();
+    store.create(&mut gone).await.unwrap();
+    store.create(&mut other).await.unwrap();
+
+    let revoked = store
+        .delete_other_user_sessions("user-a", Some(&keep.id.to_string()))
+        .await
+        .unwrap();
+    assert_eq!(revoked, vec![gone.id.to_string()]);
+    assert!(store.load(&keep.id).await.unwrap().is_some());
+    assert!(store.load(&gone.id).await.unwrap().is_none());
+    assert!(
+        store.load(&other.id).await.unwrap().is_some(),
+        "another account is never touched"
+    );
+}
+
 #[tokio::test]
 async fn a_reused_id_is_replaced_on_create() {
     let db = ferris_db::memory_db().await.unwrap();

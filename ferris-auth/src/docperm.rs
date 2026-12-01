@@ -54,7 +54,7 @@ const FIELD_DOCTYPE: &str = "doc_type";
 /// reads as its enabled-by-default false.
 ///
 /// `struct_excessive_bools` is allowed deliberately: the row must mirror
-/// Frappe's `DocPerm` model field-for-field, and all 13 rights are plain
+/// Frappe's `DocPerm` model field-for-field, and all 14 rights are plain
 /// switches there too, so collapsing them into enums would obscure the parity.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +76,7 @@ pub struct DocPermRow {
     pub report: bool,
     pub import: bool,
     pub export: bool,
+    pub set_user_permissions: bool,
     pub if_owner: bool,
     pub apply_to_all_doctypes: bool,
 }
@@ -102,6 +103,7 @@ impl DocPermRow {
             report: self.report,
             import: self.import,
             export: self.export,
+            set_user_permissions: self.set_user_permissions,
             permlevel: self.permlevel,
             if_owner: self.if_owner,
             apply_to_all_doctypes: self.apply_to_all_doctypes,
@@ -146,6 +148,7 @@ impl DocPermRow {
             ("report", self.report),
             ("import", self.import),
             ("export", self.export),
+            ("set_user_permissions", self.set_user_permissions),
             ("if_owner", self.if_owner),
             ("apply_to_all_doctypes", self.apply_to_all_doctypes),
         ] {
@@ -186,6 +189,7 @@ impl DocPermRow {
             report: right("report"),
             import: right("import"),
             export: right("export"),
+            set_user_permissions: right("set_user_permissions"),
             if_owner: right("if_owner"),
             apply_to_all_doctypes: right("apply_to_all_doctypes"),
         })
@@ -214,10 +218,12 @@ impl DocPermStore {
     ///
     /// Database errors from creating the table or its indexes.
     pub async fn init(&self) -> Result<()> {
-        // Register the meta first so `ensure_table` materializes any declared
-        // indexes, exactly as the boot-time registry does.
+        // Register the meta first so the table materializes any declared
+        // indexes, exactly as the boot-time registry does. `refresh_table`, not
+        // `ensure_table`: an install created before `set_user_permissions`
+        // existed must gain the column instead of keeping the old shape.
         ferris_schema::register_doctype(crate::doctypes::docperm_meta());
-        self.engine.ensure_table(DOCTYPE).await.map(|_| ())
+        self.engine.refresh_table(DOCTYPE).await.map(|_| ())
     }
 
     /// Every row, in key order. One doctype may repeat with different roles and
@@ -289,10 +295,19 @@ impl DocPermStore {
             }
             Err(e) => return Err(e),
         }
+        // `effective_meta` folds these rows into the field-permission rule
+        // list; a cached shape from before the write would keep the old
+        // level rules and hide/show the wrong field. Invalidate on every
+        // change, exactly as a `Custom DocPerm` write does.
+        ferris_schema::CustomizationStore::invalidate_all_meta();
         Ok(())
     }
 
     /// Remove every row for a `(doctype, role)` pair, across permission levels.
+    ///
+    /// The Desk's matrix edits one level at a time and uses
+    /// [`Self::delete_level`]; this variant stays for callers that mean the
+    /// whole role.
     ///
     /// # Errors
     ///
@@ -305,6 +320,40 @@ impl DocPermStore {
                 self.engine.delete(&ctx, &row.document_name()).await?;
             }
         }
+        ferris_schema::CustomizationStore::invalidate_all_meta();
+        Ok(())
+    }
+
+    /// Remove only the row at `(doctype, role, permlevel)`.
+    ///
+    /// `(doctype, role, permlevel)` is the natural key, so this deletes exactly
+    /// one stored rule and leaves the same role's rows at every other level
+    /// untouched. The Desk's per-level "remove" action needs this: deleting the
+    /// whole role would silently drop field-level rules the screen can see.
+    ///
+    /// # Errors
+    ///
+    /// Database, permission or storage errors from the engine.
+    pub async fn delete_level(&self, doctype: &str, role: &str, permlevel: u8) -> Result<()> {
+        let meta = crate::doctypes::docperm_meta();
+        let ctx = system_context(&meta);
+        // Reuse the row's own encoding; a second `format!` would be a silent
+        // chance for the key to drift from `upsert`.
+        let name = DocPermRow {
+            doctype: doctype.to_string(),
+            role: role.to_string(),
+            permlevel,
+            ..DocPermRow::default()
+        }
+        .document_name();
+        // Deleting an absent row is not an error: the caller asked for the
+        // post-condition, and it already holds.
+        match self.engine.get(&ctx, &name).await {
+            Ok(_) => self.engine.delete(&ctx, &name).await?,
+            Err(Error::Document(DocumentError::NotFound { .. })) => {}
+            Err(e) => return Err(e),
+        }
+        ferris_schema::CustomizationStore::invalidate_all_meta();
         Ok(())
     }
 
@@ -392,6 +441,30 @@ mod tests {
         let todo = store.list("ToDo").await.unwrap();
         assert_eq!(todo.len(), 1);
         assert_eq!(todo[0].role, "HR");
+    }
+
+    #[tokio::test]
+    async fn delete_level_removes_only_the_chosen_level() {
+        let store = DocPermStore::new(db().await);
+        store.init().await.unwrap();
+
+        let level_zero = base_row();
+        store.upsert(&level_zero).await.unwrap();
+        let mut level_two = base_row();
+        level_two.permlevel = 2;
+        level_two.report = true;
+        store.upsert(&level_two).await.unwrap();
+        assert_eq!(store.count().await.unwrap(), 2);
+
+        store.delete_level("ToDo", "Sales", 2).await.unwrap();
+        let rows = store.list("ToDo").await.unwrap();
+        assert_eq!(rows.len(), 1, "only permlevel 2 was removed");
+        assert_eq!(rows[0].permlevel, 0);
+        assert!(rows[0].read);
+
+        // The same call for an absent level is a no-op, not an error.
+        store.delete_level("ToDo", "Sales", 2).await.unwrap();
+        assert_eq!(store.list("ToDo").await.unwrap().len(), 1);
     }
 
     #[tokio::test]

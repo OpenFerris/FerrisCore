@@ -19,6 +19,11 @@ pub struct PasswordConfig {
     pub require_lowercase: bool,
     pub require_numbers: bool,
     pub require_symbols: bool,
+    /// Minimum score (0–4) from [`password_score`]. `0` keeps the historical
+    /// composition-only policy; a deployment opts into strength checking by
+    /// raising it.
+    #[serde(default)]
+    pub min_score: u8,
     pub max_length: usize,
     pub argon2_memory_kib: u32,
     pub argon2_iterations: u32,
@@ -33,6 +38,7 @@ impl Default for PasswordConfig {
             require_lowercase: true,
             require_numbers: true,
             require_symbols: false,
+            min_score: 0,
             max_length: 128,
             argon2_memory_kib: 65536, // 64 MB
             argon2_iterations: 3,
@@ -68,6 +74,7 @@ impl PasswordConfig {
             require_lowercase: config.password_require_lowercase,
             require_numbers: config.password_require_numbers,
             require_symbols: config.password_require_symbols,
+            min_score: config.password_min_score,
             ..Self::default()
         }
     }
@@ -138,6 +145,15 @@ impl PasswordConfig {
                 ),
             }));
         }
+        if self.min_score > MAX_PASSWORD_SCORE {
+            return Err(Error::Config(ConfigError::Invalid {
+                key: "password_min_score".to_string(),
+                msg: format!(
+                    "must be between 0 and {MAX_PASSWORD_SCORE}, got {}",
+                    self.min_score
+                ),
+            }));
+        }
         if self.max_length > MAX_VERIFY_PASSWORD_LEN {
             return Err(Error::Config(ConfigError::Invalid {
                 key: "max_length".to_string(),
@@ -155,6 +171,86 @@ impl From<&ferris_core::AuthConfig> for PasswordConfig {
     fn from(config: &ferris_core::AuthConfig) -> Self {
         Self::from_auth_config(config)
     }
+}
+
+/// The top of [`password_score`]'s 0–4 scale.
+pub const MAX_PASSWORD_SCORE: u8 = 4;
+
+/// A short local list of the passwords a dictionary attack tries first.
+///
+/// A full word list is a dependency and a maintenance burden; this catches the
+/// names that actually show up in leaked corpora and, together with the length
+/// and class heuristics, is enough to reject `Password1` without pretending to
+/// be zxcvbn.
+const COMMON_PASSWORDS: &[&str] = &[
+    "password", "passw0rd", "qwerty", "letmein", "welcome", "admin", "iloveyou", "monkey",
+    "dragon", "abc123", "123456", "111111", "changeme", "secret", "ferris",
+];
+
+/// A local strength score in `0..=4`, mirroring the shape of zxcvbn's scale.
+///
+/// The heuristic is deliberately small and dependency-free:
+///
+/// * one point for at least 8 characters, another for at least 12;
+/// * one point for two character classes and another for three or more;
+/// * common passwords and long repeated runs subtract points.
+///
+/// It is a floor, never the only control: the composition rules still run and
+/// the Argon2 hash is unchanged. A deployment that wants a stricter bar sets
+/// `[auth] password_min_score`.
+#[must_use]
+pub fn password_score(password: &str) -> u8 {
+    let length = password.chars().count();
+    if length == 0 {
+        return 0;
+    }
+    let mut score: u8 = 0;
+    if length >= 8 {
+        score += 1;
+    }
+    if length >= 12 {
+        score += 1;
+    }
+    let classes = [
+        password.chars().any(char::is_lowercase),
+        password.chars().any(char::is_uppercase),
+        password.chars().any(|c| c.is_ascii_digit()),
+        password.chars().any(|c| c.is_ascii_punctuation()),
+    ]
+    .into_iter()
+    .filter(|present| *present)
+    .count();
+    if classes >= 2 {
+        score += 1;
+    }
+    if classes >= 3 {
+        score += 1;
+    }
+    let lower = password.to_lowercase();
+    if COMMON_PASSWORDS.iter().any(|common| lower.contains(common)) {
+        score = score.saturating_sub(2);
+    }
+    if longest_run(password) >= 4 {
+        score = score.saturating_sub(1);
+    }
+    score.min(MAX_PASSWORD_SCORE)
+}
+
+/// The length of the longest run of one repeated character.
+fn longest_run(password: &str) -> usize {
+    let mut longest = 0;
+    let mut run = 0;
+    let mut previous = None;
+    for character in password.chars() {
+        if Some(character) == previous {
+            run += 1;
+        } else {
+            run = 1;
+            previous = Some(character);
+        }
+        longest = longest.max(run);
+    }
+    longest
 }
 
 /// Validate password against policy
@@ -189,6 +285,14 @@ pub fn validate_password(
 
     if config.require_symbols && !password.chars().any(|c| c.is_ascii_punctuation()) {
         return Err(PasswordError::MissingSymbol);
+    }
+
+    let score = password_score(password);
+    if score < config.min_score {
+        return Err(PasswordError::TooWeak {
+            score,
+            required: config.min_score,
+        });
     }
 
     Ok(())
@@ -228,6 +332,27 @@ mod tests {
             validate_password("Password", &config),
             Err(PasswordError::MissingNumber)
         ));
+    }
+
+    #[test]
+    fn a_configured_score_rejects_a_common_password() {
+        let config = PasswordConfig {
+            min_score: 3,
+            ..PasswordConfig::default()
+        };
+        // `Password1` passes the composition rules (length, upper, lower,
+        // number) but is a dictionary word followed by a digit.
+        assert!(password_score("Password1") < 3);
+        assert!(matches!(
+            validate_password("Password1", &config),
+            Err(PasswordError::TooWeak { score, required: 3 }) if score < 3
+        ));
+        assert!(validate_password("Tr1cky-Passphrase!42", &config).is_ok());
+
+        // The default stays composition-only for backwards compatibility.
+        assert!(validate_password("Password1", &PasswordConfig::default()).is_ok());
+        // A repeated run is penalised without needing a dictionary.
+        assert!(password_score("aaaaaaaa") < password_score("aB3!aB3!"));
     }
 
     #[test]

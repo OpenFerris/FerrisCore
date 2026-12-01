@@ -82,6 +82,20 @@ impl DocumentEngine {
                     .to_string(),
             )));
         }
+        // `is_submittable` is the DocType's declaration, not a permission
+        // affordance: a role that may submit (System Manager skips the
+        // translated rule) must still not submit a doctype that never declared
+        // the lifecycle. An unregistered doctype has no declaration to consult,
+        // so the historical behaviour is kept for it.
+        if matches!(target, DocStatus::Submitted | DocStatus::Cancelled)
+            && let Some(meta) = ctx.meta
+            && !meta.is_submittable
+        {
+            return Err(Error::Validation(ValidationError::Invalid(format!(
+                "`{}` is not a submittable DocType; submit/cancel is not available",
+                ctx.doctype
+            ))));
+        }
         if !current_status.can_transition_to(target) {
             return Err(Error::Validation(ValidationError::Invalid(format!(
                 "invalid transition {current_status:?} -> {target:?}"
@@ -97,18 +111,31 @@ impl DocumentEngine {
         self.authorize(ctx, name, authz_owner(ctx, owner_column.as_deref()), action)
             .await?;
 
-        let point = match target {
-            DocStatus::Submitted => HookPoint::BeforeSubmit,
-            DocStatus::Cancelled => HookPoint::BeforeCancel,
-            DocStatus::Draft => HookPoint::BeforeSave,
-        };
         let mut document = set_docstatus_value(current, target);
         if let Some(state) = workflow_state {
             // The transition's destination state is part of the persisted row;
             // dropping it left the workflow stuck on the source state (DOC-09).
             document.set("workflow_state".to_string(), Value::from(state));
         }
-        run_hooks(ctx, name, &mut document, false, point).await?;
+        // Frappe's submit is a save: the controller validates again before the
+        // transition, so a document that would fail `save` cannot be submitted.
+        // `BeforeValidate` may compute fields, schema validation checks them,
+        // `Validate` applies business rules and `BeforeSubmit` runs last,
+        // immediately before the write.
+        if target == DocStatus::Submitted {
+            run_hooks(ctx, name, &mut document, false, HookPoint::BeforeValidate).await?;
+            validate(ctx.meta, &document)?;
+            run_hooks(ctx, name, &mut document, false, HookPoint::Validate).await?;
+            run_hooks(ctx, name, &mut document, false, HookPoint::BeforeSubmit).await?;
+        } else {
+            let point = match target {
+                DocStatus::Cancelled => HookPoint::BeforeCancel,
+                DocStatus::Draft => HookPoint::BeforeSave,
+                // Handled by the branch above.
+                DocStatus::Submitted => unreachable!(),
+            };
+            run_hooks(ctx, name, &mut document, false, point).await?;
+        }
 
         // Stamp the write like `update_via` does, so a transition is not the one
         // save that leaves `modified` stale (DOC4; Frappe's
@@ -145,11 +172,21 @@ impl DocumentEngine {
         .await?;
 
         let after = match target {
-            DocStatus::Submitted => HookPoint::OnSubmit,
-            DocStatus::Cancelled => HookPoint::OnCancel,
-            DocStatus::Draft => HookPoint::AfterSave,
+            // A submit is a save, so the update and change listeners see it too.
+            // This is what makes a listener registered for `OnUpdate`/`OnChange`
+            // observe the transition instead of only the edits around it.
+            DocStatus::Submitted => &[
+                HookPoint::OnSubmit,
+                HookPoint::OnUpdate,
+                HookPoint::OnChange,
+            ][..],
+            // Cancel changes `docstatus`, so `OnChange` observes it as well.
+            DocStatus::Cancelled => &[HookPoint::OnCancel, HookPoint::OnChange][..],
+            DocStatus::Draft => &[HookPoint::AfterSave][..],
         };
-        run_hooks(ctx, name, &mut document, false, after).await?;
+        for point in after {
+            run_hooks(ctx, name, &mut document, false, *point).await?;
+        }
         Ok(redact_read(ctx, document))
     }
 }

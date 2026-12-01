@@ -16,8 +16,8 @@ use std::sync::OnceLock;
 mod config;
 
 pub use config::{
-    MAX_ARGON2_ITERATIONS, MAX_ARGON2_MEMORY_KIB, MAX_ARGON2_PARALLELISM, MIN_ARGON2_MEMORY_KIB,
-    PasswordConfig, validate_password,
+    MAX_ARGON2_ITERATIONS, MAX_ARGON2_MEMORY_KIB, MAX_ARGON2_PARALLELISM, MAX_PASSWORD_SCORE,
+    MIN_ARGON2_MEMORY_KIB, PasswordConfig, password_score, validate_password,
 };
 
 /// Password hashing errors
@@ -29,6 +29,11 @@ pub enum PasswordError {
     MissingLowercase,
     MissingNumber,
     MissingSymbol,
+    /// The local strength heuristic scored below the configured minimum.
+    TooWeak {
+        score: u8,
+        required: u8,
+    },
     HashingFailed(String),
     VerificationFailed(String),
 }
@@ -48,6 +53,10 @@ impl fmt::Display for PasswordError {
             }
             PasswordError::MissingNumber => write!(f, "Password must contain at least one number"),
             PasswordError::MissingSymbol => write!(f, "Password must contain at least one symbol"),
+            PasswordError::TooWeak { score, required } => write!(
+                f,
+                "Password is too weak: score {score} is below the required {required}"
+            ),
             PasswordError::HashingFailed(e) => write!(f, "Password hashing failed: {}", e),
             PasswordError::VerificationFailed(e) => {
                 write!(f, "Password verification failed: {}", e)
@@ -176,6 +185,16 @@ static ACTIVE_PASSWORD_POLICY: OnceLock<PasswordConfig> = OnceLock::new();
 /// which the stored hashes were produced.
 pub fn install_password_policy(config: PasswordConfig) -> bool {
     ACTIVE_PASSWORD_POLICY.set(config).is_ok()
+}
+
+/// The `[auth]` policy this process installed, if a host boot sequence has run.
+///
+/// Read-only: the policy is configuration, not runtime state. A caller that
+/// reports it (the Desk's Security screen) must not be able to change it, and
+/// the value never travels through a second store.
+#[must_use]
+pub fn active_password_policy() -> Option<&'static PasswordConfig> {
+    ACTIVE_PASSWORD_POLICY.get()
 }
 
 /// The hasher installed through `ferris_core::password::set_password_hasher`.

@@ -43,6 +43,17 @@ pub fn error_response(e: Error) -> Response {
             ferris_core::DocumentError::SingleNotCreatable { .. }
             | ferris_core::DocumentError::SingleNotDeletable { .. },
         ) => StatusCode::METHOD_NOT_ALLOWED,
+        // A Virtual DocType provider is an upstream: one that fails is a bad
+        // gateway, and one that outlived its call deadline is a gateway timeout.
+        // Either way the caller may retry, and the guest never blocks the
+        // server.
+        Error::Document(
+            ferris_core::DocumentError::VirtualDoctypeProviderFailed { .. }
+            | ferris_core::DocumentError::VirtualFieldProviderFailed { .. },
+        ) => StatusCode::BAD_GATEWAY,
+        Error::Document(ferris_core::DocumentError::VirtualDoctypeProviderTimeout { .. }) => {
+            StatusCode::GATEWAY_TIMEOUT
+        }
         // A call that ran out of time (a plugin method that hit its WASM
         // deadline, a job timeout surfaced through an RPC) is a gateway
         // timeout, not a defect in the request: the caller may retry it.

@@ -21,6 +21,11 @@ pub mod contract;
 /// compiled, because the Desk normalizes persisted fieldtypes through it too.
 pub mod fieldtype;
 
+/// The pure conditional-expression language shared by the Desk (fail-open) and
+/// the document engine (fail-closed). No database, no `ferris-core`: the wasm32
+/// Desk build compiles it exactly like the native server.
+pub mod rules;
+
 #[cfg(feature = "native")]
 pub mod builders;
 #[cfg(feature = "native")]
@@ -57,5 +62,6 @@ pub use registry::{
     DoctypeMeta, FieldMeta, IndexMeta, PermissionRule, SchemaRegistry, TAGS_FIELD,
     add_standard_fields, doc_actions, doc_links, dyn_meta, dyn_meta_json, effective_meta,
     get_doctype, list_doctypes, list_doctypes_metas, permission_types, register_doctype,
-    standard_fields, tags_field, try_register_app_doctype, validate_app_doctype,
+    standard_fields, tags_field, try_register_app_doctype, unregister_doctype,
+    validate_app_doctype,
 };

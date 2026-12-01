@@ -144,6 +144,32 @@ impl User {
         }
     }
 
+    /// The modules this account is allowed to see in the Desk, if narrowed.
+    ///
+    /// Stored on `User.allow_modules` as a JSON array and carried in
+    /// [`Self::metadata`] by the auth store. An empty list means "every
+    /// module"; this is a visibility filter, never an authorization grant — the
+    /// server still checks every document.
+    #[must_use]
+    pub fn allow_modules(&self) -> Vec<String> {
+        let Some(value) = self.metadata.get("allow_modules") else {
+            return Vec::new();
+        };
+        let entries: Vec<String> = match value {
+            Value::Array(items) => items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect(),
+            Value::String(json) => serde_json::from_str::<Vec<String>>(json).unwrap_or_default(),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => Vec::new(),
+        };
+        entries
+            .into_iter()
+            .map(|entry| entry.trim().to_string())
+            .filter(|entry| !entry.is_empty())
+            .collect()
+    }
+
     /// Check if user has a role
     pub fn has_role(&self, role: &str) -> bool {
         self.roles.contains(&role.to_string())
