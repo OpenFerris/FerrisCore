@@ -214,7 +214,9 @@ pub(crate) mod user_permission_source {
         UserPermissionRule, UserPermissionRules, UserPermissionSource,
         clear_user_permission_source, set_user_permission_source,
     };
-    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::sync::Arc;
+
+    use crate::test_scope::ScopeGuard;
 
     struct Static(Vec<UserPermissionRule>);
 
@@ -230,10 +232,8 @@ pub(crate) mod user_permission_source {
         }
     }
 
-    static SERIALISE: Mutex<()> = Mutex::new(());
-
     pub(crate) struct Installed {
-        _guard: MutexGuard<'static, ()>,
+        _guard: ScopeGuard,
     }
 
     impl Drop for Installed {
@@ -243,9 +243,7 @@ pub(crate) mod user_permission_source {
     }
 
     pub(crate) fn install(rules: Vec<UserPermissionRule>) -> Installed {
-        let guard = SERIALISE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = crate::test_scope::lock();
         set_user_permission_source(Arc::new(Static(rules)));
         Installed { _guard: guard }
     }

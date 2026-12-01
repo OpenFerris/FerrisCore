@@ -6,7 +6,79 @@
 //! data tests drive through `DocStore` and the engine; this is its single
 //! definition, so the suites cannot disagree about its fields.
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use ferris_core::permissions::{PermissionEngine, global_engine_ref, set_global_engine};
 use ferris_schema::{DoctypeMeta, FieldMeta};
+
+/// The engine, the DocType registry and the `User Permission` snapshot are
+/// process-wide: a test binary that installs them from two threads reads the
+/// other test's state. Every test that mutates them takes this one lock for the
+/// whole body (including across `.await`), so the suite no longer depends on
+/// execution order. Tests that touch no process-wide state still run in
+/// parallel.
+static PROCESS: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// How many scopes this thread holds. A test that nests two fixtures (a
+    /// policy engine and a `User Permission` source, say) takes the process
+    /// lock once instead of deadlocking on a non-reentrant mutex.
+    static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A held scope; the outermost `process_lock()` owns the real mutex.
+pub(crate) struct ScopeGuard {
+    // Held for its `Drop`; never read.
+    _guard: Option<MutexGuard<'static, ()>>,
+}
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Hold the process-wide test lock until the returned guard is dropped.
+pub(crate) fn process_lock() -> ScopeGuard {
+    let depth = DEPTH.with(|depth| {
+        let current = depth.get();
+        depth.set(current + 1);
+        current
+    });
+    let guard = (depth == 0).then(|| PROCESS.lock().unwrap_or_else(PoisonError::into_inner));
+    ScopeGuard { _guard: guard }
+}
+
+/// Serialise a test that swaps the global engine, and undo the swap on drop.
+///
+/// Besides the engine, an install publishes the `User Permission` snapshot and
+/// starts its refresh task against the test's database. Both are process-wide,
+/// so they are cleared here too: leaving them behind would filter a later
+/// test's writes through a dead pool.
+pub(crate) struct EngineScope {
+    _guard: ScopeGuard,
+    previous: PermissionEngine,
+}
+
+impl Drop for EngineScope {
+    fn drop(&mut self) {
+        ferris_auth::user_permission::clear();
+        set_global_engine(self.previous.clone());
+    }
+}
+
+/// Take the process lock and snapshot the engine it is about to replace.
+pub(crate) fn engine_scope() -> EngineScope {
+    let guard = process_lock();
+    let previous = global_engine_ref()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    EngineScope {
+        _guard: guard,
+        previous,
+    }
+}
 
 /// Register the `Probe` fixture used by the API tests.
 ///

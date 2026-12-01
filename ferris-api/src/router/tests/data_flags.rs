@@ -68,17 +68,25 @@ fn ambient(role: &str) -> User {
     user
 }
 
-async fn install(state: &super::harness::TestState) {
+/// Install the fixture policies inside a process-wide engine scope.
+///
+/// The engine is process-wide: without the scope, another test installs its
+/// own policies between this call and the assertion, and the request reads that
+/// engine instead of this one. The scope also restores the previous engine and
+/// clears the `User Permission` snapshot on drop.
+async fn install(state: &super::harness::TestState) -> crate::test_support::EngineScope {
+    let scope = crate::test_support::engine_scope();
     crate::authz::install_policies_with_role_permissions(&state.api.pool, None)
         .await
         .expect("the fixture policy installs");
+    scope
 }
 
 #[tokio::test]
 async fn export_requires_the_export_flag() {
     register_flags_doctype();
     let state = test_state().await;
-    install(&state).await;
+    let _guard = install(&state).await;
 
     ferris_document::with_user(Some(ambient("System Manager")), async {
         crate::store::DocStore::create(
@@ -140,7 +148,7 @@ async fn a_page_is_readable_by_the_role_the_manager_grants() {
         })
         .await
         .unwrap();
-    install(&state).await;
+    let _guard = install(&state).await;
 
     ferris_document::with_user(Some(ambient("System Manager")), async {
         crate::store::DocStore::create(
@@ -189,7 +197,7 @@ async fn a_page_is_readable_by_the_role_the_manager_grants() {
 async fn export_respects_the_doctype_capability() {
     register_flags_doctype();
     let state = test_state().await;
-    install(&state).await;
+    let _guard = install(&state).await;
 
     ferris_document::with_user(Some(ambient("System Manager")), async {
         crate::store::DocStore::create(
@@ -235,7 +243,7 @@ async fn export_respects_the_doctype_capability() {
 async fn import_and_bulk_update_require_the_import_flag() {
     register_flags_doctype();
     let state = test_state().await;
-    install(&state).await;
+    let _guard = install(&state).await;
 
     let body = serde_json::json!({
         "rows": [{"name": "DF-2", "title": "two"}],

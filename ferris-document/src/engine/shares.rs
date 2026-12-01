@@ -303,11 +303,9 @@ mod tests {
     };
     use ferris_core::{Result as CoreResult, Value};
 
-    /// The engine is process-wide; serialise the tests that swap it.
-    static SERIALISE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    /// The engine is process-wide; the suite shares one lock per binary.
     struct Restore {
-        _serialised: std::sync::MutexGuard<'static, ()>,
+        _serialised: crate::test_scope::ScopeGuard,
         previous: PermissionEngine,
     }
 
@@ -318,9 +316,7 @@ mod tests {
     }
 
     fn deny_scope(doctype: &str, role: &str) -> Restore {
-        let serialised = SERIALISE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let serialised = crate::test_scope::lock();
         let previous = global_engine_ref()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -402,9 +398,7 @@ mod tests {
         // awaits below would be the exact lint (`await_holding_lock`) this
         // shape avoids while still serialising the engine swap.
         let _restore = {
-            let serialised = SERIALISE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let serialised = crate::test_scope::lock();
             let previous = global_engine_ref()
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

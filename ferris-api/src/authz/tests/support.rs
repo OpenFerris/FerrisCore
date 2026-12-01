@@ -1,8 +1,6 @@
 //! Shared fixtures for the authorization tests.
 
-use ferris_auth::permissions::{
-    PermissionEngine, SkippedRule, global_engine_ref, set_global_engine,
-};
+use ferris_auth::permissions::SkippedRule;
 
 use super::super::{PolicySource, install_policies};
 
@@ -41,43 +39,18 @@ pub(super) fn rule(
     }
 }
 
-/// Serialise the tests in this module against each other and restore the
-/// engine afterwards.
-///
-/// The engine is process-wide, so these tests would otherwise see each
-/// other's installs. The lock here is a *separate* mutex, not the engine's:
-/// `install_policies` takes the engine's own write lock, so holding that one
-/// across the body would deadlock the test against itself.
-static SERIALISE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Holds the module lock and restores the engine on drop.
+/// Serialise against every other process-wide mutation and restore the engine
+/// afterwards, through the one guard the binary shares.
 ///
 /// A guard rather than a closure wrapper, because the tests that go through
 /// the document engine are `async` and need the scope to live across an
 /// `.await`. A wrapper that restored on return would restore *before* the
 /// future was ever polled, which is exactly the bug this shape exists to
 /// avoid.
-pub(super) struct EngineScope {
-    _serialised: std::sync::MutexGuard<'static, ()>,
-    previous: PermissionEngine,
-}
-
-impl Drop for EngineScope {
-    fn drop(&mut self) {
-        set_global_engine(self.previous.clone());
-    }
-}
+pub(super) use crate::test_support::EngineScope;
 
 pub(super) fn engine_scope() -> EngineScope {
-    let serialised = SERIALISE.lock().unwrap_or_else(|e| e.into_inner());
-    let previous = global_engine_ref()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    EngineScope {
-        _serialised: serialised,
-        previous,
-    }
+    crate::test_support::engine_scope()
 }
 
 pub(super) fn with_engine<R>(f: impl FnOnce() -> R) -> R {

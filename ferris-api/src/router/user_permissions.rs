@@ -386,14 +386,7 @@ mod tests {
             set_global_engine,
         };
 
-        static SERIALISE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = SERIALISE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = ferris_core::permissions::global_engine_ref()
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let _scope = crate::test_support::engine_scope();
         let mut engine = PermissionEngine::default();
         engine.add_policy(Policy::new(vec![PolicyStatement::allow(
             vec![Principal::role("User Admin")],
@@ -411,8 +404,6 @@ mod tests {
         assert!(!super::may_manage_user_permissions(&AuthenticatedUser(
             user
         )));
-
-        set_global_engine(previous);
     }
 
     #[test]

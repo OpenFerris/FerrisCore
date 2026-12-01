@@ -39,6 +39,10 @@ async fn role_permissions_answers_only_to_permissions_admins() {
 /// the desk sends only the rights it is changing.
 #[tokio::test]
 async fn an_admin_upsert_persists_and_echoes_the_row() {
+    // The write endpoints rebuild the process-wide engine; hold the shared
+    // scope so the rebuild cannot land between another test's install and its
+    // assertion (and so the engine is restored afterwards).
+    let _scope = crate::test_support::engine_scope();
     let state = test_state().await;
     let (status, body) = request(
         app(&state),
@@ -82,6 +86,10 @@ async fn an_admin_upsert_persists_and_echoes_the_row() {
 /// drops the grant with it.
 #[tokio::test]
 async fn an_admin_delete_removes_the_rows_and_the_grant() {
+    // The write endpoints rebuild the process-wide engine; hold the shared
+    // scope so the rebuild cannot land between another test's install and its
+    // assertion (and so the engine is restored afterwards).
+    let _scope = crate::test_support::engine_scope();
     let state = test_state().await;
     let path = "/api/authz/role-permissions/ToDo/Sales";
     let (status, _) = request(
@@ -147,6 +155,10 @@ async fn an_admin_delete_removes_the_rows_and_the_grant() {
 /// levels alone. The Desk's matrix edits each level independently.
 #[tokio::test]
 async fn a_delete_with_a_permlevel_keeps_the_other_levels() {
+    // The write endpoints rebuild the process-wide engine; hold the shared
+    // scope so the rebuild cannot land between another test's install and its
+    // assertion (and so the engine is restored afterwards).
+    let _scope = crate::test_support::engine_scope();
     let state = test_state().await;
     for permlevel in [0, 2] {
         let (status, body) = request(
@@ -199,6 +211,10 @@ async fn a_delete_with_a_permlevel_keeps_the_other_levels() {
 /// not just reads.
 #[tokio::test]
 async fn a_non_admin_cannot_write_role_permissions() {
+    // The write endpoints rebuild the process-wide engine; hold the shared
+    // scope so the rebuild cannot land between another test's install and its
+    // assertion (and so the engine is restored afterwards).
+    let _scope = crate::test_support::engine_scope();
     let state = test_state().await;
     let (status, body) = request(
         app(&state),

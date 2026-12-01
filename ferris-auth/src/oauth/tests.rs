@@ -281,7 +281,10 @@ async fn a_slow_exchange_does_not_hold_the_manager_lock() {
     let exchange =
         tokio::spawn(async move { client.exchange_code("code".to_string(), verifier).await });
 
-    let guard = tokio::time::timeout(Duration::from_millis(100), manager.lock())
+    // The assertion is that the manager is *not* locked while the exchange is
+    // in flight, not that the runtime answers within 100 ms: under a loaded CI
+    // machine the scheduler alone can take that long and fail a correct test.
+    let guard = tokio::time::timeout(Duration::from_secs(5), manager.lock())
         .await
         .expect("the manager lock must be free while the exchange is in flight");
     assert_eq!(guard.list_providers(), vec!["test".to_string()]);

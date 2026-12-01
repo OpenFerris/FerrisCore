@@ -326,6 +326,7 @@ pub async fn install(db: &Db) -> Result<()> {
 
 /// Forget every loaded rule. Tests use it; a server keeps the snapshot.
 pub fn clear() {
+    cache::stop_background();
     SNAPSHOT
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

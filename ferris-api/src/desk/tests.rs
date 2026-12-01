@@ -8,15 +8,11 @@ use super::layout::build_layout;
 use super::modules::{auto_modules, workspace_warnings};
 use super::search::{SEARCH_MAX_TOTAL, SEARCH_MAX_TOTAL_CAP, resolve_max_total};
 
-/// The workspace registry is process-global and keyed by owner, so these
-/// tests must not overlap: one registering app's layout would otherwise be
-/// visible inside another's `/api/modules` build.
-static REGISTRY: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn serialized() -> std::sync::MutexGuard<'static, ()> {
-    REGISTRY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// The workspace registry is process-global and keyed by owner, so these tests
+/// take the shared process lock: one registering app's layout would otherwise
+/// be visible inside another's `/api/modules` build.
+fn serialized() -> crate::test_support::ScopeGuard {
+    crate::test_support::process_lock()
 }
 
 #[test]

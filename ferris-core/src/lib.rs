@@ -62,3 +62,47 @@ pub use value::{Map, Value};
 
 // The `value!` macro is exported via #[macro_export] and available as
 // crate::value!; users can import it with `use ferris_core::value;`.
+
+/// One process-wide lock for the tests that mutate process-wide registries.
+///
+/// The workspace and UI-extension registries are globals with no full reset
+/// between tests; separate module-local mutexes cannot see each other, so a
+/// test binary reads another module's registrations. Every test that mutates
+/// them takes this lock instead.
+#[cfg(test)]
+pub(crate) mod test_scope {
+    use std::cell::Cell;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    static PROCESS: Mutex<()> = Mutex::new(());
+
+    thread_local! {
+        /// How many scopes this thread holds. A test that nests two fixtures
+        /// takes the process lock once instead of deadlocking on a
+        /// non-reentrant mutex.
+        static DEPTH: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// A held scope; the outermost `lock()` owns the real mutex.
+    pub(crate) struct ScopeGuard {
+        // Held for its `Drop`; never read.
+        _guard: Option<MutexGuard<'static, ()>>,
+    }
+
+    impl Drop for ScopeGuard {
+        fn drop(&mut self) {
+            DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+
+    /// Hold the process-wide test lock until the returned guard is dropped.
+    pub(crate) fn lock() -> ScopeGuard {
+        let depth = DEPTH.with(|depth| {
+            let current = depth.get();
+            depth.set(current + 1);
+            current
+        });
+        let guard = (depth == 0).then(|| PROCESS.lock().unwrap_or_else(PoisonError::into_inner));
+        ScopeGuard { _guard: guard }
+    }
+}

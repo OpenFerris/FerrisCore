@@ -625,10 +625,8 @@ mod tests {
         }
     }
 
-    static SERIALISE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     struct Installed {
-        _guard: std::sync::MutexGuard<'static, ()>,
+        _guard: crate::test_scope::ScopeGuard,
     }
 
     impl Drop for Installed {
@@ -638,9 +636,7 @@ mod tests {
     }
 
     fn install(rules: Vec<UserPermissionRule>) -> Installed {
-        let guard = SERIALISE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = crate::test_scope::lock();
         set_user_permission_source(Arc::new(Static(rules)));
         Installed { _guard: guard }
     }

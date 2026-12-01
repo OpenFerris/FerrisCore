@@ -1,12 +1,9 @@
 use super::registry::reset_registry;
 
 use super::*;
-use std::sync::Mutex;
 
-static TEST_LOCK: Mutex<()> = Mutex::new(());
-
-fn lock() -> std::sync::MutexGuard<'static, ()> {
-    TEST_LOCK.lock().unwrap()
+fn lock() -> crate::test_scope::ScopeGuard {
+    crate::test_scope::lock()
 }
 
 fn reset() {

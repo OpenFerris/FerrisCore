@@ -248,56 +248,16 @@ pub async fn install_policies_with_role_permissions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferris_auth::permissions::{
-        Permission, Resource, check_permission, global_engine_ref, set_global_engine,
-    };
+    use ferris_auth::permissions::{Permission, Resource, check_permission};
     use ferris_db::sql::Column;
 
-    /// The engine is process-wide, so a test that installs one must not race
-    /// the `authz::tests` modules over it.
-    static SERIALISE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct Restore {
-        _serialised: std::sync::MutexGuard<'static, ()>,
-        previous: PermissionEngine,
-    }
-
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            set_global_engine(self.previous.clone());
-        }
-    }
-
-    /// The `User Permission` snapshot is process-wide too; this clears it after
-    /// the install test so the rule does not leak into the next one.
-    struct ClearRules;
-
-    impl Drop for ClearRules {
-        fn drop(&mut self) {
-            ferris_auth::user_permission::clear();
-        }
-    }
-
-    fn engine_scope() -> Restore {
-        let serialised = SERIALISE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = global_engine_ref()
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        Restore {
-            _serialised: serialised,
-            previous,
-        }
-    }
+    use crate::test_support::engine_scope;
 
     /// FRA-03: the install loads the `User Permission` rows, so a configured
     /// restriction is live instead of being stored and never read.
     #[tokio::test]
     async fn installing_loads_the_user_permissions() {
         let _restore = engine_scope();
-        let _clear = ClearRules;
 
         let pool = ferris_db::memory_db().await.unwrap();
         let store = ferris_auth::user_permission::UserPermissionStore::new(pool.clone());
