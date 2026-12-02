@@ -6,8 +6,9 @@
 //! `register_workspace_catalog()` invokes this after the DocType catalog
 //!.
 //!
-//! The sidebar mirrors §6.2: the identity DocTypes first, then profiles,
-//! permissions, logs and reports.
+//! The sidebar mirrors §6.2: the identity DocTypes first, then the user type,
+//! permissions and logs. Role/module profiles are not declared: `User.roles`
+//! and `User.allow_modules` are the live fields.
 #![allow(clippy::doc_markdown)]
 
 use ferris_core::workspaces::{
@@ -29,14 +30,7 @@ pub fn users_workspace() -> WorkspaceSpec {
         .item(Item::doctype("Role"))
         .item(Item::doctype("User Group"))
         .item(Item::doctype("User Invitation"))
-        .group(
-            "Profiles",
-            vec![
-                Item::doctype("Role Profile"),
-                Item::doctype("Module Profile"),
-                Item::doctype("User Type"),
-            ],
-        )
+        .item(Item::doctype("User Type"))
         .group("Permissions", vec![Item::doctype("User Permission")])
         .group(
             "Logs",

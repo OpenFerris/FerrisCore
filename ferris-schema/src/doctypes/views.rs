@@ -23,6 +23,33 @@ pub fn report_meta() -> DoctypeMeta {
         )
         .field(FieldMeta::link("ref_doctype", "DocType").label("Reference DocType"))
         .field(
+            FieldMeta::data("module")
+                .label("Module")
+                .description(
+                    "Grouping label the report list publishes, usually the app that \
+                     ships it. Empty for an operator-authored report.",
+                ),
+        )
+        .field(
+            FieldMeta::check("is_standard")
+                .label("Is Standard")
+                .default_value("0")
+                .description(
+                    "Marks a report shipped by an app, as opposed to one an operator \
+                     saved from the Desk. The report list publishes the flag; the \
+                     native runner treats standard and custom rows the same.",
+                ),
+        )
+        .field(
+            FieldMeta::check("disabled")
+                .label("Disabled")
+                .default_value("0")
+                .description(
+                    "Hidden from the report list and refused by the runner, without \
+                     deleting its definition.",
+                ),
+        )
+        .field(
             FieldMeta::select(
                 "report_type",
                 "Query Report\nScript Report\nList Report\nCustom Report",

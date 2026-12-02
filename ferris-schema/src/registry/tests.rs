@@ -307,7 +307,24 @@ fn assert_reserved(result: ferris_core::Result<()>, name: &str) {
 #[test]
 fn reserved_names_are_refused_before_the_framework_registers_them() {
     let registry = SchemaRegistry::new();
-    for name in ["User", "Role", "DocPerm", "Session", "DocType", "File"] {
+    for name in [
+        "User",
+        "Role",
+        "DocPerm",
+        "Session",
+        "DocType",
+        "File",
+        "Communication",
+        "Email Queue",
+        "Notification",
+        "ToDo",
+        "Tag",
+        "Event",
+        "Dashboard Settings",
+        "App Version",
+        "Report",
+        "Print Format",
+    ] {
         assert_reserved(registry.try_register_app("crm", named(name, "crm")), name);
     }
     // Normalization closes the whitespace/case spelling of the same name.
@@ -376,18 +393,33 @@ fn app_ownership_is_exclusive_and_the_host_sets_the_module() {
 #[test]
 fn a_doctype_cannot_collide_on_the_physical_table() {
     let registry = SchemaRegistry::new();
-    registry.register(named("ToDo", "Desk"));
-    match registry.try_register_app("crm", named("To Do", "crm")) {
+    registry.register(named("Probe Item", "Desk"));
+    match registry.try_register_app("crm", named("ProbeItem", "crm")) {
         Err(ferris_core::Error::Schema(ferris_core::SchemaError::DocTypeTableCollision {
             name,
             other,
             table,
         })) => {
-            assert_eq!(name, "To Do");
-            assert_eq!(other, "ToDo");
-            assert_eq!(table, "tabToDo");
+            assert_eq!(name, "ProbeItem");
+            assert_eq!(other, "Probe Item");
+            assert_eq!(table, "tabProbeItem");
         }
         other => panic!("expected DocTypeTableCollision, got {other:?}"),
+    }
+}
+
+/// The static list is the pre-registration defense, so every DocType this
+/// crate compiles must be in it. The feature crates keep the same test against
+/// their own declarations; a name that reaches the registry without a static
+/// reservation is a window an app could take first.
+#[test]
+fn every_schema_doctype_name_is_statically_reserved() {
+    for meta in crate::doctypes::doctype_metas() {
+        assert!(
+            super::reserved::is_reserved_doctype_name(&meta.name),
+            "{} is declared but missing from RESERVED_DOCTYPE_NAMES",
+            meta.name
+        );
     }
 }
 

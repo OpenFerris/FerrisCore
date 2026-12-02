@@ -25,12 +25,27 @@ pub fn user_meta() -> DoctypeMeta {
                 .label("Email Verified")
                 .default_value("0"),
         )
+        .field(FieldMeta::data("first_name").label("First Name"))
+        .field(FieldMeta::data("last_name").label("Last Name"))
         .field(
             FieldMeta::data("full_name")
                 .label("Full Name")
-                .in_list_view(),
+                .in_list_view()
+                .description(
+                    "The display name the Desk renders. `first_name` and \
+                     `last_name` are the split identity an app may use for \
+                     greetings and directory sync; this field stays the \
+                     canonical label so renaming one does not silently change \
+                     the other.",
+                ),
         )
         .field(FieldMeta::data("username").label("Username"))
+        .field(FieldMeta::phone("phone").label("Phone"))
+        .field(FieldMeta::data("company").label("Company").description(
+            "Company the account belongs to. Free text because the \
+                     framework declares no `Company`; an ERP app owns that \
+                     DocType and may add a Link custom field.",
+        ))
         .field(
             FieldMeta::select("user_type", "SystemUser\nWebsiteUser\nGuest")
                 .label("User Type")
@@ -43,7 +58,6 @@ pub fn user_meta() -> DoctypeMeta {
                 .default_value("1")
                 .in_list_view(),
         )
-        .field(FieldMeta::link("role_profile", "Role Profile").label("Role Profile"))
         .field(FieldMeta::small_text("roles").label("Roles").description(
             "The single source of truth for authorization: a JSON array of role \
              names, written and read by the login and permission paths. No other \
