@@ -113,8 +113,10 @@ pub fn navbar_settings_meta() -> DoctypeMeta {
 /// This is the "Custom DocPerm" half of Frappe's Customize page
 /// (<https://docs.frappe.io/framework/user/en/basics/doctypes/customize>): the
 /// standard `DocPerm` rows ship with the app, while a tenant's overrides live
-/// here and are merged over them by the API's effective metadata. `select` marks
-/// an override that replaces the standard rows for the same pair entirely.
+/// here and are merged over them by the API's effective metadata. `select` is
+/// Frappe's ordinary Select right; `replace_standard` is the separate marker
+/// that makes a row replace every standard row for its role (the behaviour the
+/// old code overloaded onto `select`).
 ///
 /// `custom_permissions` is a JSON array of [`Permission Type`](https://docs.frappe.io/framework/permission-types)
 /// names (`["approve", "download"]`). It is a text column because the runtime
@@ -168,7 +170,17 @@ pub fn custom_doc_perm_meta() -> DoctypeMeta {
         .field(
             FieldMeta::check("select")
                 .label("Select")
-                .default_value("0"),
+                .default_value("0")
+                .description("May see this DocType in a list or picker."),
+        )
+        .field(
+            FieldMeta::check("replace_standard")
+                .label("Replace Standard Rights")
+                .default_value("0")
+                .description(
+                    "This row replaces every standard DocPerm row for the role, \
+                     not only the same permlevel.",
+                ),
         )
         .field(
             FieldMeta::small_text("custom_permissions")

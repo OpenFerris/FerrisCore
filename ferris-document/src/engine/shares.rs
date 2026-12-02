@@ -208,7 +208,8 @@ const fn share_permission_for(action: Permission) -> Option<SharePermission> {
         | Permission::Print
         | Permission::Email
         | Permission::Report
-        | Permission::Export => Some(SharePermission::Read),
+        | Permission::Export
+        | Permission::Select => Some(SharePermission::Read),
         Permission::Write | Permission::Create | Permission::Amend | Permission::Import => {
             Some(SharePermission::Write)
         }

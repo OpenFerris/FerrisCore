@@ -105,17 +105,19 @@ impl Policy {
 /// The rights Frappe evaluates on every DocType, in `std_rights` order
 /// (`frappe/permissions.py:14-29`).
 ///
-/// `select` has no counterpart here: it is Frappe's narrow "may see this in a
-/// list view" right, and Ferris already gets that for free because `list()`
-/// drops the rows a caller may not read instead of failing the page.
+/// `select` is a real document right (Frappe's narrow "may see this DocType in
+/// a list/picker"): a rule that carries it grants [`Permission::Select`], and a
+/// rule that does not is silent about it. It is deliberately **not** the
+/// `Custom DocPerm` override marker — that is the separate
+/// `Custom DocPerm.replace_standard` flag.
 ///
 /// [`Permission::Manage`] is deliberately absent. It is an *explicit* shorthand
 /// that expands to every action at decision time (`permissions.rs:31-35`), and
 /// `PermissionRule::check` reports it as set for any rule with read+write+delete
 /// (`permissions.rs:499`). Emitting it here would turn every three-right rule
-/// into a grant of all fourteen — the exact over-grant this translation exists
+/// into a grant of every right — the exact over-grant this translation exists
 /// to avoid.
-pub(super) const DOC_RIGHTS: [Permission; 14] = [
+pub(super) const DOC_RIGHTS: [Permission; 15] = [
     Permission::Read,
     Permission::Write,
     Permission::Create,
@@ -129,6 +131,7 @@ pub(super) const DOC_RIGHTS: [Permission; 14] = [
     Permission::Report,
     Permission::Import,
     Permission::Export,
+    Permission::Select,
     Permission::SetUserPermissions,
 ];
 

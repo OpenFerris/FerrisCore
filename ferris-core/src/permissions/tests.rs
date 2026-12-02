@@ -108,6 +108,50 @@ fn bulk_and_delegated_rights_translate_into_the_policy() {
     );
 }
 
+/// `select` is a real, first-class right: it parses, `PermissionRule::check`
+/// reads its own flag, and the row → policy translation emits it instead of
+/// overloading a custom-permission name or a storage flag.
+#[test]
+fn select_is_a_first_class_permission() {
+    use super::policy::doc_type_policy;
+
+    assert_eq!("select".parse::<Permission>().unwrap(), Permission::Select);
+    assert_eq!(Permission::Select.as_str(), "select");
+    assert!(Permission::all().contains(&Permission::Select));
+    assert!(DOC_RIGHTS.contains(&Permission::Select));
+
+    let granting = PermissionRule {
+        role: "Lister".into(),
+        select: true,
+        ..Default::default()
+    };
+    assert!(granting.check(Permission::Select));
+    let read_only = PermissionRule {
+        role: "Lister".into(),
+        read: true,
+        ..Default::default()
+    };
+    assert!(
+        !read_only.check(Permission::Select),
+        "a read rule must not grant Select"
+    );
+
+    let with_select = doc_type_policy("Order", &[granting], DocTypeCaps::default());
+    assert_eq!(
+        with_select.statements[0].actions,
+        vec![Permission::Select],
+        "only the Select right is emitted"
+    );
+
+    let without_select = doc_type_policy("Order", &[read_only], DocTypeCaps::default());
+    assert!(
+        !without_select.statements[0]
+            .actions
+            .contains(&Permission::Select),
+        "a rule without the flag is silent about Select"
+    );
+}
+
 /// C6: `Administrator` bypasses every decision like `System Manager`, `Guest`
 /// only reaches a rule that names it, and `All` still reaches an ordinary
 /// signed-in caller.
@@ -519,7 +563,7 @@ fn manage_is_rwdelete_on_a_row_and_everything_in_a_policy() {
 
     // …but translating the row must not hand that expansion out: the
     // level-0 rights list omits `Manage`, so a three-right row yields
-    // exactly three rights and never fourteen.
+    // exactly three rights and never every right.
     let rights: Vec<Permission> = DOC_RIGHTS
         .iter()
         .copied()

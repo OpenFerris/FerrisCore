@@ -24,6 +24,12 @@ pub enum Permission {
     Report,
     Import,
     Export,
+    /// Frappe's `select`: the right to see this `DocType` in a list/picker.
+    ///
+    /// It is a real document right, not a storage flag. A `DocPerm` row that
+    /// carries it grants [`Permission::Select`] and nothing else; it never
+    /// replaces or widens another right.
+    Select,
     /// Frappe's `set_user_permissions`: the right to manage `User Permission`
     /// rows, i.e. to delegate value-level narrowing without handing over the
     /// role matrix.
@@ -58,6 +64,7 @@ impl Permission {
             Permission::Report,
             Permission::Import,
             Permission::Export,
+            Permission::Select,
             Permission::SetUserPermissions,
             Permission::Manage,
         ]
@@ -78,6 +85,7 @@ impl Permission {
             Permission::Report => "report",
             Permission::Import => "import",
             Permission::Export => "export",
+            Permission::Select => "select",
             Permission::SetUserPermissions => "set_user_permissions",
             Permission::Manage => "manage",
         }
@@ -101,6 +109,7 @@ impl Permission {
             "report" => Some(Permission::Report),
             "import" => Some(Permission::Import),
             "export" => Some(Permission::Export),
+            "select" => Some(Permission::Select),
             "set_user_permissions" => Some(Permission::SetUserPermissions),
             "manage" => Some(Permission::Manage),
             _ => None,
@@ -151,6 +160,12 @@ pub struct PermissionRule {
     pub report: bool,
     pub import: bool,
     pub export: bool,
+    /// Frappe's `select` right: may see this `DocType` in a list/picker.
+    ///
+    /// This is the `Custom DocPerm.select` / `DocPerm.select` checkbox. It is
+    /// deliberately **not** the override marker the old merge used; that role
+    /// now belongs to `Custom DocPerm.replace_standard`.
+    pub select: bool,
     pub set_user_permissions: bool,
     pub permlevel: u8,
     pub if_owner: bool,
@@ -177,7 +192,7 @@ impl PermissionRule {
     ///   … as well.
     ///
     /// [`doc_type_policy`] keeps the two apart by iterating [`DOC_RIGHTS`],
-    /// which omits `Manage`, so a three-right row never becomes a fourteen-right
+    /// which omits `Manage`, so a three-right row never becomes a full-rights
     /// policy statement. The test `manage_is_rwdelete_on_a_row_and_everything_in_a_policy`
     /// pins both directions.
     pub fn check(&self, perm: Permission) -> bool {
@@ -195,6 +210,7 @@ impl PermissionRule {
             Permission::Report => self.report,
             Permission::Import => self.import,
             Permission::Export => self.export,
+            Permission::Select => self.select,
             Permission::SetUserPermissions => self.set_user_permissions,
             Permission::Manage => self.read && self.write && self.delete,
         }

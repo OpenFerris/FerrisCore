@@ -84,6 +84,12 @@ pub fn docperm_meta() -> DoctypeMeta {
                 .default_value("0"),
         )
         .field(
+            FieldMeta::check("select")
+                .label("Select")
+                .default_value("0")
+                .description("May see this DocType in a list or picker."),
+        )
+        .field(
             FieldMeta::check("set_user_permissions")
                 .label("Set User Permissions")
                 .default_value("0")

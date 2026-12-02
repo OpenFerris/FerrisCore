@@ -1408,6 +1408,24 @@ mod tests {
         let engine = DocumentEngine::new(db.clone());
         let meta = ferris_schema::get_doctype(WORKSPACE);
         let ctx = context(meta.as_deref());
+        // The parent page is a real `Link` to another `Workspace`, so the test
+        // has to create the parent it references (the strict link check is part
+        // of the write path now).
+        engine
+            .create_owned_by(
+                &ctx,
+                "ada@example.com",
+                Value::from_json(serde_json::json!({
+                    "name": "probe-root",
+                    "label": "Probe Root",
+                    "title": "Probe Root",
+                    "module": "Probe",
+                    "type": "Workspace",
+                    "standard": true,
+                })),
+            )
+            .await
+            .unwrap();
         let body = Value::from_json(serde_json::json!({
             "name": "page-probe",
             "label": "Page Probe",

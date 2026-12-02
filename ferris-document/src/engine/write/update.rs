@@ -329,6 +329,13 @@ impl DocumentEngine {
             crate::validation::validate_update_rules(meta, &stored, &document)?;
         }
 
+        // The merged document's Links are checked before the write, on the
+        // transaction's own connection. Validating the merged state (not just
+        // the incoming keys) is deliberate: a stored link whose target was
+        // deleted must resurface instead of letting an unrelated edit bless
+        // the dangling reference.
+        validate_links(sink, &ctx.doctype, shape, &document).await?;
+
         // Measured after the before-save hooks: they are allowed to compute
         // fields, and only the values about to be persisted are a real change.
         // Engine-owned stamps (`modified`, `modified_by`, `name`, …) never make

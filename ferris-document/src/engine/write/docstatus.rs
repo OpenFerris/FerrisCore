@@ -147,6 +147,9 @@ impl DocumentEngine {
             validate(ctx.meta, &document)?;
             run_hooks(ctx, name, &mut document, false, HookPoint::Validate).await?;
             run_hooks(ctx, name, &mut document, false, HookPoint::BeforeSubmit).await?;
+            // A submit is a save: the same Link existence rule the create and
+            // update paths apply runs on the transaction's connection.
+            validate_links(&mut WriteSink::Tx(&mut *tx), &ctx.doctype, shape, &document).await?;
         } else {
             let point = match target {
                 DocStatus::Cancelled => HookPoint::BeforeCancel,

@@ -250,6 +250,7 @@ async fn runtime_docperms(pool: &Db, doctype: &str) -> Result<Vec<PermissionRule
             report: flag("report"),
             import: flag("import"),
             export: flag("export"),
+            select: flag("select"),
             set_user_permissions: flag("set_user_permissions"),
             permlevel,
             if_owner: flag("if_owner"),

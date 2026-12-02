@@ -64,11 +64,13 @@ pub(super) fn validate_link(
     value: &Value,
     field_meta: &ferris_schema::registry::FieldMeta,
 ) -> Result<()> {
-    // A link's *existence* is validated by the engine's Link checks. An empty
-    // value is allowed even when the field names a target DocType: optional
-    // links are routinely cleared (the Desk sends `""`, not `null`), and a
-    // generic push notification has no document behind it. Whether the field
-    // may be empty is `reqd`'s decision, not this rule's.
+    // Existence is a database fact, so it is checked by the engine after the
+    // synchronous field rules (`engine::support::links::validate_links`), once
+    // per target DocType and on the write's own connection. This rule stays
+    // value-local on purpose: an empty value is allowed even when the field
+    // names a target DocType, because optional links are routinely cleared (the
+    // Desk sends `""`, not `null`) and `reqd` is what decides whether an empty
+    // link is legal.
     let _ = (field_name, value);
     let _ = field_meta;
     Ok(())

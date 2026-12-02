@@ -90,9 +90,11 @@ pub async fn has_custom_permission_on(
 /// A malformed stored row or a database failure.
 ///
 /// A row for the same `(role, permlevel)` replaces the standard rule; a row
-/// with `select` also drops the standard rows the same pair would otherwise
-/// keep. Malformed `custom_permissions` JSON is a serialization error, never a
-/// silently empty grant.
+/// with `replace_standard` also drops the standard rows the same role would
+/// otherwise keep. `select` is **not** this marker: it is the ordinary
+/// `Permission::Select` right and merges like read/write/…. Malformed
+/// `custom_permissions` JSON is a serialization error, never a silently empty
+/// grant.
 pub async fn apply(pool: &Db, doctype: &str, meta: &mut DoctypeMeta) -> Result<()> {
     let overrides = for_doctype(pool, doctype).await?;
     merge_rules(&mut meta.permissions, overrides);
@@ -149,14 +151,15 @@ async fn rows_for(pool: &Db, doctype: Option<&str>) -> Result<Option<Vec<Row>>> 
 ///
 /// This must run over the *complete* rule list for a `DocType` — compiled
 /// `DocPerm` rows and persisted ones — before any statement is emitted. A
-/// `select` row is a full revocation for its role; merging it after the
-/// compiled rules had already become policy statements left those statements
-/// in place, which is exactly the fail-open the `select` flag exists to close.
+/// `replace_standard` row is a full revocation for its role; merging it after
+/// the compiled rules had already become policy statements left those
+/// statements in place, which is exactly the fail-open the flag exists to
+/// close. `select` is a right, so it never reaches this branch.
 pub fn merge_rules(rules: &mut Vec<PermissionRule>, overrides: Vec<(PermissionRule, bool)>) {
-    for (rule, select) in overrides {
-        if select {
-            // A `select` row is a full replacement: it supersedes every
-            // standard row for the role, not just the same permlevel.
+    for (rule, replace_standard) in overrides {
+        if replace_standard {
+            // A `replace_standard` row is a full replacement: it supersedes
+            // every standard row for the role, not just the same permlevel.
             rules.retain(|existing| existing.role != rule.role);
         } else {
             rules.retain(|existing| {
@@ -235,12 +238,18 @@ pub async fn all(
     Ok(overrides)
 }
 
-/// Decode one `Custom DocPerm` row into a rule plus its `select` flag.
+/// Decode one `Custom DocPerm` row into a rule plus its `replace_standard`
+/// marker.
 ///
 /// Every value comes from its typed column: the booleans through `opt_bool`
 /// (SQLite hands `BOOLEAN` back as an integer), `permlevel` through `opt_i64`
 /// and the JSON array through `opt_str`. A `NULL` or absent column is the
 /// rule default, which is the same meaning an empty field has in the Desk.
+///
+/// `select` is decoded into [`PermissionRule::select`]: it is the document
+/// right, not an override marker. `replace_standard` is the separate column
+/// that keeps the "this row replaces every standard row for the role"
+/// behaviour the old `select` flag was overloaded with.
 ///
 /// # Errors
 ///
@@ -280,12 +289,13 @@ pub fn rule_from_row(row: &Row) -> Result<(PermissionRule, bool)> {
             report: flag("report"),
             import: flag("import"),
             export: flag("export"),
+            select: flag("select"),
             set_user_permissions: flag("set_user_permissions"),
             permlevel,
             if_owner: flag("if_owner"),
             apply_to_all_doctypes: false,
             custom_permissions,
         },
-        flag("select"),
+        flag("replace_standard"),
     ))
 }

@@ -186,6 +186,23 @@ pub enum ValidationError {
     InvalidValue { field: String, message: String },
     #[error("constraint violated: {0}")]
     Constraint(String),
+    /// A `Link`/`Dynamic Link`/`Table MultiSelect` value names a document that
+    /// does not exist in the target `DocType`.
+    ///
+    /// It carries all four facts a caller needs to fix the body (source
+    /// `DocType`, field path, target `DocType` and the missing value) and is mapped
+    /// to `422 Unprocessable Entity` by the REST layer. The generic
+    /// [`Self::Field`] variant stays a `400`: the body is syntactically fine
+    /// here, it just points at a row that is not there.
+    #[error(
+        "`{doctype}.{field}` names `{value}`, but no `{target}` document with that name exists"
+    )]
+    LinkNotFound {
+        doctype: String,
+        field: String,
+        target: String,
+        value: String,
+    },
     /// A malformed input that is not tied to a named document field (a raw
     /// value, a query parameter, a payload envelope). Prefer [`ValidationError::InvalidValue`]
     /// or a field-specific variant when the field is known; this is the typed

@@ -634,6 +634,13 @@ impl DocumentEngine {
             .unwrap_or_default()
             .to_string();
 
+        // Existence of every Link is a database fact, so it is checked after
+        // the hooks that may still fill one and before the row write. The
+        // naming sink is the operation's own connection (pool or batch
+        // transaction), which is what makes a `$ref` to a row written earlier
+        // in the same `apply` visible.
+        validate_links(naming, &ctx.doctype, &shape, &document).await?;
+
         Ok(PreparedInsert {
             table,
             name,

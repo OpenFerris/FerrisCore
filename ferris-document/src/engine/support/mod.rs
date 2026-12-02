@@ -14,6 +14,7 @@
 
 mod fields;
 mod hooks;
+mod links;
 mod perm;
 mod shape;
 mod sink;
@@ -37,6 +38,7 @@ pub use virtual_fields::{
 // `pub(in crate::engine)` now that the items live one level deeper.
 pub(in crate::engine) use fields::*;
 pub(in crate::engine) use hooks::*;
+pub(in crate::engine) use links::validate_links;
 pub(in crate::engine) use perm::*;
 pub(in crate::engine) use shape::{DocShape, effective_context, normalized_fieldtype};
 pub(in crate::engine) use sink::{

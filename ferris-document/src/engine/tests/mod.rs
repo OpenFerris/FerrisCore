@@ -34,6 +34,7 @@ pub(crate) use std::collections::HashMap;
 mod batch;
 mod crud;
 mod fields;
+mod links;
 mod list;
 mod naming;
 mod permissions;
