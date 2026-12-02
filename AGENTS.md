@@ -54,6 +54,16 @@ docker compose run --rm ferris sh -lc 'rustc -V && cargo -V && rustup target lis
 
 Must print `1.98.1` for both `rustc` and `cargo` and both WASM targets.
 
+### Build cache: one target dir, incremental always on
+
+- `CARGO_TARGET_DIR=/home/stvll/environments/rust/.cache/cargo-target` is the
+  only target dir (container `~/.zshrc`, mirrored in `~/.cargo/config.toml` and
+  `~/.profile`). Never pass a per-checkout or per-worktree target dir.
+- Incremental is on (`incremental = true`, `CARGO_INCREMENTAL=1`); CI keeps it
+  off. `sccache` is not the rustc wrapper: it rejects incremental.
+- Below 20 GiB free, run FerrisFramework `scripts/free-build-space.sh`; never
+  `cargo clean`.
+
 ### Forbidden
 
 - **Never** run `cargo`, `rustc`, `rustup`, `node`, `npm` or `tailwindcss` on the
