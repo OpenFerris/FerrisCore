@@ -18,6 +18,8 @@ use ferris_core::{DocumentError, Error, User, Value};
 use ferris_db::Db;
 use ferris_document::{DoctypeStore, DocumentEngine, EngineContext};
 use ferris_schema::DoctypeMeta;
+use rust_decimal::Decimal;
+use std::str::FromStr;
 
 use super::types::{
     ApplyCounters, ApplyReport, CLIENT_SCRIPT_DOCTYPE, MetadataBundle, MetadataError,
@@ -384,6 +386,17 @@ fn normalize_check_values(meta: Option<&DoctypeMeta>, body: &mut Value) {
                 1 => Some(true),
                 _ => None,
             }),
+            Value::Decimal(number) => {
+                number
+                    .to_string()
+                    .parse::<i64>()
+                    .ok()
+                    .and_then(|number| match number {
+                        0 => Some(false),
+                        1 => Some(true),
+                        _ => None,
+                    })
+            }
             Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "false" => Some(false),
                 "1" | "true" => Some(true),
@@ -422,6 +435,13 @@ fn values_equivalent(stored: &Value, desired: &Value) -> bool {
     match (stored, desired) {
         (Value::Bool(left), Value::Number(right)) | (Value::Number(right), Value::Bool(left)) => {
             right.as_i64() == Some(i64::from(*left))
+        }
+        (Value::Bool(left), Value::Decimal(right)) | (Value::Decimal(right), Value::Bool(left)) => {
+            (if *left { Decimal::ONE } else { Decimal::ZERO }) == *right
+        }
+        (Value::Number(left), Value::Decimal(right))
+        | (Value::Decimal(right), Value::Number(left)) => {
+            Decimal::from_str(&left.to_string()).is_ok_and(|left| left == *right)
         }
         (Value::Array(stored), Value::Array(desired)) => {
             stored.len() == desired.len()

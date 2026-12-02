@@ -29,13 +29,17 @@ pub(in crate::engine) fn column_value(field: &FieldMeta, document: &Value) -> Va
                     .and_then(|text| text.trim().parse::<i64>().ok())
             })
             .map_or(Value::Null, Value::from),
-        "Float" | "Currency" | "Percent" => raw
+        // `Float` stays the approximate JSON number it always was; money and
+        // percentages are exact decimals, parsed lexically (a JSON number is
+        // read through `Number::to_string`, never through `f64` arithmetic).
+        "Float" => raw
             .as_f64()
             .or_else(|| {
                 raw.as_str()
                     .and_then(|text| text.trim().parse::<f64>().ok())
             })
             .map_or(Value::Null, Value::from),
+        "Currency" | "Percent" => raw.as_decimal().map_or(Value::Null, Value::Decimal),
         "Check" => raw
             .as_bool()
             .or_else(|| raw.as_i64().map(|number| number != 0))
@@ -341,7 +345,7 @@ pub(in crate::engine) async fn read_children(
         let children = rows
             .iter()
             .map(|row| table.row_to_child(row))
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         map.insert(table.fieldname.clone(), Value::Array(children));
     }
     Ok(())
@@ -410,7 +414,7 @@ pub(in crate::engine) async fn read_children_batch(
                 grouped
                     .entry(parent)
                     .or_default()
-                    .push(table.row_to_child(row));
+                    .push(table.row_to_child(row)?);
             }
         }
         for (parent, children) in grouped {

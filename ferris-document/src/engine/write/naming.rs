@@ -368,6 +368,7 @@ fn compare(left: Option<&Value>, operator: &str, expected: &str) -> Result<bool>
 fn numeric(value: &Value) -> Option<f64> {
     match value {
         Value::Number(number) => number.as_f64(),
+        Value::Decimal(_) => value.as_f64(),
         Value::String(text) => text.trim().parse().ok(),
         Value::Bool(flag) => Some(f64::from(u8::from(*flag))),
         Value::Null | Value::Array(_) | Value::Object(_) => None,
@@ -381,6 +382,7 @@ fn truthy(value: Option<&Value>) -> bool {
         None | Some(Value::Null) => false,
         Some(Value::Bool(flag)) => *flag,
         Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
+        Some(Value::Decimal(number)) => !number.is_zero(),
         Some(Value::String(text)) => {
             !text.is_empty() && text != "0" && !text.eq_ignore_ascii_case("false")
         }
@@ -392,6 +394,7 @@ fn truthy(value: Option<&Value>) -> bool {
 fn integer(value: Option<&Value>) -> Option<i64> {
     match value {
         Some(Value::Number(number)) => number.as_i64(),
+        Some(value @ Value::Decimal(_)) => value.as_i64(),
         Some(Value::String(text)) => text.parse().ok(),
         _ => None,
     }

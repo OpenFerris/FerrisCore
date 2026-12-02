@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use ferris_core::{Error, Result, ValidationError, Value};
 use ferris_schema::DoctypeMeta;
 use ferris_schema::rules::{RuleValue, evaluate as evaluate_rule};
+use rust_decimal::prelude::ToPrimitive;
 
 /// Validate a single field
 pub fn validate_field(
@@ -45,7 +46,8 @@ pub fn validate_field(
         "Email" => validate_email(field_name, value)?,
         "Phone" => validate_phone(field_name, value)?,
         "URL" => validate_url(field_name, value)?,
-        "Currency" | "Float" => validate_number(field_name, value, field_meta)?,
+        "Currency" => validate_currency(field_name, value, field_meta)?,
+        "Float" => validate_number(field_name, value, field_meta)?,
         "Int" => validate_integer(field_name, value, field_meta)?,
         // the typed fieldtypes that used to fall through the
         // catch-all and accepted anything (a `Percent` stored `"abc"`, a
@@ -80,13 +82,18 @@ pub fn validate_field(
         ));
     }
 
-    // Range validation for numbers
-    if let Some(max_val) = &field_meta.max_value {
-        validate_max_value(field_name, value, max_val)?;
-    }
+    // Range validation for numbers. `Currency`/`Percent` already checked their
+    // bounds with `Decimal` in `validate_currency`; re-checking through `f64`
+    // here would reintroduce the rounding the exact path exists to avoid.
+    let decimal_field = matches!(field_meta.fieldtype.as_str(), "Currency" | "Percent");
+    if !decimal_field {
+        if let Some(max_val) = &field_meta.max_value {
+            validate_max_value(field_name, value, max_val)?;
+        }
 
-    if let Some(min_val) = &field_meta.min_value {
-        validate_min_value(field_name, value, min_val)?;
+        if let Some(min_val) = &field_meta.min_value {
+            validate_min_value(field_name, value, min_val)?;
+        }
     }
 
     Ok(())
@@ -109,7 +116,7 @@ fn is_empty_value(value: &Value) -> bool {
         Value::Null => true,
         Value::String(text) => text.trim().is_empty(),
         Value::Array(items) => items.is_empty(),
-        Value::Bool(_) | Value::Number(_) | Value::Object(_) => false,
+        Value::Bool(_) | Value::Number(_) | Value::Decimal(_) | Value::Object(_) => false,
     }
 }
 
@@ -122,6 +129,9 @@ fn rule_value(value: &Value) -> RuleValue {
     match value {
         Value::Bool(flag) => RuleValue::Bool(*flag),
         Value::Number(number) => RuleValue::Number(number.as_f64().unwrap_or(0.0)),
+        // The rule language is `f64`-based; this is a comparison projection for
+        // `depends_on`, never the storage path.
+        Value::Decimal(number) => RuleValue::Number(number.to_f64().unwrap_or(0.0)),
         Value::String(text) => RuleValue::Text(text.clone()),
         Value::Array(items) => RuleValue::List(items.iter().map(rule_value).collect()),
         Value::Object(_) | Value::Null => RuleValue::Text(String::new()),

@@ -320,7 +320,14 @@ fn schemas() -> Value {
                         "doctype": { "type": "string" },
                         "operation": { "type": "string" },
                         "field": { "type": "string", "nullable": true },
-                        "value": { "type": "number", "nullable": true },
+                        "value": {
+                            "nullable": true,
+                            "description": "JSON number for Int/Float; canonical decimal string for Currency/Percent",
+                            "oneOf": [
+                                { "type": "number" },
+                                { "type": "string" }
+                            ]
+                        },
                         "count": { "type": "integer", "format": "int64" },
                         "scanned": { "type": "integer", "format": "int64" },
                         "total": { "type": "integer", "format": "int64" },

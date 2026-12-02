@@ -141,7 +141,19 @@ impl Plan {
                     .next()
                     .map(|t| t.eq_ignore_ascii_case("desc"))
                     .unwrap_or(false);
-                if is_column_field(field) || declared_column(columns, field).is_some() {
+                if let Some(declared) = declared_column(columns, field)
+                    && is_decimal_column(declared)
+                {
+                    // A decimal stored as SQLite TEXT sorts lexicographically.
+                    // Keep the order in Rust until the planner knows the
+                    // dialect. TODO(stage 2): push the order for native
+                    // `NUMERIC`/`DECIMAL` columns.
+                    plan.order_in_rust = true;
+                    residual.push(Residual {
+                        field: field.to_string(),
+                        reason: ResidualReason::DecimalNotOrderedInSql,
+                    });
+                } else if is_column_field(field) || declared_column(columns, field).is_some() {
                     plan.order_by = Some((OrderKey::Column(field.to_string()), desc));
                 } else {
                     plan.order_in_rust = true;

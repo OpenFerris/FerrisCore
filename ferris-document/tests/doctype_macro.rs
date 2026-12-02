@@ -1,5 +1,7 @@
 //! Integration test for the `#[doctype]` macro: metadata, validation and CRUD.
 
+#![allow(unused_crate_dependencies)]
+
 use ferris_core::Value;
 use ferris_db::{Db, Stmt};
 use ferris_document::{Document, DocumentExt};

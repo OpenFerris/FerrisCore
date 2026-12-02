@@ -133,6 +133,11 @@ pub enum ResidualReason {
     /// Rust (`equals 12:34` matches `12:34:56`). A `Datetime` column stores the
     /// literal text, so the SQL comparison cannot reproduce that.
     TimestampNotPushed,
+    /// The field is an exact decimal and the operator is a range/order. SQLite
+    /// stores decimals as canonical `TEXT`, where `>`/`<` are lexicographic;
+    /// pushing one would change the row set. The exact comparison stays in Rust
+    /// (`filters::cmp` parses `Decimal`).
+    DecimalNotOrderedInSql,
 }
 
 impl ResidualReason {
@@ -151,6 +156,9 @@ impl ResidualReason {
             }
             Self::TimestampNotPushed => {
                 "timestamp comparison uses the filter's precision, which the text column cannot express"
+            }
+            Self::DecimalNotOrderedInSql => {
+                "exact decimal range/order stays in Rust; a TEXT column would compare lexicographically"
             }
         }
     }
@@ -346,6 +354,11 @@ pub(super) fn is_numeric_column(field: &FieldMeta) -> bool {
     matches!(fieldtype(field), "Int" | "Float" | "Currency" | "Percent")
 }
 
+/// Whether the column stores an exact decimal (`Currency`/`Percent`).
+pub(super) fn is_decimal_column(field: &FieldMeta) -> bool {
+    matches!(fieldtype(field), "Currency" | "Percent")
+}
+
 /// Whether the column stores text, so `LIKE` has the Rust evaluator's meaning.
 pub(super) fn is_text_column(field: &FieldMeta) -> bool {
     !is_numeric_column(field) && fieldtype(field) != "Check"
@@ -364,6 +377,10 @@ fn float_value(value: &Value) -> Option<f64> {
         .as_f64()
         .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))?;
     number.is_finite().then_some(number)
+}
+
+fn decimal_value(value: &Value) -> Option<rust_decimal::Decimal> {
+    value.as_decimal()
 }
 
 fn bool_value(value: &Value) -> Option<bool> {
@@ -398,7 +415,8 @@ fn text_value(value: &Value) -> Option<String> {
 pub(super) fn coerce_column_value(field: &FieldMeta, value: &Value) -> Option<Value> {
     match fieldtype(field) {
         "Int" => int_value(value).map(Value::from),
-        "Float" | "Currency" | "Percent" => float_value(value).map(Value::from),
+        "Float" => float_value(value).map(Value::from),
+        "Currency" | "Percent" => decimal_value(value).map(Value::Decimal),
         "Check" => bool_value(value).map(Value::from),
         _ => text_value(value).map(Value::from),
     }

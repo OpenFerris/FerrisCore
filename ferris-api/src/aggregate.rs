@@ -34,6 +34,7 @@ use axum::{
 use ferris_auth::middleware::AuthenticatedUser;
 use ferris_core::{Error, ValidationError, Value};
 use ferris_document::{DocumentEngine, EngineContext, ListFilter, ListQuery, parse_list_filters};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::router::{ApiState, error_response};
@@ -155,7 +156,10 @@ pub struct AggregateResponse {
     /// `count`/`sum`/… for the legacy shape, `group` for a grouped answer.
     pub operation: String,
     pub field: Option<String>,
-    pub value: Option<f64>,
+    /// A JSON number for `Int`/`Float` aggregates, or the canonical decimal
+    /// **string** for `Currency`/`Percent` (so a client cannot re-read the
+    /// answer as an `f64` and lose cents).
+    pub value: Option<serde_json::Value>,
     /// Rows that contributed a numeric value (or, for `count`, matching rows).
     pub count: u64,
     /// Rows this request scanned.
@@ -223,17 +227,27 @@ struct ResolvedSpec {
     func: Operation,
     field: Option<String>,
     alias: String,
+    /// `Currency`/`Percent`: accumulate with `Decimal`, not `f64`.
+    decimal: bool,
 }
 
 /// One group: its key values plus one accumulator per aggregate spec.
 type GroupState = (Vec<(String, serde_json::Value)>, Vec<Accumulator>);
 
 /// Running accumulator for one aggregate over one group.
+///
+/// A decimal field keeps two exact accumulators (`Decimal`); a `Float`/`Int`
+/// field keeps the historical `f64` ones. They never mix within a spec.
 #[derive(Default)]
 struct Accumulator {
     count: u64,
-    sum: f64,
     numeric: u64,
+    /// Exact accumulator for `Currency`/`Percent`.
+    sum_decimal: Decimal,
+    min_decimal: Option<Decimal>,
+    max_decimal: Option<Decimal>,
+    /// Approximate accumulator for `Float`/`Int`.
+    sum: f64,
     min: Option<f64>,
     max: Option<f64>,
 }
@@ -247,12 +261,20 @@ impl Accumulator {
         if spec.func == Operation::Count {
             return;
         }
-        let Some(value) = spec
-            .field
-            .as_deref()
-            .and_then(|field| doc.get(field))
-            .and_then(numeric)
-        else {
+        let Some(raw) = spec.field.as_deref().and_then(|field| doc.get(field)) else {
+            return;
+        };
+        if spec.decimal {
+            let Some(value) = raw.as_decimal() else {
+                return;
+            };
+            self.numeric += 1;
+            self.sum_decimal += value;
+            self.min_decimal = Some(self.min_decimal.map_or(value, |current| current.min(value)));
+            self.max_decimal = Some(self.max_decimal.map_or(value, |current| current.max(value)));
+            return;
+        }
+        let Some(value) = numeric(raw) else {
             return;
         };
         self.numeric += 1;
@@ -261,8 +283,29 @@ impl Accumulator {
         self.max = Some(self.max.map_or(value, |current| current.max(value)));
     }
 
-    fn render(&self, func: Operation) -> serde_json::Value {
-        match func {
+    fn render(&self, spec: &ResolvedSpec) -> serde_json::Value {
+        if spec.decimal {
+            return match spec.func {
+                Operation::Count => serde_json::Value::from(self.count),
+                Operation::Sum => decimal_json(self.sum_decimal),
+                Operation::Avg => {
+                    if self.numeric == 0 {
+                        serde_json::Value::Null
+                    } else {
+                        // `Decimal` division is exact to 28 digits; the stored
+                        // column is scale 9, so round once at the boundary.
+                        decimal_json((self.sum_decimal / Decimal::from(self.numeric)).round_dp(9))
+                    }
+                }
+                Operation::Min => self
+                    .min_decimal
+                    .map_or(serde_json::Value::Null, decimal_json),
+                Operation::Max => self
+                    .max_decimal
+                    .map_or(serde_json::Value::Null, decimal_json),
+            };
+        }
+        match spec.func {
             Operation::Count => serde_json::Value::from(self.count),
             Operation::Sum => number_json(self.sum),
             Operation::Avg => {
@@ -372,7 +415,9 @@ async fn run(
             doctype: doctype.to_string(),
             operation: operation.as_str().to_string(),
             field,
-            value: Some(total as f64),
+            // Legacy shape: the answer is a JSON number (historically `2.0`),
+            // while the `count` field stays an integer.
+            value: Some(serde_json::Value::from(total as f64)),
             count: total,
             scanned: documents.len() as u64,
             total,
@@ -387,32 +432,40 @@ async fn run(
     }
 
     let field = field.unwrap_or_default();
-    let mut sum = 0.0_f64;
-    let mut count: u64 = 0;
-    let mut min: Option<f64> = None;
-    let mut max: Option<f64> = None;
+    let spec = ResolvedSpec {
+        func: operation,
+        field: Some(field.clone()),
+        alias: field.clone(),
+        decimal: is_decimal_field(meta.as_ref(), &field),
+    };
+    let mut accumulator = Accumulator::default();
     for document in &documents {
-        let Some(value) = document.get(&field).and_then(numeric) else {
-            continue;
-        };
-        count += 1;
-        sum += value;
-        min = Some(min.map_or(value, |current| current.min(value)));
-        max = Some(max.map_or(value, |current| current.max(value)));
+        accumulator.observe(&spec, document);
     }
     let value = match operation {
-        Operation::Count => Some(total as f64),
-        Operation::Sum => Some(sum),
-        Operation::Avg => (count > 0).then(|| sum / count as f64),
-        Operation::Min => min,
-        Operation::Max => max,
+        Operation::Count => Some(serde_json::Value::from(total as f64)),
+        // The legacy single-value answer is a JSON number for approximate
+        // fields, preserving the historical `5.0` spelling.
+        _ if !spec.decimal => Some(match operation {
+            Operation::Sum => serde_json::Value::from(accumulator.sum),
+            Operation::Avg if accumulator.numeric == 0 => serde_json::Value::Null,
+            Operation::Avg => serde_json::Value::from(accumulator.sum / accumulator.numeric as f64),
+            Operation::Min => accumulator
+                .min
+                .map_or(serde_json::Value::Null, serde_json::Value::from),
+            Operation::Max => accumulator
+                .max
+                .map_or(serde_json::Value::Null, serde_json::Value::from),
+            Operation::Count => unreachable!("handled above"),
+        }),
+        _ => Some(accumulator.render(&spec)),
     };
     Ok(AggregateResponse {
         doctype: doctype.to_string(),
         operation: operation.as_str().to_string(),
         field: Some(field),
         value,
-        count,
+        count: accumulator.numeric,
         scanned: documents.len() as u64,
         total,
         truncated: total > documents.len() as u64,
@@ -494,6 +547,7 @@ async fn run_grouped(
             func,
             field: field.map(str::to_string),
             alias,
+            decimal: field.is_some_and(|field| is_decimal_field(meta, field)),
         });
     }
 
@@ -610,14 +664,14 @@ async fn run_grouped(
             row.insert(field.clone(), value.clone());
         }
         for (accumulator, spec) in accumulators.iter().zip(&resolved) {
-            row.insert(spec.alias.clone(), accumulator.render(spec.func));
+            row.insert(spec.alias.clone(), accumulator.render(spec));
         }
         rows.push(serde_json::Value::Object(row));
     }
 
     let mut total_values = serde_json::Map::new();
     for (accumulator, spec) in totals.iter().zip(&resolved) {
-        total_values.insert(spec.alias.clone(), accumulator.render(spec.func));
+        total_values.insert(spec.alias.clone(), accumulator.render(spec));
     }
 
     Ok(AggregateResponse {
@@ -791,10 +845,28 @@ fn parse_filters(filters: Option<&serde_json::Value>) -> ferris_core::Result<Vec
     }
 }
 
-/// A document cell as a number, tolerating numeric strings and checks.
+/// Whether `field` is an exact-decimal column.
+fn is_decimal_field(meta: Option<&ferris_schema::DoctypeMeta>, field: &str) -> bool {
+    meta.and_then(|meta| {
+        meta.fields
+            .iter()
+            .find(|declared| declared.fieldname == field)
+    })
+    .is_some_and(|declared| {
+        matches!(
+            ferris_schema::fieldtype::canonical(&declared.fieldtype)
+                .unwrap_or_else(|| declared.fieldtype.trim()),
+            "Currency" | "Percent"
+        )
+    })
+}
+
+/// A document cell as an approximate number, tolerating numeric strings and
+/// checks. Decimal fields never reach this path; they use `as_decimal`.
 fn numeric(value: &Value) -> Option<f64> {
     match value {
         Value::Number(number) => number.as_f64(),
+        Value::Decimal(_) => value.as_f64(),
         Value::Bool(value) => Some(f64::from(u8::from(*value))),
         Value::String(raw) => raw.trim().parse().ok(),
         _ => None,
@@ -810,9 +882,15 @@ fn number_json(value: f64) -> serde_json::Value {
     serde_json::Number::from_f64(value).map_or(serde_json::Value::Null, serde_json::Value::Number)
 }
 
+/// An exact answer travels as its canonical decimal string.
+fn decimal_json(value: Decimal) -> serde_json::Value {
+    serde_json::Value::String(ferris_core::canonical_decimal(value))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::str::FromStr;
 
     #[test]
     fn every_operation_parses_case_insensitively() {
@@ -849,6 +927,83 @@ mod tests {
         assert_eq!(numeric(&Value::from("2.5")), Some(2.5));
         assert_eq!(numeric(&Value::from(true)), Some(1.0));
         assert_eq!(numeric(&Value::from("n/a")), None);
+    }
+
+    fn decimal_spec(func: Operation) -> ResolvedSpec {
+        ResolvedSpec {
+            func,
+            field: Some("amount".to_string()),
+            alias: "amount".to_string(),
+            decimal: true,
+        }
+    }
+
+    fn decimal_doc(text: &str) -> Value {
+        let amount = Decimal::from_str(text).unwrap();
+        ferris_core::value!({ "amount": amount })
+    }
+
+    /// 10,000 × `0.01` is exactly `100.00`, never `99.999…`.
+    #[test]
+    fn decimal_sum_is_exact_over_many_rows() {
+        let spec = decimal_spec(Operation::Sum);
+        let mut accumulator = Accumulator::default();
+        for _ in 0..10_000 {
+            accumulator.observe(&spec, &decimal_doc("0.01"));
+        }
+        let rendered = accumulator.render(&spec);
+        assert_eq!(rendered, serde_json::json!("100"));
+        assert_eq!(
+            rendered.as_str().unwrap().parse::<Decimal>().unwrap(),
+            Decimal::from_str("100.00").unwrap()
+        );
+        assert_eq!(accumulator.numeric, 10_000);
+    }
+
+    #[test]
+    fn decimal_sum_and_average_keep_tenths() {
+        let sum = decimal_spec(Operation::Sum);
+        let mut accumulator = Accumulator::default();
+        accumulator.observe(&sum, &decimal_doc("0.1"));
+        accumulator.observe(&sum, &decimal_doc("0.2"));
+        assert_eq!(accumulator.render(&sum), serde_json::json!("0.3"));
+
+        let avg = decimal_spec(Operation::Avg);
+        let mut accumulator = Accumulator::default();
+        for value in ["0.1", "0.2", "0.3"] {
+            accumulator.observe(&avg, &decimal_doc(value));
+        }
+        assert_eq!(accumulator.render(&avg), serde_json::json!("0.2"));
+    }
+
+    #[test]
+    fn decimal_min_and_max_are_exact() {
+        let min = decimal_spec(Operation::Min);
+        let max = decimal_spec(Operation::Max);
+        let (mut min_acc, mut max_acc) = (Accumulator::default(), Accumulator::default());
+        for value in ["0.1", "0.2", "0.3"] {
+            min_acc.observe(&min, &decimal_doc(value));
+            max_acc.observe(&max, &decimal_doc(value));
+        }
+        assert_eq!(min_acc.render(&min), serde_json::json!("0.1"));
+        assert_eq!(max_acc.render(&max), serde_json::json!("0.3"));
+
+        let count = decimal_spec(Operation::Count);
+        assert_eq!(min_acc.render(&count), serde_json::json!(3));
+    }
+
+    #[test]
+    fn a_float_aggregate_stays_a_json_number() {
+        let spec = ResolvedSpec {
+            func: Operation::Sum,
+            field: Some("amount".to_string()),
+            alias: "amount".to_string(),
+            decimal: false,
+        };
+        let mut accumulator = Accumulator::default();
+        accumulator.observe(&spec, &decimal_doc("0.1"));
+        accumulator.observe(&spec, &decimal_doc("0.2"));
+        assert!(accumulator.render(&spec).is_number());
     }
 
     #[test]

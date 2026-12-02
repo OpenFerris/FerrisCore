@@ -18,7 +18,7 @@
 
 use super::super::*;
 use super::{is_password_field, is_secret_field};
-use ferris_core::{Result, Value};
+use ferris_core::{Result, ValidationError, Value};
 use ferris_db::{Dialect, Row};
 use ferris_schema::{DoctypeMeta, FieldMeta};
 
@@ -185,8 +185,9 @@ impl DocShape {
                 map.insert(column.to_string(), Value::from(text));
             }
         }
+        let doctype = self.meta.as_ref().map_or("", |meta| meta.name.as_str());
         for field in &self.columns {
-            if let Some(value) = column_to_value(field, row) {
+            if let Some(value) = column_to_value(field, row, doctype)? {
                 map.insert(field.fieldname.clone(), value);
             }
         }
@@ -208,7 +209,8 @@ impl TableShape {
     }
 
     /// Rebuild one child row from [`Self::select_list`].
-    pub(in crate::engine) fn row_to_child(&self, row: &Row) -> Value {
+    #[allow(clippy::result_large_err)] // the crate-wide taxonomy; boxing it would leak
+    pub(in crate::engine) fn row_to_child(&self, row: &Row) -> Result<Value> {
         let mut map = ferris_core::Map::new();
         for column in ["name", "parent", "parenttype", "parentfield"] {
             if let Some(text) = row.opt_str(column) {
@@ -219,11 +221,11 @@ impl TableShape {
             map.insert("idx".to_string(), Value::from(index));
         }
         for field in &self.columns {
-            if let Some(value) = column_to_value(field, row) {
+            if let Some(value) = column_to_value(field, row, &self.child)? {
                 map.insert(field.fieldname.clone(), value);
             }
         }
-        Value::Object(map)
+        Ok(Value::Object(map))
     }
 }
 
@@ -259,18 +261,6 @@ pub(in crate::engine) fn stored_columns(meta: &DoctypeMeta, dialect: Dialect) ->
         })
         .cloned()
         .collect()
-}
-
-/// A money column's value: integral values come back as integers.
-#[allow(clippy::cast_possible_truncation)] // guarded by the 2^53 bound below
-fn currency_value(number: f64) -> Value {
-    // 2^53 is the largest magnitude an `f64` represents exactly; above it the
-    // integer conversion would be a guess.
-    if number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_992.0 {
-        Value::from(number as i64)
-    } else {
-        Value::from(number)
-    }
 }
 
 /// The canonical fieldtype spelling of `field`.
@@ -316,15 +306,40 @@ pub(in crate::engine) fn docstatus_from_code(code: i64) -> DocStatus {
 /// `NULL` is preserved as absence: a column that was never set must not become
 /// `0` or `""`, or the reconstructed document would disagree with what was
 /// written.
-pub(in crate::engine) fn column_to_value(field: &FieldMeta, row: &Row) -> Option<Value> {
+///
+/// A `Currency`/`Percent` cell that is present but cannot be read as an exact
+/// decimal is a **typed error**, never a silently dropped field. The reader is
+/// tolerant about the *storage shape* (native numeric, canonical text or an old
+/// SQLite `REAL`) but not about a value that is not a number at all.
+#[allow(clippy::result_large_err)] // the crate-wide taxonomy; boxing it would leak
+pub(in crate::engine) fn column_to_value(
+    field: &FieldMeta,
+    row: &Row,
+    doctype: &str,
+) -> Result<Option<Value>> {
     let name = field.fieldname.as_str();
-    match normalized_fieldtype(field) {
+    let value = match normalized_fieldtype(field) {
         "Int" => row.opt_i64(name).map(Value::from),
         "Float" => row.opt_f64(name).map(Value::from),
-        // Money is exact on disk but the document stores the JSON number the
-        // caller sent. An integral value round-trips as an integer, so a
-        // `Currency` of `100` does not come back as `100.0`.
-        "Currency" | "Percent" => row.opt_decimal_f64(name).map(currency_value),
+        // Money is exact. The document carries `Value::Decimal`; the wire
+        // serializer turns it back into a canonical string.
+        "Currency" | "Percent" => match row.opt_decimal(name) {
+            Some(value) => Some(Value::Decimal(value)),
+            None if row.is_null(name) => None,
+            None => {
+                let raw = row
+                    .opt_str(name)
+                    .or_else(|| row.opt_f64(name).map(|number| number.to_string()))
+                    .unwrap_or_else(|| "<unreadable>".to_string());
+                return Err(ValidationError::InvalidValue {
+                    field: name.to_string(),
+                    message: format!(
+                        "stored {doctype}.{name} value {raw:?} is not a valid decimal"
+                    ),
+                }
+                .into());
+            }
+        },
         "Check" => row.opt_bool(name).map(Value::from),
         "Date" => row.opt_date(name).map(Value::from),
         "Datetime" => row.opt_datetime(name).map(Value::from),
@@ -336,7 +351,8 @@ pub(in crate::engine) fn column_to_value(field: &FieldMeta, row: &Row) -> Option
         // string would break the fieldtype contract the Desk renders.
         "Geolocation" => row.opt_str(name).map(|text| json_object_or_string(&text)),
         _ => row.opt_str(name).map(Value::from),
-    }
+    };
+    Ok(value)
 }
 
 /// The JSON value `text` spells, when it is an object or an array; the text

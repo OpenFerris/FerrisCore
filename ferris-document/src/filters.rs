@@ -11,7 +11,8 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use chrono::{NaiveDate, NaiveDateTime, Timelike};
-use ferris_core::Value;
+use ferris_core::{Value, canonical_decimal};
+use rust_decimal::Decimal;
 
 /// Comparison operator of a structural list filter.
 ///
@@ -270,12 +271,20 @@ fn cell_str(v: Option<&Value>) -> String {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Bool(b)) => b.to_string(),
         Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Decimal(d)) => canonical_decimal(*d),
         Some(other) => serde_json::to_string(other).unwrap_or_default(),
     }
 }
 
 /// Numeric-aware comparison that falls back to lexicographic for text.
+///
+/// Exact decimals win over `f64`: a list/filter comparison on a `Currency`
+/// column must not turn cents into a binary fraction. Only when neither side is
+/// a decimal does the old `f64` path (then text) apply.
 fn cmp(a: &str, b: &str) -> Ordering {
+    if let (Ok(x), Ok(y)) = (a.parse::<Decimal>(), b.parse::<Decimal>()) {
+        return x.cmp(&y);
+    }
     match (a.parse::<f64>(), b.parse::<f64>()) {
         (Ok(x), Ok(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
         _ => a.to_lowercase().cmp(&b.to_lowercase()),
@@ -301,6 +310,32 @@ mod tests {
         assert_eq!(ops.len(), 2);
         assert_eq!(ops[0].op, FilterOp::Equals);
         assert_eq!(ops[1].op, FilterOp::Gte);
+    }
+
+    #[test]
+    fn decimal_filters_compare_exactly() {
+        use std::str::FromStr;
+
+        let money = |text: &str| Value::decimal(rust_decimal::Decimal::from_str(text).unwrap());
+        let amount = money("0.3");
+        let doc = ferris_core::value!({ "amount": amount });
+        let ops = |json: &str| parse_list_filters(json);
+
+        assert!(matches_filters(
+            &doc,
+            &HashMap::new(),
+            &ops(r#"[["amount","gt","0.2"]]"#)
+        ));
+        assert!(!matches_filters(
+            &doc,
+            &HashMap::new(),
+            &ops(r#"[["amount","gt","0.3"]]"#)
+        ));
+        assert!(matches_filters(
+            &doc,
+            &HashMap::new(),
+            &ops(r#"[["amount","gte","0.30"]]"#)
+        ));
     }
 
     #[test]

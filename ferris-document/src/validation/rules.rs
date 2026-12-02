@@ -1,4 +1,63 @@
 use super::*;
+use rust_decimal::Decimal;
+use std::str::FromStr;
+
+/// `Currency` is an exact decimal. It never goes through `f64`: a JSON number
+/// is read back lexically (`Number::to_string`) and a string is parsed by
+/// `Decimal`, so `0.1` stays exactly one tenth and `0.1 + 0.2 == 0.3`.
+///
+/// `precision`, when declared, is the field's scale. A value with more
+/// fractional digits than the declaration is refused (Ferris never silently
+/// rounds money) instead of being accepted by an `f64` epsilon comparison.
+pub(super) fn validate_currency(
+    field_name: &str,
+    value: &Value,
+    field_meta: &ferris_schema::registry::FieldMeta,
+) -> Result<()> {
+    let num = decimal_value(field_name, value)?;
+
+    if field_meta.non_negative && num < Decimal::ZERO {
+        return Err(field_error(field_name, "Value must be >= 0"));
+    }
+
+    if let Some(min_val) = &field_meta.min_value
+        && let Ok(min) = Decimal::from_str(min_val.trim())
+        && num < min
+    {
+        return Err(field_error(field_name, format!("Value must be >= {min}")));
+    }
+    if let Some(max_val) = &field_meta.max_value
+        && let Ok(max) = Decimal::from_str(max_val.trim())
+        && num > max
+    {
+        return Err(field_error(field_name, format!("Value must be <= {max}")));
+    }
+
+    if let Some(precision) = field_meta.precision
+        && num.round_dp(u32::from(precision)) != num
+    {
+        return Err(field_error(
+            field_name,
+            format!("Value cannot have more than {precision} decimal places"),
+        ));
+    }
+    Ok(())
+}
+
+/// The exact decimal behind a `Currency`/`Percent` input.
+///
+/// A JSON number is converted lexically, never through `f64` arithmetic; text
+/// from the Desk (which already sends the user's spelling) is parsed directly.
+/// Anything else is refused with a field-scoped validation error.
+fn decimal_value(field_name: &str, value: &Value) -> Result<Decimal> {
+    let parsed = value.as_decimal();
+    parsed.ok_or_else(|| {
+        field_error(
+            field_name,
+            format!("Value for '{field_name}' must be an exact decimal number"),
+        )
+    })
+}
 
 pub(super) fn validate_link(
     field_name: &str,

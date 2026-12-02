@@ -161,7 +161,11 @@ impl User {
                 .filter_map(|item| item.as_str().map(str::to_string))
                 .collect(),
             Value::String(json) => serde_json::from_str::<Vec<String>>(json).unwrap_or_default(),
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => Vec::new(),
+            Value::Null
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::Decimal(_)
+            | Value::Object(_) => Vec::new(),
         };
         entries
             .into_iter()

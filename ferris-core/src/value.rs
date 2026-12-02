@@ -1,17 +1,30 @@
-use serde::{Deserialize, Serialize};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::fmt;
+use std::str::FromStr;
 
 use crate::Result;
 use crate::error::ValidationError;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+/// A dynamically typed document value.
+///
+/// `Number` is the approximate JSON number used by `Float`; `Decimal` is the
+/// exact scalar used by `Currency`/`Percent`. On the wire a decimal is a
+/// **canonical decimal string** (`"0.1"`, never `1E-1`), so a JSON round trip
+/// cannot turn money into a binary float. Generic JSON deserialization keeps a
+/// string as [`Value::String`] because only the field metadata knows whether
+/// the text is a decimal; the typed column layer parses it with
+/// [`Value::as_decimal`].
+#[derive(Debug, Clone)]
 pub enum Value {
     Null,
     Bool(bool),
     Number(serde_json::Number),
+    /// Exact decimal, stored as a canonical string in JSON.
+    Decimal(Decimal),
     String(String),
     Array(Vec<Value>),
     Object(HashMap<String, Value>),
@@ -28,6 +41,25 @@ impl Value {
 
     pub fn number<N: Into<serde_json::Number>>(v: N) -> Self {
         Value::Number(v.into())
+    }
+
+    /// An exact decimal.
+    #[must_use]
+    pub const fn decimal(v: Decimal) -> Self {
+        Self::Decimal(v)
+    }
+
+    /// Parse an exact decimal from its canonical string spelling.
+    ///
+    /// Returns `None` for text that is not a decimal; this is the tolerant
+    /// entry point used when a stored text cell or a JSON string is known (by
+    /// field metadata) to be a `Currency`/`Percent`.
+    #[must_use]
+    pub fn parse_decimal(text: &str) -> Option<Decimal> {
+        let text = text.trim();
+        Decimal::from_str(text)
+            .ok()
+            .or_else(|| Decimal::from_scientific(text).ok())
     }
 
     pub fn string<S: Into<String>>(v: S) -> Self {
@@ -52,6 +84,9 @@ impl Value {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Value::Number(n) => n.as_i64(),
+            // Only an integral decimal is an integer; truncating the scale
+            // would silently drop cents.
+            Self::Decimal(d) if d.fract().is_zero() => d.to_i64(),
             _ => None,
         }
     }
@@ -59,6 +94,7 @@ impl Value {
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Value::Number(n) => n.as_u64(),
+            Self::Decimal(d) if d.fract().is_zero() => d.to_u64(),
             _ => None,
         }
     }
@@ -66,8 +102,31 @@ impl Value {
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Value::Number(n) => n.as_f64(),
+            Self::Decimal(d) => d.to_f64(),
             _ => None,
         }
+    }
+
+    /// The exact decimal behind this value, when it has one.
+    ///
+    /// A JSON number is converted **lexically** (`Number::to_string`), never
+    /// through `f64` arithmetic, so the decimal the caller wrote survives.
+    /// Strings are parsed only when the caller asks for a decimal — the
+    /// generic JSON reader never guesses.
+    #[must_use]
+    pub fn as_decimal(&self) -> Option<Decimal> {
+        match self {
+            Self::Decimal(d) => Some(*d),
+            Self::Number(n) => Self::parse_decimal(&n.to_string()),
+            Self::String(s) => Self::parse_decimal(s),
+            _ => None,
+        }
+    }
+
+    /// Whether this value is the exact-decimal variant.
+    #[must_use]
+    pub fn is_decimal(&self) -> bool {
+        matches!(self, Self::Decimal(_))
     }
 
     pub fn as_str(&self) -> Option<&str> {
@@ -125,6 +184,9 @@ impl Value {
             Value::Null => JsonValue::Null,
             Value::Bool(b) => JsonValue::Bool(*b),
             Value::Number(n) => JsonValue::Number(n.clone()),
+            // Exact decimals travel as canonical strings: a JSON number would
+            // be re-read as an `f64` and lose the last digits.
+            Value::Decimal(d) => JsonValue::String(canonical_decimal(*d)),
             Value::String(s) => JsonValue::String(s.clone()),
             Value::Array(a) => JsonValue::Array(a.iter().map(|v| v.to_json()).collect()),
             Value::Object(o) => {
@@ -152,6 +214,64 @@ impl Value {
                 Value::Object(map)
             }
         }
+    }
+}
+
+/// The one canonical spelling of a decimal: plain decimal notation with no
+/// exponent and no insignificant trailing zeros (`0.1`, `100`, `-2.50`→`-2.5`).
+#[must_use]
+pub fn canonical_decimal(value: Decimal) -> String {
+    value.normalize().to_string()
+}
+
+impl PartialEq for Value {
+    /// Numeric variants compare by value: a `Decimal` read from the store and
+    /// the JSON `Number` an unchanged client sends back are the *same* value,
+    /// so `set_only_once`/version diffs do not report a phantom change.
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Value::Null, Value::Null) => true,
+            (Value::Bool(left), Value::Bool(right)) => left == right,
+            (Value::Number(left), Value::Number(right)) => left == right,
+            (Value::String(left), Value::String(right)) => left == right,
+            (Value::Array(left), Value::Array(right)) => left == right,
+            (Value::Object(left), Value::Object(right)) => left == right,
+            (Value::Decimal(left), Value::Decimal(right)) => left == right,
+            (Self::Decimal(left), Self::Number(right))
+            | (Self::Number(right), Self::Decimal(left)) => {
+                Self::parse_decimal(&right.to_string()).is_some_and(|right| right == *left)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Serialize for Value {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Value::Null => serializer.serialize_unit(),
+            Value::Bool(value) => serializer.serialize_bool(*value),
+            Value::Number(value) => value.serialize(serializer),
+            Value::Decimal(value) => serializer.serialize_str(&canonical_decimal(*value)),
+            Value::String(value) => serializer.serialize_str(value),
+            Value::Array(values) => values.serialize(serializer),
+            Value::Object(values) => values.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        // `serde_json::Value` preserves the JSON shapes (integer, float,
+        // string, array, object) and never reinterprets a string as a decimal.
+        // The field metadata, not the generic reader, decides that.
+        JsonValue::deserialize(deserializer).map(Value::from_json)
     }
 }
 
@@ -221,6 +341,12 @@ impl From<f64> for Value {
             // (data corruption): map to `Null`, which preserves "no value".
             Value::Null
         }
+    }
+}
+
+impl From<Decimal> for Value {
+    fn from(v: Decimal) -> Self {
+        Self::Decimal(v)
     }
 }
 
@@ -329,5 +455,58 @@ mod tests {
         assert!(from_f64_strict(f64::INFINITY).is_err());
         assert!(from_f64_strict(f64::NEG_INFINITY).is_err());
         assert_eq!(from_f64_strict(3.25).unwrap().as_f64(), Some(3.25));
+    }
+
+    #[test]
+    fn decimals_serialize_as_canonical_strings() {
+        let tenth = Decimal::from_str("0.1").unwrap();
+        let value = Value::from(tenth);
+        let json = serde_json::to_value(&value).unwrap();
+        assert_eq!(json, serde_json::json!("0.1"));
+        assert_eq!(value.to_json(), serde_json::json!("0.1"));
+
+        let trailing = Value::from(Decimal::from_str("100.00").unwrap());
+        assert_eq!(serde_json::to_string(&trailing).unwrap(), "\"100\"");
+    }
+
+    #[test]
+    fn decimal_json_round_trip_keeps_the_wire_string() {
+        let tenth = Decimal::from_str("0.1").unwrap();
+        let encoded = serde_json::to_string(&Value::from(tenth)).unwrap();
+        assert_eq!(encoded, "\"0.1\"");
+
+        // A generic reader cannot tell a decimal from text. The field layer
+        // parses it back with `as_decimal`, which is exact.
+        let decoded: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, Value::String("0.1".to_string()));
+        assert_eq!(decoded.as_decimal(), Some(tenth));
+    }
+
+    #[test]
+    fn decimal_arithmetic_is_exact() {
+        let a = Decimal::from_str("0.1").unwrap();
+        let b = Decimal::from_str("0.2").unwrap();
+        assert_eq!(a + b, Decimal::from_str("0.3").unwrap());
+        assert_eq!(
+            Value::from(a + b).as_decimal(),
+            Some(Decimal::from_str("0.3").unwrap())
+        );
+    }
+
+    #[test]
+    fn a_float_stays_a_float() {
+        let value = Value::from(0.1_f64);
+        assert!(matches!(value, Value::Number(_)));
+        assert!(!value.is_decimal());
+        assert_eq!(value.as_decimal(), Some(Decimal::from_str("0.1").unwrap()));
+    }
+
+    #[test]
+    fn a_decimal_equals_the_equivalent_json_number() {
+        let decimal = Value::from(Decimal::from_str("0.10").unwrap());
+        let number = Value::from(0.1_f64);
+        assert_eq!(decimal, number);
+        assert_eq!(number, decimal);
+        assert_ne!(decimal, Value::String("0.1".to_string()));
     }
 }

@@ -79,6 +79,7 @@ fn flag(document: &Value, key: &str) -> bool {
     match document.get(key) {
         Some(Value::Bool(value)) => *value,
         Some(Value::Number(number)) => number.as_i64().is_some_and(|value| value != 0),
+        Some(Value::Decimal(number)) => !number.is_zero(),
         Some(Value::String(value)) => value == "1" || value.eq_ignore_ascii_case("true"),
         Some(Value::Null | Value::Array(_) | Value::Object(_)) | None => false,
     }

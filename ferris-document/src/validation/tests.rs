@@ -72,6 +72,25 @@ fn test_currency_precision_is_enforced() {
     validate_field("amount", &Value::from(1.24), &m).unwrap();
 }
 
+/// `Currency`/`Percent` validation uses exact decimals: `0.1 + 0.2` is `0.3`,
+/// and an object is not a number even if it has numeric fields.
+#[test]
+fn test_currency_validation_is_decimal_exact() {
+    use std::str::FromStr;
+
+    let mut m = meta("Currency");
+    m.precision = Some(2);
+    let a = rust_decimal::Decimal::from_str("0.1").unwrap();
+    let b = rust_decimal::Decimal::from_str("0.2").unwrap();
+    validate_field("amount", &Value::from(a), &m).unwrap();
+    validate_field("amount", &Value::from(b), &m).unwrap();
+    validate_field("amount", &Value::from(a + b), &m).unwrap();
+
+    let object = ferris_core::value!({ "a": 1 });
+    let err = validate_field("amount", &object, &m).unwrap_err();
+    assert!(err.to_string().contains("exact decimal"), "{err}");
+}
+
 /// A7: Float/Currency values that parse as no number at all are refused.
 #[test]
 fn test_non_numeric_values_are_rejected_for_numbers() {
