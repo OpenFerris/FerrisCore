@@ -119,6 +119,7 @@ fn a_column_filter_becomes_a_bound_where_term() {
         .filters
         .insert("owner".to_string(), Value::string("alice@local"));
     let (plan, residual) = list_sql::Plan::build(
+        Dialect::SQLite,
         &params.filters,
         &params.filter_ops,
         params.search.as_deref(),
@@ -214,7 +215,7 @@ async fn ordering_by_docstatus_follows_the_lifecycle_not_the_alphabet() {
 /// `list` had none and materialized every row before paginating in Rust.
 #[test]
 fn a_list_request_carries_a_limit_into_sql() {
-    let (plan, _) = list_sql::Plan::build(&HashMap::new(), &[], None, None, &[]);
+    let (plan, _) = list_sql::Plan::build(Dialect::SQLite, &HashMap::new(), &[], None, None, &[]);
     let stmt = plan
         .select_page("tabToDo", Dialect::SQLite, 20, 40)
         .unwrap();
@@ -237,6 +238,7 @@ fn a_blob_filter_is_reported_and_not_spliced_into_sql() {
         .filters
         .insert("status".to_string(), Value::string("open"));
     let (plan, residual) = list_sql::Plan::build(
+        Dialect::SQLite,
         &params.filters,
         &params.filter_ops,
         params.search.as_deref(),
@@ -285,7 +287,14 @@ fn a_name_set_becomes_an_in_predicate_in_sql() {
 /// collapses to a constant on SQLite/MySQL, so the order stays partial.
 #[test]
 fn paging_is_stable_across_identical_requests() {
-    let (plan, _) = list_sql::Plan::build(&HashMap::new(), &[], None, Some("modified desc"), &[]);
+    let (plan, _) = list_sql::Plan::build(
+        Dialect::SQLite,
+        &HashMap::new(),
+        &[],
+        None,
+        Some("modified desc"),
+        &[],
+    );
     for dialect in [Dialect::Postgres, Dialect::MySQL, Dialect::SQLite] {
         let first = plan.select_page("tabToDo", dialect, 5, 10).unwrap();
         let second = plan.select_page("tabToDo", dialect, 5, 10).unwrap();
@@ -408,6 +417,7 @@ async fn r1_json_index_is_materialized_and_serves_the_list() {
         .cloned()
         .collect();
     let plan = crate::list_sql::Plan::build(
+        Dialect::SQLite,
         &params.filters,
         &params.filter_ops,
         params.search.as_deref(),

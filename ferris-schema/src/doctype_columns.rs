@@ -113,12 +113,11 @@ fn column_type(fieldtype: &str, dialect: Dialect) -> Result<&'static str> {
         // the text to a REAL and lose cents, so a new SQLite table stores the
         // canonical decimal **string** in a `TEXT` column. Reads parse it into
         // `Value::Decimal`; an old `NUMERIC`/`REAL` column is still read
-        // tolerantly (see `ferris_db::Row::opt_decimal`). No destructive
-        // migration is required: the engine binds canonical text, reads a
-        // number or text, and converts it to `Decimal` on the way out. A table
-        // whose existing SQLite affinity still coerces text to REAL only gains
-        // full on-disk exactness when it is rebuilt (a non-destructive
-        // table-copy migration is a later step).
+        // tolerantly (see `ferris_db::Row::opt_decimal`). A table whose SQLite
+        // affinity still coerces text to REAL keeps the old on-disk shape:
+        // Ferris is greenfield (`0.x`) and has no migration that rebuilds it.
+        // Development databases are recreated, and every new table is born in
+        // `TEXT`, which is the only spelling with full on-disk exactness.
         "Currency" | "Percent" => match dialect {
             Dialect::Postgres => "NUMERIC(21,9)",
             Dialect::MySQL => "DECIMAL(21,9)",

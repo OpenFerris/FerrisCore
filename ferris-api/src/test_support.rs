@@ -99,6 +99,14 @@ pub(crate) fn register_probe() {
                 fieldtype: "Int".to_string(),
                 ..Default::default()
             },
+            // Exact money: the export tests assert the API keeps the decimal
+            // string instead of re-reading it as an `f64`.
+            FieldMeta {
+                fieldname: "amount".to_string(),
+                fieldtype: "Currency".to_string(),
+                precision: Some(2),
+                ..Default::default()
+            },
             FieldMeta::data("status"),
         ],
         ..Default::default()

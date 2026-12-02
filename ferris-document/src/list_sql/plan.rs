@@ -15,9 +15,15 @@ impl Plan {
     /// becomes a plain `ORDER BY` the column index can serve. Every other field
     /// stays in Rust and is returned as a [`Residual`].
     ///
+    /// `dialect` is load-bearing for exact decimals: PostgreSQL/MySQL store
+    /// `NUMERIC`/`DECIMAL` and can answer a range or `ORDER BY` exactly, while a
+    /// new SQLite table stores canonical `TEXT` and must keep both in Rust
+    /// ([`ResidualReason::DecimalNotOrderedInSqlite`]).
+    ///
     /// Returns the plan plus every filter it could not represent, so the caller
     /// can keep evaluating those in Rust and log them.
     pub fn build(
+        dialect: Dialect,
         filters: &std::collections::HashMap<String, Value>,
         filter_ops: &[ListFilter],
         search: Option<&str>,
@@ -90,7 +96,7 @@ impl Plan {
                 // push typed equality/in/range and text `LIKE`; a field with
                 // no column stays in Rust.
                 if let Some(declared) = declared_column(columns, &f.field) {
-                    match declared_filter_predicate(declared, f) {
+                    match declared_filter_predicate(declared, f, dialect) {
                         Ok(Some(predicate)) => plan.predicates.push(predicate),
                         Ok(None) => residual.push(Residual {
                             field: f.field.clone(),
@@ -143,15 +149,16 @@ impl Plan {
                     .unwrap_or(false);
                 if let Some(declared) = declared_column(columns, field)
                     && is_decimal_column(declared)
+                    && dialect == Dialect::SQLite
                 {
                     // A decimal stored as SQLite TEXT sorts lexicographically.
-                    // Keep the order in Rust until the planner knows the
-                    // dialect. TODO(stage 2): push the order for native
-                    // `NUMERIC`/`DECIMAL` columns.
+                    // PostgreSQL/MySQL answer it numerically from the native
+                    // `NUMERIC`/`DECIMAL` column, so only SQLite keeps the
+                    // order in Rust.
                     plan.order_in_rust = true;
                     residual.push(Residual {
                         field: field.to_string(),
-                        reason: ResidualReason::DecimalNotOrderedInSql,
+                        reason: ResidualReason::DecimalNotOrderedInSqlite,
                     });
                 } else if is_column_field(field) || declared_column(columns, field).is_some() {
                     plan.order_by = Some((OrderKey::Column(field.to_string()), desc));
@@ -384,6 +391,7 @@ mod tests {
     #[test]
     fn a_docstatus_filter_is_bound_as_the_smallint() {
         let (plan, residual) = Plan::build(
+            Dialect::SQLite,
             &std::collections::HashMap::new(),
             &[filter("docstatus", FilterOp::Equals, "submitted")],
             None,
@@ -401,6 +409,7 @@ mod tests {
     #[test]
     fn a_docstatus_filter_with_other_case_stays_in_rust() {
         let (plan, residual) = Plan::build(
+            Dialect::SQLite,
             &std::collections::HashMap::new(),
             &[filter("docstatus", FilterOp::Equals, "Draft")],
             None,
@@ -416,6 +425,7 @@ mod tests {
     #[test]
     fn a_docstatus_range_is_not_pushed_as_a_number() {
         let (plan, residual) = Plan::build(
+            Dialect::SQLite,
             &std::collections::HashMap::new(),
             &[filter("docstatus", FilterOp::Gt, "draft")],
             None,
@@ -431,6 +441,7 @@ mod tests {
     #[test]
     fn a_day_filter_becomes_the_exact_bucket_range() {
         let (plan, residual) = Plan::build(
+            Dialect::SQLite,
             &std::collections::HashMap::new(),
             &[filter("creation", FilterOp::Equals, "2026-01-01")],
             None,
@@ -450,6 +461,7 @@ mod tests {
     #[test]
     fn a_timestamp_like_stays_in_rust() {
         let (plan, residual) = Plan::build(
+            Dialect::SQLite,
             &std::collections::HashMap::new(),
             &[filter("modified", FilterOp::Like, "2026-01")],
             None,

@@ -500,6 +500,10 @@ fn csv_cell(value: Option<&Value>) -> String {
         // A string is the caller's text verbatim: the only cell that can carry
         // a formula.
         Some(Value::String(text)) => csv_escape(text),
+        // An exact decimal is a number, not text: write the canonical spelling
+        // without JSON quotes (`100`, not `"100"`), so a spreadsheet and a
+        // downstream parser read the same value the API returned.
+        Some(Value::Decimal(value)) => csv_quote(&ferris_core::canonical_decimal(*value)),
         // Numbers, booleans and JSON bodies cannot start a formula (`-5` is a
         // number, an array/object starts with `[`/`{`), so they are only
         // quoted when their JSON spelling needs it.
@@ -874,6 +878,58 @@ mod tests {
         ferris_document::with_user(Some(admin()), async {
             let doc = DocStore::get(&pool, "Probe", "BULK-1").await.unwrap();
             assert_eq!(doc.get("title").and_then(Value::as_str), Some("updated"));
+        })
+        .await;
+    }
+
+    /// Export must preserve the exact decimal text: CSV writes the canonical
+    /// spelling (no JSON quotes, no `f64`) and JSON carries the same string the
+    /// resource route returned.
+    #[tokio::test]
+    async fn export_keeps_decimal_as_the_canonical_string() {
+        register_probe();
+        let pool = pool().await;
+        ferris_document::with_user(Some(admin()), async {
+            DocStore::create(
+                &pool,
+                "Probe",
+                ferris_core::value!({
+                    "name": "MONEY-1",
+                    "title": "big",
+                    "amount": "12345678901234567.89",
+                }),
+            )
+            .await
+            .unwrap();
+
+            let data = collect_export_filtered(&pool, "Probe", &ExportQuery::default())
+                .await
+                .unwrap();
+            let amount = data.rows[0].get("amount").cloned().unwrap();
+            assert!(
+                amount.is_decimal(),
+                "the engine must return a Decimal: {amount:?}"
+            );
+            assert_eq!(
+                serde_json::to_value(&amount).unwrap(),
+                serde_json::json!("12345678901234567.89")
+            );
+
+            let csv = to_csv(&data.columns, &data.rows);
+            assert!(
+                csv.contains("12345678901234567.89"),
+                "CSV lost the exact decimal: {csv}"
+            );
+            assert!(
+                !csv.contains("\"12345678901234567.89\""),
+                "CSV quoted the decimal as JSON text: {csv}"
+            );
+
+            let json = serde_json::to_string(&data).unwrap();
+            assert!(
+                json.contains(r#""amount":"12345678901234567.89""#),
+                "JSON must carry the decimal string: {json}"
+            );
         })
         .await;
     }

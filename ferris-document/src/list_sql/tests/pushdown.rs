@@ -2,11 +2,25 @@ use super::*;
 
 #[test]
 fn a_column_field_is_pushed_down_and_a_blob_field_is_reported() {
-    let (plan, residual) = Plan::build(&filters(&[("owner", "ada")]), &[], None, None, &[]);
+    let (plan, residual) = Plan::build(
+        Dialect::SQLite,
+        &filters(&[("owner", "ada")]),
+        &[],
+        None,
+        None,
+        &[],
+    );
     assert!(!plan.filters_nothing());
     assert!(residual.is_empty(), "{residual:?}");
 
-    let (_, residual) = Plan::build(&filters(&[("title", "x")]), &[], None, None, &[]);
+    let (_, residual) = Plan::build(
+        Dialect::SQLite,
+        &filters(&[("title", "x")]),
+        &[],
+        None,
+        None,
+        &[],
+    );
     assert_eq!(residual.len(), 1);
     assert_eq!(residual[0].field, "title");
     assert_eq!(residual[0].reason, ResidualReason::NotAColumn);
@@ -16,11 +30,25 @@ fn a_column_field_is_pushed_down_and_a_blob_field_is_reported() {
 /// when nothing was left behind.
 #[test]
 fn a_plan_with_any_residual_filter_is_not_complete() {
-    let (only_columns, residual) = Plan::build(&filters(&[("owner", "ada")]), &[], None, None, &[]);
+    let (only_columns, residual) = Plan::build(
+        Dialect::SQLite,
+        &filters(&[("owner", "ada")]),
+        &[],
+        None,
+        None,
+        &[],
+    );
     assert!(residual.is_empty());
     assert!(only_columns.is_complete(), "nothing was left in Rust");
 
-    let (with_blob, residual) = Plan::build(&filters(&[("title", "x")]), &[], None, None, &[]);
+    let (with_blob, residual) = Plan::build(
+        Dialect::SQLite,
+        &filters(&[("title", "x")]),
+        &[],
+        None,
+        None,
+        &[],
+    );
     assert!(!residual.is_empty());
     assert!(
         !with_blob.is_complete(),
@@ -30,7 +58,14 @@ fn a_plan_with_any_residual_filter_is_not_complete() {
 
 #[test]
 fn search_is_always_residual_because_it_walks_the_blob() {
-    let (plan, residual) = Plan::build(&HashMap::new(), &[], Some("needle"), None, &[]);
+    let (plan, residual) = Plan::build(
+        Dialect::SQLite,
+        &HashMap::new(),
+        &[],
+        Some("needle"),
+        None,
+        &[],
+    );
     assert!(plan.filters_nothing());
     assert_eq!(residual.len(), 1);
     assert_eq!(residual[0].field, "<search>");
@@ -40,17 +75,38 @@ fn search_is_always_residual_because_it_walks_the_blob() {
 /// A blank search is not a filter, so it must not be reported as one.
 #[test]
 fn a_blank_search_is_not_a_residual() {
-    let (_, residual) = Plan::build(&HashMap::new(), &[], Some("   "), None, &[]);
+    let (_, residual) = Plan::build(
+        Dialect::SQLite,
+        &HashMap::new(),
+        &[],
+        Some("   "),
+        None,
+        &[],
+    );
     assert!(residual.is_empty(), "{residual:?}");
 }
 
 #[test]
 fn ordering_by_a_column_becomes_order_by_sql_and_by_a_blob_field_does_not() {
-    let (plan, residual) = Plan::build(&HashMap::new(), &[], None, Some("modified desc"), &[]);
+    let (plan, residual) = Plan::build(
+        Dialect::SQLite,
+        &HashMap::new(),
+        &[],
+        None,
+        Some("modified desc"),
+        &[],
+    );
     assert!(!plan.orders_in_rust());
     assert!(residual.is_empty(), "{residual:?}");
 
-    let (plan, residual) = Plan::build(&HashMap::new(), &[], None, Some("title"), &[]);
+    let (plan, residual) = Plan::build(
+        Dialect::SQLite,
+        &HashMap::new(),
+        &[],
+        None,
+        Some("title"),
+        &[],
+    );
     assert!(plan.orders_in_rust());
     assert_eq!(residual[0].reason, ResidualReason::OrderByNotAColumn);
 }
@@ -61,9 +117,23 @@ fn ordering_by_a_column_becomes_order_by_sql_and_by_a_blob_field_does_not() {
 #[test]
 fn an_unordered_request_still_orders_by_modified_descending() {
     for (plan, _) in [
-        Plan::build(&HashMap::new(), &[], None, None, &[]),
-        Plan::build(&filters(&[("title", "x")]), &[], None, None, &[]),
-        Plan::build(&HashMap::new(), &[], None, Some("   "), &[]),
+        Plan::build(Dialect::SQLite, &HashMap::new(), &[], None, None, &[]),
+        Plan::build(
+            Dialect::SQLite,
+            &filters(&[("title", "x")]),
+            &[],
+            None,
+            None,
+            &[],
+        ),
+        Plan::build(
+            Dialect::SQLite,
+            &HashMap::new(),
+            &[],
+            None,
+            Some("   "),
+            &[],
+        ),
     ] {
         let sql = plan
             .select_all("tabToDo", Dialect::SQLite)
@@ -80,7 +150,14 @@ fn an_unordered_request_still_orders_by_modified_descending() {
 /// `name` is already total, so the tiebreaker is not repeated.
 #[test]
 fn paging_is_total_ordered_whatever_the_request_asked_for() {
-    let (plan, _) = Plan::build(&HashMap::new(), &[], None, Some("name asc"), &[]);
+    let (plan, _) = Plan::build(
+        Dialect::SQLite,
+        &HashMap::new(),
+        &[],
+        None,
+        Some("name asc"),
+        &[],
+    );
     let sql = plan
         .select_page("tabToDo", Dialect::Postgres, 5, 5)
         .unwrap()
@@ -89,7 +166,7 @@ fn paging_is_total_ordered_whatever_the_request_asked_for() {
     assert!(sql.contains("ORDER BY \"name\" ASC"), "{sql}");
     assert!(!sql.contains("ASC, \"name\""), "{sql}");
 
-    let (plan, _) = Plan::build(&HashMap::new(), &[], None, None, &[]);
+    let (plan, _) = Plan::build(Dialect::SQLite, &HashMap::new(), &[], None, None, &[]);
     let sql = plan
         .select_page("tabToDo", Dialect::Postgres, 5, 5)
         .unwrap()
@@ -123,7 +200,7 @@ fn an_extra_predicate_cannot_name_an_arbitrary_column() {
 
 #[test]
 fn page_selects_with_bound_limit_and_offset() {
-    let (plan, _) = Plan::build(&HashMap::new(), &[], None, None, &[]);
+    let (plan, _) = Plan::build(Dialect::SQLite, &HashMap::new(), &[], None, None, &[]);
     for dialect in [Dialect::Postgres, Dialect::MySQL, Dialect::SQLite] {
         let stmt = plan.select_page("tabToDo", dialect, 20, 40).unwrap();
         let sql = stmt.sql();
@@ -139,7 +216,7 @@ fn page_selects_with_bound_limit_and_offset() {
 /// this, and a limit here would shorten a page twice.
 #[test]
 fn the_unpaged_select_carries_no_limit() {
-    let (plan, _) = Plan::build(&HashMap::new(), &[], None, None, &[]);
+    let (plan, _) = Plan::build(Dialect::SQLite, &HashMap::new(), &[], None, None, &[]);
     let sql = plan
         .select_all("tabToDo", Dialect::SQLite)
         .unwrap()
@@ -150,7 +227,14 @@ fn the_unpaged_select_carries_no_limit() {
 
 #[test]
 fn count_counts_the_pushed_down_subset() {
-    let (plan, _) = Plan::build(&filters(&[("owner", "ada")]), &[], None, None, &[]);
+    let (plan, _) = Plan::build(
+        Dialect::SQLite,
+        &filters(&[("owner", "ada")]),
+        &[],
+        None,
+        None,
+        &[],
+    );
     let sql = plan
         .count("tabToDo", Dialect::Postgres)
         .unwrap()
@@ -169,6 +253,7 @@ fn count_counts_the_pushed_down_subset() {
 #[test]
 fn a_like_needle_binds_wildcards_and_escapes_the_users_own() {
     let (plan, _) = Plan::build(
+        Dialect::SQLite,
         &HashMap::new(),
         &[op("owner", FilterOp::Like, "50%_off")],
         None,
@@ -207,6 +292,7 @@ fn a_literal_wildcard_in_a_needle_is_escaped() {
 #[test]
 fn an_empty_in_list_matches_nothing() {
     let (plan, _) = Plan::build(
+        Dialect::SQLite,
         &HashMap::new(),
         &[op("owner", FilterOp::In, " , , ")],
         None,
@@ -224,6 +310,7 @@ fn an_empty_in_list_matches_nothing() {
 #[test]
 fn an_in_list_expands_to_one_placeholder_per_value() {
     let (plan, _) = Plan::build(
+        Dialect::SQLite,
         &HashMap::new(),
         &[op("owner", FilterOp::In, "ada,grace, bob")],
         None,
@@ -259,7 +346,7 @@ fn an_or_group_is_not_pushed_down_as_a_conjunction() {
             or: true,
         },
     ];
-    let (plan, residual) = Plan::build(&HashMap::new(), &ops, None, None, &[]);
+    let (plan, residual) = Plan::build(Dialect::SQLite, &HashMap::new(), &ops, None, None, &[]);
     assert!(
         plan.filters_nothing(),
         "a disjunction cannot become a WHERE clause"
@@ -295,7 +382,7 @@ fn a_leading_or_flag_is_still_a_single_conjunction() {
         },
     ];
     assert_eq!(group_count(&ops), 1);
-    let (plan, residual) = Plan::build(&HashMap::new(), &ops, None, None, &[]);
+    let (plan, residual) = Plan::build(Dialect::SQLite, &HashMap::new(), &ops, None, None, &[]);
     assert!(residual.is_empty(), "{residual:?}");
     let sql = plan
         .select_all("tabToDo", Dialect::SQLite)
@@ -380,6 +467,7 @@ fn the_group_count_matches_the_filter_evaluator() {
 #[test]
 fn a_filter_on_a_blob_field_never_becomes_a_column_predicate() {
     let (plan, residual) = Plan::build(
+        Dialect::SQLite,
         &HashMap::new(),
         &[op("title", FilterOp::Equals, "x")],
         None,
@@ -410,6 +498,7 @@ fn a_column_that_stores_a_different_representation_is_mapped_to_its_column_value
     ] {
         assert!(is_column_field(field), "{field} does have a column");
         let (plan, residual) = Plan::build(
+            Dialect::SQLite,
             &HashMap::new(),
             &[op(field, FilterOp::Equals, as_read)],
             None,
@@ -441,7 +530,14 @@ fn a_column_that_stores_a_different_representation_is_mapped_to_its_column_value
 #[test]
 fn a_differently_represented_column_can_still_order_in_sql() {
     for field in ["docstatus", "creation", "modified"] {
-        let (plan, residual) = Plan::build(&HashMap::new(), &[], None, Some(field), &[]);
+        let (plan, residual) = Plan::build(
+            Dialect::SQLite,
+            &HashMap::new(),
+            &[],
+            None,
+            Some(field),
+            &[],
+        );
         assert!(!plan.orders_in_rust(), "{field} should order in SQL");
         assert!(residual.is_empty(), "{field}: {residual:?}");
     }

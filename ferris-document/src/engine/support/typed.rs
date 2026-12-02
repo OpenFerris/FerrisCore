@@ -39,7 +39,15 @@ pub(in crate::engine) fn column_value(field: &FieldMeta, document: &Value) -> Va
                     .and_then(|text| text.trim().parse::<f64>().ok())
             })
             .map_or(Value::Null, Value::from),
-        "Currency" | "Percent" => raw.as_decimal().map_or(Value::Null, Value::Decimal),
+        // Money is stored in its canonical spelling: `rust_decimal` keeps the
+        // scale, but SQLite stores the value as `TEXT`, so `100.00` and `100`
+        // must normalize to the same bytes or an equality would miss. The
+        // declared display scale belongs to the field metadata (the Desk
+        // formats it), never to the stored/wire value.
+        "Currency" | "Percent" => raw
+            .as_decimal()
+            .map(|value| Value::Decimal(value.normalize()))
+            .unwrap_or(Value::Null),
         "Check" => raw
             .as_bool()
             .or_else(|| raw.as_i64().map(|number| number != 0))

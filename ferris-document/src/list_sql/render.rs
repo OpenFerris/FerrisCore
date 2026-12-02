@@ -96,6 +96,7 @@ pub(crate) fn sql_predicate(
 pub(crate) fn declared_filter_predicate(
     field: &FieldMeta,
     filter: &ListFilter,
+    dialect: Dialect,
 ) -> std::result::Result<Option<Predicate>, ResidualReason> {
     let column = field.fieldname.clone();
     let predicate = match filter.op {
@@ -154,12 +155,11 @@ pub(crate) fn declared_filter_predicate(
                 return Ok(None);
             }
             // SQLite stores exact decimals as canonical TEXT, so `>`/`<` there
-            // are lexicographic (`"10" < "9"`). PostgreSQL/MySQL would be exact,
-            // but the planner is dialect-agnostic; the honest stage-1 choice is
-            // the Rust evaluator for every backend. TODO(stage 2): pass the
-            // dialect and push numeric ranges only for native decimal columns.
-            if is_decimal_column(field) {
-                return Err(ResidualReason::DecimalNotOrderedInSql);
+            // are lexicographic (`"10" < "9"`). PostgreSQL/MySQL store a
+            // native `NUMERIC`/`DECIMAL`, where the same comparison is numeric
+            // and exact, so only SQLite keeps the range in Rust.
+            if is_decimal_column(field) && dialect == Dialect::SQLite {
+                return Err(ResidualReason::DecimalNotOrderedInSqlite);
             }
             if is_text_column(field) {
                 timestamp_guard(field, &filter.value)?;

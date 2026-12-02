@@ -219,6 +219,10 @@ impl Value {
 
 /// The one canonical spelling of a decimal: plain decimal notation with no
 /// exponent and no insignificant trailing zeros (`0.1`, `100`, `-2.50`→`-2.5`).
+///
+/// This is the storage and wire spelling. A field's declared `precision` is a
+/// **display** scale (`100.00`), applied by the Desk; it is never part of the
+/// value the server stores or returns.
 #[must_use]
 pub fn canonical_decimal(value: Decimal) -> String {
     value.normalize().to_string()

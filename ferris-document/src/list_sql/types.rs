@@ -133,11 +133,12 @@ pub enum ResidualReason {
     /// Rust (`equals 12:34` matches `12:34:56`). A `Datetime` column stores the
     /// literal text, so the SQL comparison cannot reproduce that.
     TimestampNotPushed,
-    /// The field is an exact decimal and the operator is a range/order. SQLite
-    /// stores decimals as canonical `TEXT`, where `>`/`<` are lexicographic;
-    /// pushing one would change the row set. The exact comparison stays in Rust
-    /// (`filters::cmp` parses `Decimal`).
-    DecimalNotOrderedInSql,
+    /// The field is an exact decimal and the operator is a range/order on
+    /// SQLite. A new SQLite table stores decimals as canonical `TEXT`, where
+    /// `>`/`<` are lexicographic (`"10" < "9"`); pushing one would change the
+    /// row set. Postgres/MySQL store `NUMERIC`/`DECIMAL` and push it; SQLite
+    /// keeps the exact comparison in Rust (`filters::cmp` parses `Decimal`).
+    DecimalNotOrderedInSqlite,
 }
 
 impl ResidualReason {
@@ -157,8 +158,8 @@ impl ResidualReason {
             Self::TimestampNotPushed => {
                 "timestamp comparison uses the filter's precision, which the text column cannot express"
             }
-            Self::DecimalNotOrderedInSql => {
-                "exact decimal range/order stays in Rust; a TEXT column would compare lexicographically"
+            Self::DecimalNotOrderedInSqlite => {
+                "exact decimal range/order stays in Rust on SQLite; a TEXT column would compare lexicographically"
             }
         }
     }
@@ -416,7 +417,11 @@ pub(super) fn coerce_column_value(field: &FieldMeta, value: &Value) -> Option<Va
     match fieldtype(field) {
         "Int" => int_value(value).map(Value::from),
         "Float" => float_value(value).map(Value::from),
-        "Currency" | "Percent" => decimal_value(value).map(Value::Decimal),
+        // Normalize so a SQLite `TEXT` equality compares the same canonical
+        // bytes the write path stored (`100.00` and `100` are one value).
+        "Currency" | "Percent" => {
+            decimal_value(value).map(|value| Value::Decimal(value.normalize()))
+        }
         "Check" => bool_value(value).map(Value::from),
         _ => text_value(value).map(Value::from),
     }

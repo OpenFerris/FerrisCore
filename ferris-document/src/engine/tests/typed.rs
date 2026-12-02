@@ -199,6 +199,87 @@ async fn currency_is_exact_and_float_stays_float() {
     );
 }
 
+/// A new SQLite table stores the canonical spelling, so `100.00` and `100` are
+/// one value: the same bytes are written, read and compared. This is what makes
+/// a decimal equality predicate safe to push down on SQLite.
+#[tokio::test]
+async fn sqlite_stores_and_compares_the_canonical_decimal() {
+    use std::str::FromStr;
+
+    let doctype = "TypedCanonicalMoney";
+    ferris_schema::register_doctype(DoctypeMeta {
+        name: doctype.to_string(),
+        fields: vec![field("amount", "Currency")],
+        ..Default::default()
+    });
+
+    let db = ferris_db::memory_db().await.unwrap();
+    let engine = DocumentEngine::new(db.clone());
+    let ctx = EngineContext::new(doctype, "TCM-.#####").allow_anonymous(true);
+
+    // The Desk sends a decimal string with the declared scale.
+    let created = engine
+        .create(&ctx, ferris_core::value!({ "amount": "100.00" }))
+        .await
+        .unwrap();
+    let name = created
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+
+    let row = db
+        .fetch_one(&Stmt::new(
+            "SELECT amount FROM tabTypedCanonicalMoney WHERE name = ?",
+            vec![Value::from(name.clone())],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        row.opt_str("amount").as_deref(),
+        Some("100"),
+        "SQLite stores the canonical decimal text, not the padded scale"
+    );
+
+    let fetched = engine.get(&ctx, &name).await.unwrap();
+    let amount = fetched.get("amount").cloned().unwrap();
+    assert_eq!(
+        amount.as_decimal(),
+        Some(rust_decimal::Decimal::from_str("100.00").unwrap())
+    );
+    assert_eq!(
+        serde_json::to_value(&amount).unwrap(),
+        serde_json::json!("100"),
+        "the wire spelling is canonical"
+    );
+
+    // `100.00` filters exactly the row that was stored as `100`.
+    let query = crate::ListQuery {
+        filter_ops: crate::filters::parse_list_filters(r#"[["amount","equals","100.00"]]"#),
+        ..Default::default()
+    };
+    let (documents, total) = engine.list(&ctx, &query).await.unwrap();
+    assert_eq!(
+        total, 1,
+        "the canonical text must match its padded spelling"
+    );
+    assert_eq!(documents.len(), 1);
+
+    // A range stays exact in Rust on SQLite: lexical order would put `9`
+    // after `10` and return the wrong row set.
+    engine
+        .create(&ctx, ferris_core::value!({ "amount": "9.00" }))
+        .await
+        .unwrap();
+    let query = crate::ListQuery {
+        filter_ops: crate::filters::parse_list_filters(r#"[["amount","lt","10"]]"#),
+        ..Default::default()
+    };
+    let (documents, total) = engine.list(&ctx, &query).await.unwrap();
+    assert_eq!(total, 1, "9 < 10 numerically");
+    assert_eq!(documents.len(), 1);
+}
+
 /// A row written by the old `REAL` schema is still read, tolerantly, as a
 /// decimal: `0.1` does not come back as a binary fraction.
 #[tokio::test]

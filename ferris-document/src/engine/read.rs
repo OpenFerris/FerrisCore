@@ -520,6 +520,7 @@ impl DocumentEngine {
         let params = &params;
 
         let (mut plan, residual) = list_sql::Plan::build(
+            dialect,
             &params.filters,
             &params.filter_ops,
             params.search.as_deref(),

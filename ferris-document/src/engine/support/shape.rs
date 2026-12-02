@@ -322,10 +322,13 @@ pub(in crate::engine) fn column_to_value(
     let value = match normalized_fieldtype(field) {
         "Int" => row.opt_i64(name).map(Value::from),
         "Float" => row.opt_f64(name).map(Value::from),
-        // Money is exact. The document carries `Value::Decimal`; the wire
-        // serializer turns it back into a canonical string.
+        // Money is exact. The document carries `Value::Decimal` normalized to
+        // its canonical spelling (no insignificant trailing zeros), so a value
+        // read from a native `NUMERIC` and one read from SQLite `TEXT` compare
+        // and serialize identically; the wire serializer turns it into the
+        // canonical string and the Desk paints the declared scale.
         "Currency" | "Percent" => match row.opt_decimal(name) {
-            Some(value) => Some(Value::Decimal(value)),
+            Some(value) => Some(Value::Decimal(value.normalize())),
             None if row.is_null(name) => None,
             None => {
                 let raw = row
