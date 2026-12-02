@@ -128,6 +128,7 @@ async fn a_rolled_back_apply_emits_no_after_hooks() {
             ApplyOp {
                 ctx: EngineContext::new(DOCTYPE, "B2AR-.#####").allow_anonymous(true),
                 op: ApplyKind::Upsert(ferris_core::value!({ "title": "rolled back" })),
+                reference: None,
             },
             ApplyOp {
                 ctx: EngineContext::new(DOCTYPE, "B2AR-.#####").allow_anonymous(true),
@@ -135,6 +136,7 @@ async fn a_rolled_back_apply_emits_no_after_hooks() {
                     name: "B2AR-99999".to_string(),
                     data: ferris_core::value!({ "title": "nope" }),
                 },
+                reference: None,
             },
         ])
         .await
@@ -215,10 +217,12 @@ async fn a_committed_apply_emits_one_after_hook_sequence_per_document() {
                     "name": (existing.clone()),
                     "title": "edited",
                 })),
+                reference: None,
             },
             ApplyOp {
                 ctx: EngineContext::new(DOCTYPE, "B2AA-.#####").allow_anonymous(true),
                 op: ApplyKind::Upsert(ferris_core::value!({ "title": "fresh" })),
+                reference: None,
             },
         ])
         .await

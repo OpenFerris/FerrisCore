@@ -23,7 +23,10 @@ pub fn error_response(e: Error) -> Response {
         Error::Validation(_) | Error::Authz(ferris_core::AuthzError::InvalidPolicy(_)) => {
             StatusCode::BAD_REQUEST
         }
-        Error::Document(ferris_core::DocumentError::AlreadyExists { .. })
+        Error::Document(
+            ferris_core::DocumentError::AlreadyExists { .. }
+            | ferris_core::DocumentError::InvalidTransition { .. },
+        )
         | Error::Workflow(ferris_core::WorkflowError::AlreadyExists(_))
         | Error::Tenant(ferris_core::error::TenantError::AlreadyExists(_))
         | Error::Schema(ferris_core::SchemaError::DuplicateField { .. }) => StatusCode::CONFLICT,

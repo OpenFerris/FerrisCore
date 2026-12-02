@@ -378,10 +378,28 @@ pub struct ApplyOp<'a> {
     pub ctx: EngineContext<'a>,
     /// The write to perform.
     pub op: ApplyKind,
+    /// Optional batch-local handle for this op's row.
+    ///
+    /// A `create`/`upsert` registers the resulting name (including one minted
+    /// by a naming series) under this handle; a later `update`/`delete`/
+    /// `submit`/`cancel` in the same batch names the row through it — or
+    /// through `$ref` inside another document's body — instead of knowing the
+    /// name in advance. Handles are unique inside one batch and only resolve to
+    /// rows written **earlier** in the same call. An op that addresses an
+    /// existing row takes exactly one of `name` (the [`ApplyKind`] field) and
+    /// `reference`.
+    pub reference: Option<String>,
 }
 
 /// The body of an [`ApplyOp`].
 pub enum ApplyKind {
+    /// Insert a new row.
+    ///
+    /// Unlike [`Self::Upsert`] this never updates: a name that already exists
+    /// is [`DocumentError::AlreadyExists`]. It exists so a batch can create a
+    /// row without turning a duplicate into a silent overwrite; a series-backed
+    /// DocType still mints its name inside the transaction.
+    Create(Value),
     /// Create-or-update by the body's `name`, like `docstore::upsert`.
     Upsert(Value),
     /// Update the named row with the body.
@@ -393,6 +411,27 @@ pub enum ApplyKind {
     },
     /// Delete the named row.
     Delete {
+        /// Row name.
+        name: String,
+    },
+    /// Submit the named draft row: `Draft -> Submitted`.
+    ///
+    /// The transition runs inside the batch transaction (before-hooks,
+    /// validation, the row write and its version row), and its after-points are
+    /// delivered with the rest of the batch once it commits. Submitting a row
+    /// that is already submitted is [`DocumentError::InvalidTransition`]
+    /// (`409 conflict`): the request is well formed but disagrees with the
+    /// stored state, so the caller must re-read the document.
+    Submit {
+        /// Row name.
+        name: String,
+    },
+    /// Cancel the named submitted row: `Submitted -> Cancelled`.
+    ///
+    /// Same transactional and after-point contract as [`Self::Submit`]. A
+    /// draft cannot be cancelled: that is [`DocumentError::InvalidTransition`]
+    /// too, not a silent no-op.
+    Cancel {
         /// Row name.
         name: String,
     },

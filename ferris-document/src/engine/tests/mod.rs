@@ -8,10 +8,12 @@
 //! writes `use super::*;` instead of a per-file import block that drifts.
 //!
 //! Groups: [`crud`] (insert/update/delete/`apply`), [`batch`] (deferred
-//! after-hooks of `apply`/`create_bulk`), [`list`] (paging and the SQL
-//! pushdown), [`permissions`] (the authorization matrix), [`fields`] (permlevel
-//! and password masking), [`single`] (Single DocTypes), [`naming`] (name
-//! strategies), [`runtime`] (workflow gate, version history, shares).
+//! after-hooks of `apply`/`create_bulk`), [`transitions`] (lifecycle ops inside
+//! a batch `apply`), [`list`] (paging and the SQL pushdown), [`permissions`]
+//! (the authorization matrix), [`fields`] (permlevel and password masking),
+//! [`refs`] (batch references and `$ref` bodies), [`single`] (Single DocTypes),
+//! [`naming`] (name strategies), [`runtime`] (workflow gate, version history,
+//! shares).
 
 use super::support::*;
 use super::*;
@@ -35,9 +37,11 @@ mod fields;
 mod list;
 mod naming;
 mod permissions;
+mod refs;
 mod runtime;
 mod search;
 mod single;
+mod transitions;
 mod trash;
 mod typed;
 mod virtual_doctype;

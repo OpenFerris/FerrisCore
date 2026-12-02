@@ -39,7 +39,11 @@ pub fn safe_error_message(error: &Error) -> String {
         error,
         Error::Validation(_)
             | Error::Authz(_)
-            | Error::Document(DocumentError::NotFound { .. } | DocumentError::AlreadyExists { .. })
+            | Error::Document(
+                DocumentError::NotFound { .. }
+                    | DocumentError::AlreadyExists { .. }
+                    | DocumentError::InvalidTransition { .. },
+            )
             | Error::Schema(SchemaError::DocTypeNotFound(_) | SchemaError::DuplicateField { .. })
             | Error::Auth(AuthError::NotFound(_))
             | Error::File(FileError::NotFound(_))

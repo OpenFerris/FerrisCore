@@ -200,6 +200,20 @@ pub enum DocumentError {
     NotFound { doctype: String, name: String },
     #[error("document already exists: {doctype}/{name}")]
     AlreadyExists { doctype: String, name: String },
+    /// A lifecycle transition the document's current state does not allow.
+    ///
+    /// The request is well formed, so this is a `409 conflict` (the same class
+    /// as [`Self::AlreadyExists`]) and not a validation `400`: submitting an
+    /// already-submitted document or cancelling a draft is a disagreement with
+    /// the stored state, and retrying only works after the caller re-reads the
+    /// document.
+    #[error("`{doctype}/{name}` cannot transition from {from} to {to}")]
+    InvalidTransition {
+        doctype: String,
+        name: String,
+        from: String,
+        to: String,
+    },
     #[error("document is submitted, cannot modify")]
     Submitted,
     #[error("document is cancelled")]

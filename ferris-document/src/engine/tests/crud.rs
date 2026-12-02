@@ -240,6 +240,7 @@ async fn a_batched_delete_emits_on_trash_and_after_delete() {
         .apply(vec![ApplyOp {
             ctx: EngineContext::new(DOCTYPE, "B2BD-.#####").allow_anonymous(true),
             op: ApplyKind::Delete { name },
+            reference: None,
         }])
         .await
         .unwrap();
@@ -558,6 +559,7 @@ async fn apply_commits_a_multi_doctype_batch() {
             ApplyOp {
                 ctx: EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true),
                 op: ApplyKind::Upsert(ferris_core::value!({ "title": "fresh" })),
+                reference: None,
             },
             // op 1 -- upsert that updates the seeded row.
             ApplyOp {
@@ -566,6 +568,7 @@ async fn apply_commits_a_multi_doctype_batch() {
                     "name": (updated_name.clone()),
                     "title": "after",
                 })),
+                reference: None,
             },
             // op 2 -- plain update of the Note.
             ApplyOp {
@@ -574,6 +577,7 @@ async fn apply_commits_a_multi_doctype_batch() {
                     name: deleted_name.clone(),
                     data: ferris_core::value!({ "title": "edited" }),
                 },
+                reference: None,
             },
             // op 3 -- delete it; contributes no document.
             ApplyOp {
@@ -581,6 +585,7 @@ async fn apply_commits_a_multi_doctype_batch() {
                 op: ApplyKind::Delete {
                     name: deleted_name.clone(),
                 },
+                reference: None,
             },
         ])
         .await
@@ -626,6 +631,7 @@ async fn apply_rolls_back_the_whole_batch_on_a_failing_op() {
             ApplyOp {
                 ctx: EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true),
                 op: ApplyKind::Upsert(ferris_core::value!({ "title": "rolled back" })),
+                reference: None,
             },
             ApplyOp {
                 ctx: EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true),
@@ -633,6 +639,7 @@ async fn apply_rolls_back_the_whole_batch_on_a_failing_op() {
                     name: "TODO-99999".to_string(),
                     data: ferris_core::value!({ "title": "nope" }),
                 },
+                reference: None,
             },
         ])
         .await
@@ -675,6 +682,7 @@ async fn apply_mints_a_naming_series_inside_its_own_transaction() {
             ApplyOp {
                 ctx: EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true),
                 op: ApplyKind::Upsert(ferris_core::value!({ "title": "burned" })),
+                reference: None,
             },
             ApplyOp {
                 ctx: EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true),
@@ -682,6 +690,7 @@ async fn apply_mints_a_naming_series_inside_its_own_transaction() {
                     name: "TODO-99999".to_string(),
                     data: ferris_core::value!({ "title": "nope" }),
                 },
+                reference: None,
             },
         ])
         .await
@@ -697,6 +706,7 @@ async fn apply_mints_a_naming_series_inside_its_own_transaction() {
         .apply(vec![ApplyOp {
             ctx: EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true),
             op: ApplyKind::Upsert(ferris_core::value!({ "title": "first" })),
+            reference: None,
         }])
         .await
         .unwrap();
