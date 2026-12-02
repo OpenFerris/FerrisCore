@@ -13,10 +13,18 @@
 //!
 //! `User.roles` (a JSON array) is the **single source of truth** for
 //! authorization: it is what the login path and the permission engine read and
-//! what `UserStore` writes. The `Has Role` child table is not an authorization
-//! source — its only reference is the `Workspace.roles` child-table field, which
-//! is written empty and never consulted for access decisions. The rest of the
-//! section has no live equivalent and is pure navigation metadata.
+//! what `UserStore` writes. The `Has Role` child table is **not** a grant and
+//! does not duplicate it: it is the typed target of `Workspace.roles`, the list
+//! of roles a stored workspace page admits. `workspace_store::visible_to`
+//! intersects that list with the viewer's `User.roles`; a page with
+//! an empty list is public/standard, and the table never adds a role to an
+//! account. The rest of the section has no live equivalent and is pure
+//! navigation metadata.
+//!
+//! `Role Profile` and `Module Profile` are deliberately **not** declared. A
+//! profile would duplicate `User.roles` and `User.allow_modules`, and nothing
+//! expanded it at login or save; carrying a DocType no code reads is dead
+//! surface. The live fields are the two on `User`.
 //!
 //! The audit DocTypes are declared here but written by the host: `Activity Log`
 //! and `Access Log` rows come from `ferris-server`'s observability sink
@@ -38,9 +46,7 @@ mod common;
 mod docperm;
 mod has_role;
 mod metas;
-mod module_profile;
 mod role;
-mod role_profile;
 mod user;
 mod user_group;
 mod user_invitation;
@@ -57,9 +63,7 @@ pub use common::MODULE;
 pub use docperm::docperm_meta;
 pub use has_role::has_role_meta;
 pub use metas::{doctype_metas, register_doctypes};
-pub use module_profile::module_profile_meta;
 pub use role::role_meta;
-pub use role_profile::role_profile_meta;
 pub use user::user_meta;
 pub use user_group::user_group_meta;
 pub use user_invitation::user_invitation_meta;

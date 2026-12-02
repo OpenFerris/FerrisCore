@@ -15,6 +15,7 @@ mod types;
 mod validate;
 
 pub use link_filters::{normalize_link_filters, validate_link_filters};
+pub use reserved::is_reserved_doctype_name;
 
 pub use standard::{TAGS_FIELD, add_standard_fields, standard_fields, tags_field};
 pub use store::{

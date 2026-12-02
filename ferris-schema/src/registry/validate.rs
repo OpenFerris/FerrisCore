@@ -1,6 +1,6 @@
 //! Validation of app-declared DocTypes against the live registry.
 
-use super::reserved::{RESERVED_DOCTYPES, normalize_doctype_name};
+use super::reserved::is_reserved_doctype_name;
 use super::store::{Origin, REGISTRY, SchemaRegistry};
 use super::types::{DoctypeMeta, FieldMeta};
 
@@ -56,8 +56,7 @@ impl SchemaRegistry {
                 )),
             ));
         }
-        let normalized = normalize_doctype_name(name);
-        if RESERVED_DOCTYPES.contains(normalized.as_str()) {
+        if is_reserved_doctype_name(name) {
             return Err(ferris_core::Error::Schema(
                 ferris_core::SchemaError::ReservedDocType(name.to_string()),
             ));

@@ -23,7 +23,7 @@ use ferris_db::sql::Ident;
 use ferris_db::{Db, Stmt};
 use ferris_document::DocumentEngine;
 
-use super::RESERVED;
+use super::is_reserved;
 
 /// What [`delete`] removed.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -204,7 +204,7 @@ fn require_admin(user: &User) -> Result<()> {
 
 /// Reject a compiled, reserved or still-referenced `DocType`.
 fn ensure_deletable(name: &str) -> Result<()> {
-    if RESERVED.contains(&name) {
+    if is_reserved(name) {
         return Err(Error::Validation(ValidationError::Invalid(format!(
             "`{name}` is a framework-owned DocType and cannot be deleted"
         ))));
