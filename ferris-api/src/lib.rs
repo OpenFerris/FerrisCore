@@ -37,6 +37,7 @@ pub mod password_policy;
 pub mod permission_admin;
 pub mod preferences;
 pub mod recovery;
+pub mod report_filters;
 pub mod router;
 pub mod rpc;
 pub mod seed;
