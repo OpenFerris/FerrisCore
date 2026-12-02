@@ -946,6 +946,7 @@
 "views.report.builder.query_result_invalid" = "El servidor devolvió un resultado de consulta inesperado."
 "views.report.builder.query_run_failed" = "No se pudo ejecutar el informe de consulta."
 "views.report.builder.query_run_hint" = "Define los filtros del informe y ejecútalo para ver las filas."
+"views.report.builder.script_filters_help" = "Valores de los filtros que declara el script; después, ejecútalo."
 "views.report.builder.refresh" = "Actualizar"
 "views.report.builder.remove_filter" = "Quitar filtro"
 "views.report.builder.reports_invalid" = "El servidor devolvió una lista de informes inesperada."

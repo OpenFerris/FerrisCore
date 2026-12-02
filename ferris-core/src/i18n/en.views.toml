@@ -946,6 +946,7 @@
 "views.report.builder.query_result_invalid" = "The server returned an unexpected query result."
 "views.report.builder.query_run_failed" = "Could not run the query report."
 "views.report.builder.query_run_hint" = "Set the report filters and run it to see rows."
+"views.report.builder.script_filters_help" = "Values for the filters the script declares, then run the report."
 "views.report.builder.refresh" = "Refresh"
 "views.report.builder.remove_filter" = "Remove filter"
 "views.report.builder.reports_invalid" = "The server returned an unexpected list of reports."

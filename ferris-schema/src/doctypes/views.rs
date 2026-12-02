@@ -35,7 +35,18 @@ pub fn report_meta() -> DoctypeMeta {
         .field(FieldMeta::code("script")
                 .label("Script")
                 .options("Rhai")
-                .description("Rhai source. For a Script Report, return #{ columns, rows } or an array of maps; query(sql) is read-only."))
+                .description("Rhai source. For a Script Report, return #{ columns, rows } or an array of maps; query(sql) is read-only. The declared filter values arrive in the `params` map."))
+        .field(
+            FieldMeta::json("filters")
+                .label("Filters")
+                .default_value("[]")
+                .description(
+                    "Declarative filters for a Script Report: a JSON array of \
+                     { fieldname, label, fieldtype, default, options, reqd }. \
+                     A Query Report derives its filters from the SQL \
+                     `:placeholders` and ignores this field.",
+                ),
+        )
         .field(
             FieldMeta::json("allowed_roles")
                 .label("Allowed Roles")

@@ -41,6 +41,8 @@ pub mod migration;
 #[cfg(feature = "native")]
 pub mod registry;
 #[cfg(feature = "native")]
+pub mod report_filters;
+#[cfg(feature = "native")]
 pub mod search;
 #[cfg(feature = "native")]
 pub mod workspaces;
