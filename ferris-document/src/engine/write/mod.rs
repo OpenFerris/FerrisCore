@@ -12,6 +12,7 @@ mod amend;
 mod apply;
 mod delete;
 mod docstatus;
+mod fetch;
 mod insert;
 mod naming;
 mod rename;

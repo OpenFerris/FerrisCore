@@ -328,3 +328,107 @@ async fn patch_updates_supplied_fields_and_refuses_protected_ones() {
     })
     .await;
 }
+
+/// `POST /api/resource` resolves `fetch_from` server-side, exactly like the Desk
+/// form does. The API is not a second, reduced write path.
+#[tokio::test]
+async fn resource_create_copies_fetch_from() {
+    const CUSTOMER: &str = "A7 API Customer";
+    const INVOICE: &str = "A7 API Invoice";
+    ferris_schema::register_doctype(ferris_schema::DoctypeMeta {
+        name: CUSTOMER.to_string(),
+        module: "Test".to_string(),
+        fields: vec![
+            ferris_schema::FieldMeta {
+                fieldname: "customer_name".to_string(),
+                fieldtype: "Data".to_string(),
+                ..Default::default()
+            },
+            ferris_schema::FieldMeta {
+                fieldname: "currency".to_string(),
+                fieldtype: "Data".to_string(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    ferris_schema::register_doctype(ferris_schema::DoctypeMeta {
+        name: INVOICE.to_string(),
+        module: "Test".to_string(),
+        fields: vec![
+            ferris_schema::FieldMeta {
+                fieldname: "customer".to_string(),
+                fieldtype: "Link".to_string(),
+                options: Some(CUSTOMER.to_string()),
+                ..Default::default()
+            },
+            ferris_schema::FieldMeta {
+                fieldname: "customer_name".to_string(),
+                fieldtype: "Data".to_string(),
+                fetch_from: Some("customer.customer_name".to_string()),
+                ..Default::default()
+            },
+            ferris_schema::FieldMeta {
+                fieldname: "currency".to_string(),
+                fieldtype: "Data".to_string(),
+                fetch_from: Some("customer.currency".to_string()),
+                fetch_if_empty: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+
+    let state = test_state().await;
+    let mut user = ferris_auth::User::system_user("user-1".to_string(), "User 1".to_string());
+    user.id = "user-1".to_string();
+    user.roles = vec!["System Manager".to_string()];
+
+    ferris_document::with_user(Some(user), async {
+        let (status, body) = request(
+            app(&state),
+            Method::POST,
+            "/api/resource/A7%20API%20Customer",
+            Some(
+                serde_json::json!({
+                    "name": "CUST-1",
+                    "customer_name": "Ada Lovelace",
+                    "currency": "EUR",
+                })
+                .to_string(),
+            ),
+            &state,
+            &["System Manager"],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+
+        let (status, body) = request(
+            app(&state),
+            Method::POST,
+            "/api/resource/A7%20API%20Invoice",
+            Some(serde_json::json!({ "customer": "CUST-1" }).to_string()),
+            &state,
+            &["System Manager"],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created["customer_name"], "Ada Lovelace");
+        assert_eq!(created["currency"], "EUR");
+
+        let (status, body) = request(
+            app(&state),
+            Method::POST,
+            "/api/resource/A7%20API%20Invoice",
+            Some(serde_json::json!({ "customer": "CUST-1", "currency": "USD" }).to_string()),
+            &state,
+            &["System Manager"],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let kept: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(kept["currency"], "USD", "fetch_if_empty must keep the body");
+    })
+    .await;
+}

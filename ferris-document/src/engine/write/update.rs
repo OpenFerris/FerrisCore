@@ -87,6 +87,7 @@ impl DocumentEngine {
         // a version failure reported an error for a document that was already
         // stored. The transaction is opened after the lazily-created tables, so
         // no DDL runs on it.
+        super::fetch::warm(self, shape.meta.as_ref()).await?;
         let mut tx = self.db.begin().await?;
         let outcome = {
             let mut sink = WriteSink::Tx(&mut tx);
@@ -217,6 +218,9 @@ impl DocumentEngine {
             Value::Object(map) => map,
             _ => ferris_core::Map::new(),
         };
+        // The fields the body named. An explicit `null` is a choice ("clear
+        // it"), so it is excluded from both default filling and fetching.
+        let explicit: HashSet<String> = incoming_fields.keys().cloned().collect();
 
         // Reject any attempt to move a system field, *before* the merge, so the
         // authorization below can never observe a caller-supplied `owner`. The
@@ -277,6 +281,24 @@ impl DocumentEngine {
             }
             None => {
                 merged.remove("creation");
+            }
+        }
+
+        // Defaults and `fetch_from` are write-time metadata, but a save is not
+        // an insert: a field that already holds a value is never replaced, and
+        // the body wins over both. They run only on a draft — filling a field
+        // would otherwise trip the post-submit lock below. A `null` in the body
+        // is an explicit clear and is skipped.
+        if docstatus_from_str(
+            field_str(&stored, "docstatus")
+                .as_deref()
+                .unwrap_or("draft"),
+        ) == DocStatus::Draft
+        {
+            super::super::defaults::apply_update_defaults(ctx, &mut merged, &explicit)?;
+            if let Some(meta) = ctx.meta {
+                super::fetch::apply_fetches(self, sink, ctx, meta, &mut merged, Some(&explicit))
+                    .await?;
             }
         }
 

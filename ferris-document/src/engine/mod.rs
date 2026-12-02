@@ -181,32 +181,6 @@ fn to_fields(data: &Value) -> Result<HashMap<String, Value>> {
     }
 }
 
-/// Seed a Single's field defaults into `fields` for keys the caller left unset.
-///
-/// Frappe materialises a Single's one document during `migrate`, applying each
-/// field's `default`, so the row exists with usable values before anyone opens
-/// it. This engine materialises it lazily instead, and this is the other half of
-/// that: without the defaults, a Single with a required field could never be
-/// auto-created. Only absent keys are filled — a value the caller supplied is
-/// never overwritten.
-fn apply_single_defaults(meta: Option<&DoctypeMeta>, fields: &mut HashMap<String, Value>) {
-    let Some(meta) = meta else {
-        return;
-    };
-    for field in &meta.fields {
-        let Some(default) = field.default.as_deref() else {
-            continue;
-        };
-        if default.is_empty() || fields.contains_key(&field.fieldname) {
-            continue;
-        }
-        fields.insert(
-            field.fieldname.clone(),
-            coerce_default(&field.fieldtype, default),
-        );
-    }
-}
-
 /// Parse a `FieldMeta::default` string into the value its `fieldtype` implies.
 ///
 /// Defaults are declared as strings in the registry, so a `Check` default of
@@ -226,6 +200,16 @@ fn coerce_default(fieldtype: &str, default: &str) -> Value {
         "Float" | "Currency" | "Percent" => default
             .parse::<f64>()
             .map_or_else(|_| Value::from(default), Value::from),
+        // A `JSON` default is declared as JSON text (`"[]"`, `"{}"`), and the
+        // validator requires an object or array. Parsing it here is what makes
+        // the declaration mean the value it spells instead of a string that the
+        // write is then right to reject.
+        "JSON" => match serde_json::from_str::<serde_json::Value>(default) {
+            Ok(json @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+                Value::from_json(json)
+            }
+            _ => Value::from(default),
+        },
         _ => Value::from(default),
     }
 }
@@ -282,6 +266,11 @@ pub struct EngineContext<'a> {
     /// Reads still mask `Secret` values either way; only this flag makes the
     /// plaintext reachable at all.
     pub reveal_secrets: bool,
+    /// The clock, zone and `:Token` values dynamic defaults resolve against.
+    ///
+    /// See [`DefaultContext`]. `Today`, `Now`, `__user` and `:Token` defaults
+    /// read it; a literal default never does.
+    pub defaults: DefaultContext,
 }
 
 impl<'a> EngineContext<'a> {
@@ -300,6 +289,7 @@ impl<'a> EngineContext<'a> {
             suppress_events: false,
             reveal_password_hash: false,
             reveal_secrets: false,
+            defaults: DefaultContext::default(),
         }
     }
 
@@ -459,12 +449,15 @@ fn ensured_for(db_id: u64) -> Arc<OnceLock<RwLock<HashSet<String>>>> {
     map.entry(db_id).or_default().clone()
 }
 
+pub(crate) mod defaults;
 mod read;
 mod search;
 mod secret;
 mod shares;
 pub(crate) mod support;
 mod write;
+
+pub use defaults::DefaultContext;
 
 pub use support::SYSTEM_FIELDS;
 pub(crate) use support::is_engine_field;

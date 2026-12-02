@@ -77,6 +77,7 @@ impl DocumentEngine {
         // opening the transaction: a DDL statement must never run inside it.
         for op in &ops {
             self.ensure_table_with(&op.ctx.doctype, op.ctx.meta).await?;
+            super::fetch::warm(self, op.ctx.meta).await?;
         }
         // `tab_series` too: an `Upsert` that lands as an insert mints a name
         // inside the transaction (see `prepare_insert_checked`), and the naming

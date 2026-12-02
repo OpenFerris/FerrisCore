@@ -32,7 +32,7 @@ pub use crud::{amend, cancel, delete, get_single, insert, save, save_single, sub
 pub use document::{ChildDocument, Document, DocumentExt};
 pub use engagement::{CommentStore, DocComment, EngagementPage, LikeState, LikeStore};
 pub use engine::{
-    ApplyKind, ApplyOp, DocumentEngine, EngineContext, ListQuery, SYSTEM_FIELDS,
+    ApplyKind, ApplyOp, DefaultContext, DocumentEngine, EngineContext, ListQuery, SYSTEM_FIELDS,
     VirtualDoctypeProvider, VirtualFieldContextProvider, VirtualFieldProvider,
     register_virtual_doctype, register_virtual_field, register_virtual_field_with_context,
     table_name, user_permission_allows_document,

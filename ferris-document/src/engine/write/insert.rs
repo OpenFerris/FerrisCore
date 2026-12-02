@@ -310,6 +310,7 @@ impl DocumentEngine {
         // DDL once it is handed a transaction.
         self.ensure_runtime_tables().await?;
         crate::naming::NamingSeriesStore::ensure_table(&self.db).await?;
+        super::fetch::warm(self, ctx.meta).await?;
         let mut tx = self.db.begin().await?;
         let mut out = Vec::with_capacity(values.len());
         let outcome: Result<()> = async {
@@ -593,11 +594,17 @@ impl DocumentEngine {
             fields.insert("owner".to_string(), Value::from(resolved_owner.clone()));
         }
 
-        // A Single is materialised by the framework, not authored field by
-        // field, so its declared defaults fill whatever the caller left unset
-        // (see `apply_single_defaults`).
-        if is_single(ctx) {
-            apply_single_defaults(ctx.meta, &mut fields);
+        // A declared default is metadata, not a Single feature: fill what the
+        // caller left **absent** for every DocType. An explicit `null` is a
+        // value the caller chose and is never overwritten. `Today`/`Now`/
+        // `__user`/`:Token` resolve against `ctx.defaults`; a token whose input
+        // the context lacks is a typed error, never the literal token.
+        super::super::defaults::apply_insert_defaults(ctx, &mut fields)?;
+        // `fetch_from` is a server-side concern: the Desk and `POST /api/resource`
+        // must store the same fetched values. It runs before the hooks and
+        // validation so a required fetched field passes the same checks.
+        if let Some(meta) = ctx.meta {
+            super::fetch::apply_fetches(self, naming, ctx, meta, &mut fields, None).await?;
         }
 
         // Frappe's `before_validate` runs before schema validation, so it can
