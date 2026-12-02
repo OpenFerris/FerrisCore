@@ -408,6 +408,15 @@ impl CustomizationStore {
             setter.property = "fieldtype".to_string();
             setter.value = canonical.to_string();
         }
+        if setter
+            .fieldname
+            .as_deref()
+            .is_some_and(|fieldname| !fieldname.trim().is_empty())
+            && setter.property.trim().eq_ignore_ascii_case("link_filters")
+        {
+            setter.property = "link_filters".to_string();
+            setter.value = normalize_setter_link_filters(self, &setter).await?;
+        }
         // The collection-view properties name fields of the doctype, so an
         // unknown field or a wrong fieldtype must be refused at the write
         // boundary: `apply` would otherwise store a setter no renderer can
@@ -666,6 +675,59 @@ impl CustomizationStore {
 
         Ok(effective)
     }
+}
+
+/// Canonicalize a `link_filters` setter against the field it targets.
+///
+/// The operator and the structure are always checked; the fieldnames are
+/// checked against the `Link`'s target when the registry knows it. A setter on a
+/// field the `DocType` does not declare — or on a non-`Link` field — is refused
+/// here instead of being stored as a row `apply` would silently ignore.
+#[allow(clippy::result_large_err)] // the crate-wide error taxonomy
+async fn normalize_setter_link_filters(
+    store: &CustomizationStore,
+    setter: &PropertySetter,
+) -> Result<String> {
+    if setter.value.trim().is_empty() {
+        // Clearing the box is "no filter", whatever the field's type: the
+        // `Custom Field` form submits an empty `link_filters` for every field
+        // type, and only a non-empty expression has to be a Link's.
+        return Ok("[]".to_string());
+    }
+    let fieldname = setter.fieldname.as_deref().unwrap_or_default();
+    let Some(base) = crate::get_doctype(&setter.doctype) else {
+        // No registry (a bare store in a test, or a declaration that has not
+        // landed yet): validate the expression, not the field names.
+        return crate::registry::normalize_link_filters(&setter.value, None);
+    };
+    let effective = store.apply(&base).await?;
+    let Some(field) = effective
+        .fields
+        .iter()
+        .find(|field| field.fieldname == fieldname)
+    else {
+        return Err(Error::Validation(ValidationError::Invalid(format!(
+            "`link_filters` targets `{fieldname}`, which `{}` does not declare",
+            setter.doctype
+        ))));
+    };
+    if !matches!(field.fieldtype.trim(), "Link" | "Dynamic Link") {
+        return Err(Error::Validation(ValidationError::Invalid(format!(
+            "`link_filters` applies to a Link field, and `{fieldname}` is a `{}`",
+            field.fieldtype
+        ))));
+    }
+    let target = if field.fieldtype.trim() == "Link" {
+        field
+            .options
+            .as_deref()
+            .map(str::trim)
+            .filter(|options| !options.is_empty())
+            .and_then(crate::get_doctype)
+    } else {
+        None
+    };
+    crate::registry::normalize_link_filters(&setter.value, target.as_deref())
 }
 
 fn row_to_custom_field(row: &Row) -> CustomField {

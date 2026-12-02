@@ -485,3 +485,56 @@ fn app_doctypes_are_validated_before_registration() {
         .validate_app_doctype("crm", &valid)
         .expect("a clean declaration is accepted");
 }
+
+/// A declared `Link` may narrow its picker, but only with the list-filter
+/// grammar and only over fields the target stores.
+#[test]
+fn link_filters_are_validated_with_the_target_metadata() {
+    const TARGET: &str = "LinkFilterValidateTarget";
+    crate::register_doctype(DoctypeMeta {
+        name: TARGET.to_string(),
+        module: "Test".to_string(),
+        fields: vec![
+            FieldMeta::data("status"),
+            FieldMeta::section_break("layout"),
+        ],
+        ..Default::default()
+    });
+
+    let link = |filters: &str| {
+        let mut meta = named("LinkFilterValidateSource", "crm");
+        meta.fields = vec![
+            FieldMeta::data("title"),
+            FieldMeta::link("target", TARGET).link_filters(filters),
+        ];
+        meta
+    };
+
+    let registry = SchemaRegistry::new();
+    registry
+        .validate_app_doctype("crm", &link(r#"[["status","equals","Open"]]"#))
+        .expect("a filter over a target column is accepted");
+
+    for invalid in [
+        r#"[["status","=","Open"]]"#,
+        r#"[["status","regex","Open"]]"#,
+        r#"[["missing","equals","Open"]]"#,
+        r#"[["layout","equals","x"]]"#,
+        "not json",
+    ] {
+        assert!(
+            registry
+                .validate_app_doctype("crm", &link(invalid))
+                .is_err(),
+            "{invalid} should be refused"
+        );
+    }
+
+    let mut non_link = named("LinkFilterValidateOther", "crm");
+    non_link.fields =
+        vec![FieldMeta::data("title").link_filters(r#"[["status","equals","Open"]]"#)];
+    assert!(
+        registry.validate_app_doctype("crm", &non_link).is_err(),
+        "link_filters on a non-Link field is refused"
+    );
+}

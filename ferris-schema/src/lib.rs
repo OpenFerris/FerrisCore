@@ -61,7 +61,7 @@ pub use migration::MigrationRunner;
 pub use registry::{
     DoctypeMeta, FieldMeta, IndexMeta, PermissionRule, SchemaRegistry, TAGS_FIELD,
     add_standard_fields, doc_actions, doc_links, dyn_meta, dyn_meta_json, effective_meta,
-    get_doctype, list_doctypes, list_doctypes_metas, permission_types, register_doctype,
-    standard_fields, tags_field, try_register_app_doctype, unregister_doctype,
-    validate_app_doctype,
+    get_doctype, list_doctypes, list_doctypes_metas, normalize_link_filters, permission_types,
+    register_doctype, standard_fields, tags_field, try_register_app_doctype, unregister_doctype,
+    validate_app_doctype, validate_link_filters,
 };

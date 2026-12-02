@@ -107,6 +107,20 @@ impl DocStore {
         if let Some(filters) = &params.filters {
             query.filters = filters.clone();
         }
+        if let Some(raw) = params.link_filters.as_deref() {
+            // The picker sends the filter the field declares; the target
+            // `DocType` is the one in the path, so validating against its
+            // metadata is what keeps a filter from naming another table's
+            // column. An unknown `DocType` is the engine's error, not a
+            // silently unfiltered page, so it cannot reach here as a filter.
+            let Some(meta) = meta.as_ref() else {
+                return Err(ferris_core::Error::Schema(
+                    ferris_core::SchemaError::DocTypeNotFound(doctype.to_string()),
+                ));
+            };
+            let canonical = ferris_schema::normalize_link_filters(raw, Some(meta))?;
+            query.filter_ops = parse_list_filters(&canonical);
+        }
 
         // The engine now filters by `Permission::Read` against the caller's
         // identity and reports `total` over what survived, so this route no

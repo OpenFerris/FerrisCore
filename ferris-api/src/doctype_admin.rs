@@ -114,6 +114,7 @@ fn validate(meta: &DoctypeMeta, pool: &Db) -> Result<()> {
         }
         // Layout/virtual types return `None`; an unknown fieldtype is an error.
         ferris_schema::doctype_columns::field_column(field, pool.dialect())?;
+        validate_field_link_filters(meta, field)?;
     }
 
     if meta.is_child_table {
@@ -127,6 +128,38 @@ fn validate(meta: &DoctypeMeta, pool: &Db) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Validate a `Link` field's `link_filters` against the declaration being
+/// created and, when it is already registered, the target `DocType`.
+fn validate_field_link_filters(meta: &DoctypeMeta, field: &ferris_schema::FieldMeta) -> Result<()> {
+    let Some(raw) = field.link_filters.as_deref() else {
+        return Ok(());
+    };
+    if raw.trim().is_empty() {
+        return Ok(());
+    }
+    if !matches!(field.fieldtype.trim(), "Link" | "Dynamic Link") {
+        return Err(Error::Validation(ValidationError::Invalid(format!(
+            "field `{}` declares link_filters but is a `{}` field, not a Link",
+            field.fieldname, field.fieldtype
+        ))));
+    }
+    let options = field
+        .options
+        .as_deref()
+        .map(str::trim)
+        .filter(|options| !options.is_empty());
+    let registered;
+    let target: Option<&DoctypeMeta> = if field.fieldtype.trim() != "Link" {
+        None
+    } else if options == Some(meta.name.as_str()) {
+        Some(meta)
+    } else {
+        registered = options.and_then(ferris_schema::get_doctype);
+        registered.as_deref()
+    };
+    ferris_schema::validate_link_filters(raw, target)
 }
 
 /// Create a runtime `DocType`, materialize its table and register it.

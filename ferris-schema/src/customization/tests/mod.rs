@@ -203,6 +203,68 @@ async fn test_persistence_roundtrip() {
     assert_eq!(setters[1].property, "label");
 }
 
+/// A `link_filters` setter is validated at write time and lands on the field
+/// the Desk reads back: the operator must be one the engine knows, the field
+/// must be a `Link`, and the fields it names must exist on the target.
+#[tokio::test]
+async fn link_filters_are_validated_against_the_link_target() {
+    const TARGET: &str = "SetterLinkFilterTarget";
+    const SOURCE: &str = "SetterLinkFilterSource";
+    crate::register_doctype(DoctypeMeta {
+        name: TARGET.to_string(),
+        module: "Test".to_string(),
+        fields: vec![FieldMeta::data("status")],
+        ..Default::default()
+    });
+    crate::register_doctype(DoctypeMeta {
+        name: SOURCE.to_string(),
+        module: "Test".to_string(),
+        fields: vec![FieldMeta::data("title"), FieldMeta::link("target", TARGET)],
+        ..Default::default()
+    });
+    let base = crate::get_doctype(SOURCE).expect("the source registered");
+
+    let store = CustomizationStore::new();
+    let setter = |value: &str| PropertySetter {
+        doctype: SOURCE.to_string(),
+        fieldname: Some("target".to_string()),
+        property: "link_filters".to_string(),
+        value: value.to_string(),
+    };
+
+    for invalid in [
+        r#"[["status","=","Open"]]"#,
+        r#"[["missing","equals","Open"]]"#,
+        "not json",
+    ] {
+        assert!(
+            store.set_property(setter(invalid)).await.is_err(),
+            "{invalid} should be refused"
+        );
+    }
+    let mut wrong_field = setter(r#"[["status","equals","Open"]]"#);
+    wrong_field.fieldname = Some("title".to_string());
+    assert!(
+        store.set_property(wrong_field).await.is_err(),
+        "a non-Link field cannot carry link_filters"
+    );
+
+    store
+        .set_property(setter(r#"[["status","equals","Open"]]"#))
+        .await
+        .expect("a filter over a target column is accepted");
+    let effective = store.apply(&base).await.unwrap();
+    let field = effective
+        .fields
+        .iter()
+        .find(|field| field.fieldname == "target")
+        .expect("the field survives the merge");
+    assert_eq!(
+        field.link_filters.as_deref(),
+        Some(r#"[["status","equals","Open",false]]"#)
+    );
+}
+
 /// Removing customizations is what makes "customize at runtime" reversible:
 /// a deleted custom field stops appearing in the effective metadata, and a
 /// deleted property setter stops overriding the registry default.

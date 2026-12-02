@@ -9,6 +9,11 @@ pub struct DynField {
     pub label: Option<String>,
     pub fieldtype: String,
     pub options: Option<String>,
+    /// Narrowing for a `Link` picker: the `[field, operator, value, or?]` rows
+    /// the server applies to the target `DocType`. `None` means the picker
+    /// offers every document the caller may read.
+    #[serde(default)]
+    pub link_filters: Option<String>,
     pub reqd: bool,
     pub read_only: bool,
     pub hidden: bool,

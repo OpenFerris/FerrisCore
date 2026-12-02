@@ -40,6 +40,15 @@ pub fn custom_field_meta() -> DoctypeMeta {
         .field(FieldMeta::data("fieldname").label("Fieldname"))
         .field(FieldMeta::data("fieldtype").label("Field Type"))
         .field(FieldMeta::text("options").label("Options"))
+        .field(
+            FieldMeta::small_text("link_filters")
+                .label("Link Filters")
+                .description(
+                    "Filters applied when this Link field searches: a JSON array of \
+                     [field, operator, value] rows, e.g. [[\"status\",\"equals\",\"Open\"]]. \
+                     Link fields only.",
+                ),
+        )
         .field(FieldMeta::text("default").label("Default"))
         .field(FieldMeta::data("insert_after").label("Insert After"))
         .field(FieldMeta::check("reqd").label("Mandatory"))

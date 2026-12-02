@@ -2,7 +2,7 @@
 
 use super::reserved::{RESERVED_DOCTYPES, normalize_doctype_name};
 use super::store::{Origin, REGISTRY, SchemaRegistry};
-use super::types::DoctypeMeta;
+use super::types::{DoctypeMeta, FieldMeta};
 
 /// Validate the app identity used in the origin and module fields.
 fn validate_app_identity(app: &str) -> ferris_core::Result<()> {
@@ -177,8 +177,53 @@ fn validate_fields(meta: &DoctypeMeta) -> ferris_core::Result<()> {
                 )),
             ));
         }
+        validate_field_link_filters(meta, field)?;
     }
     Ok(())
+}
+
+/// Validate a `Link` field's `link_filters`.
+///
+/// The target's fields can only be checked when the target is known: a
+/// `Dynamic Link` resolves its target at runtime, and a bundle may declare the
+/// target after the source. In that case the structure is checked here and the
+/// API validates the fieldnames again against the `DocType` it is asked for.
+fn validate_field_link_filters(meta: &DoctypeMeta, field: &FieldMeta) -> ferris_core::Result<()> {
+    let Some(raw) = field.link_filters.as_deref() else {
+        return Ok(());
+    };
+    if raw.trim().is_empty() {
+        return Ok(());
+    }
+    if !matches!(field.fieldtype.trim(), "Link" | "Dynamic Link") {
+        return Err(ferris_core::Error::Validation(
+            ferris_core::ValidationError::Invalid(format!(
+                "DocType `{}` field `{}` declares link_filters but is a `{}` field, not a Link",
+                meta.name, field.fieldname, field.fieldtype
+            )),
+        ));
+    }
+    let options = field
+        .options
+        .as_deref()
+        .map(str::trim)
+        .filter(|options| !options.is_empty());
+    let registered;
+    let target: Option<&DoctypeMeta> = if field.fieldtype.trim() != "Link" {
+        // A `Dynamic Link` resolves its target at runtime.
+        None
+    } else if options == Some(meta.name.as_str()) {
+        Some(meta)
+    } else {
+        registered = options.and_then(super::store::get_doctype);
+        registered.as_deref()
+    };
+    crate::registry::validate_link_filters(raw, target).map_err(|error| {
+        ferris_core::Error::Validation(ferris_core::ValidationError::Invalid(format!(
+            "DocType `{}` field `{}`: {error}",
+            meta.name, field.fieldname
+        )))
+    })
 }
 
 /// Validate an app-declared DocType against the live registry without

@@ -4,6 +4,7 @@
 "components.doc_picker.clear" = "Limpiar"
 "components.doc_picker.empty" = "Sin resultados"
 "components.doc_picker.empty_free_text" = "Sin resultados. Pulsa Enter para añadirlo."
+"components.doc_picker.error" = "La búsqueda falló: {message}"
 "components.doc_picker.remove" = "Quitar {name}"
 "components.doc_picker.search_in" = "Buscar en {doctype}…"
 "components.doc_picker.type" = "Escribir…"

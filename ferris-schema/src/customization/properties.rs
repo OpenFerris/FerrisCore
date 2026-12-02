@@ -66,6 +66,16 @@ pub(super) fn apply_field_property(field: &mut FieldMeta, property: &str, value:
             }
         }
         "options" => field.options = Some(value.to_string()),
+        // A `Link` picker's narrowing, in the list-filter grammar. An invalid
+        // stored row is dropped instead of applied: the write path refuses it,
+        // so this only covers a row edited straight in the database, and a
+        // filter the engine cannot parse must not reach the Desk as if it were
+        // in force.
+        "link_filters" => {
+            field.link_filters = crate::registry::normalize_link_filters(value, None)
+                .ok()
+                .filter(|canonical| canonical != "[]");
+        }
         "default" => field.default = Some(value.to_string()),
         "description" => field.description = Some(value.to_string()),
         "placeholder" => field.placeholder = Some(value.to_string()),

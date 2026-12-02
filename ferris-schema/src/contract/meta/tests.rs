@@ -309,6 +309,7 @@ fn every_field_property_reaches_the_wire_mirror() {
             label: Some("Amount".into()),
             fieldtype: "Currency".into(),
             options: Some("EUR".into()),
+            link_filters: Some(r#"[["status","equals","Open"]]"#.into()),
             default: Some("0".into()),
             reqd: true,
             read_only: true,
@@ -363,6 +364,10 @@ fn every_field_property_reaches_the_wire_mirror() {
     assert_eq!(field.fieldname, "amount");
     assert_eq!(field.fieldtype, "Currency");
     assert_eq!(field.options.as_deref(), Some("EUR"));
+    assert_eq!(
+        field.link_filters.as_deref(),
+        Some(r#"[["status","equals","Open"]]"#)
+    );
     assert!(field.unique);
     assert!(field.r#virtual);
     assert!(field.mask);
