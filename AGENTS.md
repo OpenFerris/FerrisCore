@@ -226,6 +226,25 @@ Notes:
 
 ## 5. Repository hygiene and branches
 
+### Greenfield: no legacy
+
+Ferris is `0.x` (dev). There is no supported previous contract to preserve, so
+do not carry compatibility code.
+
+- Rename, move, split or delete freely. No aliases, `deprecated` wrappers,
+  duplicate fields, `serde` fallbacks for old shapes, migration shims or
+  "keep the old name" comments.
+- A breaking change updates every caller, fixture, doc and test in the same
+  change. Delete the old path; do not leave it commented out or behind a flag.
+- Storage migrations exist to protect user data, never to keep an old API
+  alive. If the shape is wrong, change the shape and migrate the data.
+- The WIT, the CLI, the HTTP API and the JSON on disk are dev contracts. Bump
+  the version when the release policy requires it; do not add compatibility
+  code for 0.x.
+- When you touch legacy code, remove it and say so in the commit, instead of
+  adding a second path.
+
+
 - Branch layout (same in all three repositories):
 
 | Branch | Role |
@@ -318,4 +337,6 @@ container and their result, and anything left unverified or knowingly skipped.
       and its CI checks out this branch.
 - [ ] `git diff` reread; no `cargo clean`, no host artifacts, no `target/` noise.
 - [ ] If context was compacted: the summary keeps the task, the no-re-exploration
+- [ ] No legacy shim, alias or "keep the old name" field: what the change
+      replaces was deleted.
       context, the explicit rules and the next step.
