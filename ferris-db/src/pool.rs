@@ -10,6 +10,30 @@ use crate::dialect::Dialect;
 use crate::exec::{Db, open_pool};
 use ferris_core::{DatabaseConfig, DatabaseType, Error, Result};
 
+/// The single-writer ceiling of a SQLite pool.
+///
+/// SQLite serializes writers at the file level: a second connection that wants
+/// to write while the first holds the lock waits on `busy_timeout`, and that
+/// wait is what shows up as "database is locked" in the API while a worker or
+/// the scheduler is writing. One connection per process removes the race; the
+/// worker and the scheduler share the server's pool, so they queue behind the
+/// same session. PostgreSQL and MySQL keep their configured size.
+pub const SQLITE_SINGLE_WRITER_CONNECTIONS: u32 = 1;
+
+/// The number of connections a pool may actually open for `config`.
+///
+/// This is the value the driver applies, which is not always the configured
+/// `max_connections`: SQLite is capped at
+/// [`SQLITE_SINGLE_WRITER_CONNECTIONS`]. Callers that report the effective
+/// limit (notably `ferris doctor`) must use this rather than the raw config.
+#[must_use]
+pub fn effective_max_connections(config: &DatabaseConfig) -> u32 {
+    match config.r#type {
+        DatabaseType::SQLite => config.max_connections.min(SQLITE_SINGLE_WRITER_CONNECTIONS),
+        DatabaseType::Postgres | DatabaseType::MySQL => config.max_connections,
+    }
+}
+
 /// Create a pool from `config`, ready to use.
 pub async fn create_pool(config: &DatabaseConfig) -> Result<Db> {
     let db = Db::connect(config).await?;

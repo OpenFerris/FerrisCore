@@ -22,7 +22,7 @@ use rust_decimal::Decimal;
 use std::str::FromStr;
 
 use super::types::{
-    ApplyCounters, ApplyReport, CLIENT_SCRIPT_DOCTYPE, MetadataBundle, MetadataError,
+    ApplyCounters, ApplyReport, CLIENT_SCRIPT_DOCTYPE, FixtureMode, MetadataBundle, MetadataError,
     MetadataErrorKind, MetadataRecord, PRINT_FORMAT_DOCTYPE, REPORT_DOCTYPE, SERVER_SCRIPT_DOCTYPE,
     SYSTEM_FIELDS,
 };
@@ -241,6 +241,7 @@ async fn apply_fixtures(
             &context,
             &fixture.path,
             &fixture.name,
+            fixture.mode,
             &fixture.value,
             report,
         )
@@ -267,6 +268,7 @@ async fn apply_records(
             &context,
             &record.path,
             &record.name,
+            FixtureMode::Upsert,
             &record.value,
             report,
         )
@@ -314,13 +316,18 @@ fn engine_context<'a>(
     context
 }
 
-/// Write one row: create it when the name is absent, rewrite it when the file
-/// disagrees with what is stored, leave it alone when they already agree.
+/// Write one row according to `mode`.
+///
+/// `create` inserts a missing row and leaves an existing one untouched, which
+/// is what keeps a re-applied bundle from overwriting live data. `upsert` also
+/// rewrites the row when the file disagrees with what is stored. In both modes
+/// an identical row is reported as skipped.
 async fn upsert(
     engine: &DocumentEngine,
     context: &EngineContext<'_>,
     path: &Path,
     name: &str,
+    mode: FixtureMode,
     value: &Value,
     report: &mut ApplyCounters,
 ) -> Result<(), MetadataError> {
@@ -345,6 +352,10 @@ async fn upsert(
     };
     match existing {
         Some(document) if covers(&document, &body) => report.skipped += 1,
+        Some(_) if mode == FixtureMode::Create => {
+            // The file is a seed, not an editor: an existing row wins.
+            report.skipped += 1;
+        }
         Some(_) => {
             engine
                 .update(context, name, body)

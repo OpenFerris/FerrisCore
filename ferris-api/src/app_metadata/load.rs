@@ -12,9 +12,9 @@ use ferris_schema::DoctypeMeta;
 
 use super::types::{
     CLIENT_SCRIPT_DOCTYPE, CLIENT_SCRIPTS_DIR, DOCTYPES_DIR, DoctypeFile, FIXTURES_DIR,
-    FixtureRecord, HOOKS_FILE, HooksFile, MetadataBundle, MetadataError, MetadataErrorKind,
-    MetadataRecord, PRINT_FORMAT_DOCTYPE, PRINT_FORMATS_DIR, REPORT_DOCTYPE, REPORTS_DIR,
-    SERVER_SCRIPT_DOCTYPE, SERVER_SCRIPTS_DIR, SYSTEM_FIELDS, file_label,
+    FixtureMode, FixtureRecord, HOOKS_FILE, HooksFile, MetadataBundle, MetadataError,
+    MetadataErrorKind, MetadataRecord, PRINT_FORMAT_DOCTYPE, PRINT_FORMATS_DIR, REPORT_DOCTYPE,
+    REPORTS_DIR, SERVER_SCRIPT_DOCTYPE, SERVER_SCRIPTS_DIR, SYSTEM_FIELDS, file_label,
 };
 
 /// Read every metadata file of the world at `dir`.
@@ -204,16 +204,24 @@ fn load_fixtures(dir: &Path) -> Result<Vec<FixtureRecord>, MetadataError> {
         let value = read_json(&path)?;
         match value {
             // Flat form: an array of rows, each carrying its own `doctype`.
+            // There is no file-level wrapper, so the safe default applies:
+            // existing rows are never overwritten.
             serde_json::Value::Array(records) => {
                 for record in records {
                     let mut object = object_of(record, &path)?;
                     let doctype = required_string(&object, "doctype", &path)?;
-                    fixtures.push(fixture_record(&path, &doctype, &mut object)?);
+                    fixtures.push(fixture_record(
+                        &path,
+                        &doctype,
+                        FixtureMode::Create,
+                        &mut object,
+                    )?);
                 }
             }
-            // Grouped form: `{ "doctype": "...", "records": [ ... ] }`.
+            // Grouped form: `{ "doctype": "...", "mode": "...", "records": [...] }`.
             serde_json::Value::Object(mut object) => {
                 let doctype = required_string(&object, "doctype", &path)?;
+                let mode = fixture_mode(object.remove("mode"), &path)?;
                 let records = object.remove("records").ok_or_else(|| {
                     MetadataError::new(
                         &path,
@@ -230,7 +238,7 @@ fn load_fixtures(dir: &Path) -> Result<Vec<FixtureRecord>, MetadataError> {
                 };
                 for record in records {
                     let mut object = object_of(record, &path)?;
-                    fixtures.push(fixture_record(&path, &doctype, &mut object)?);
+                    fixtures.push(fixture_record(&path, &doctype, mode, &mut object)?);
                 }
             }
             _ => {
@@ -245,11 +253,33 @@ fn load_fixtures(dir: &Path) -> Result<Vec<FixtureRecord>, MetadataError> {
     Ok(fixtures)
 }
 
+/// Read the optional file-level `mode`.
+///
+/// Absent means [`FixtureMode::Create`]. An unknown spelling is an error that
+/// names the file, never a silent fallback to a mode that could overwrite live
+/// rows.
+fn fixture_mode(
+    value: Option<serde_json::Value>,
+    path: &Path,
+) -> Result<FixtureMode, MetadataError> {
+    let Some(value) = value else {
+        return Ok(FixtureMode::Create);
+    };
+    serde_json::from_value::<FixtureMode>(value.clone()).map_err(|_| {
+        MetadataError::new(
+            path,
+            MetadataErrorKind::InvalidFormat,
+            format!("`mode` must be \"create\" or \"upsert\", not {value}"),
+        )
+    })
+}
+
 /// Turn one fixture object into a record, removing the wrapper and the system
 /// fields the engine owns.
 fn fixture_record(
     path: &Path,
     doctype: &str,
+    mode: FixtureMode,
     object: &mut serde_json::Map<String, serde_json::Value>,
 ) -> Result<FixtureRecord, MetadataError> {
     let name = required_string(object, "name", path).map_err(|mut error| {
@@ -262,6 +292,7 @@ fn fixture_record(
         path: path.to_path_buf(),
         doctype: doctype.to_string(),
         name,
+        mode,
         value: Value::from_json(serde_json::Value::Object(std::mem::take(object))),
     })
 }
