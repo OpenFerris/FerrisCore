@@ -229,6 +229,7 @@ impl SiteConfig {
             connect_timeout_secs: 10,
             idle_timeout_secs: 300,
             max_lifetime_secs: 1800,
+            slow_query_ms: 500,
             ssl_mode: parse_ssl_mode(&effective.db_ssl_mode)?,
             schema: None,
         };
@@ -436,6 +437,7 @@ fn default_database(site: &str) -> DatabaseConfig {
         connect_timeout_secs: 10,
         idle_timeout_secs: 300,
         max_lifetime_secs: 1800,
+        slow_query_ms: 500,
         ssl_mode: SslMode::Prefer,
         schema: None,
     }

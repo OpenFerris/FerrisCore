@@ -31,6 +31,7 @@ fn config() -> Option<DatabaseConfig> {
         connect_timeout_secs: 10,
         idle_timeout_secs: 30,
         max_lifetime_secs: 300,
+        slow_query_ms: 500,
         ssl_mode: SslMode::Disable,
         schema: None,
     })

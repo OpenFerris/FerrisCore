@@ -16,6 +16,7 @@ fn connection_url_percent_encodes_credentials() {
         connect_timeout_secs: 5,
         idle_timeout_secs: 300,
         max_lifetime_secs: 1800,
+        slow_query_ms: 500,
         ssl_mode: SslMode::Prefer,
         schema: None,
     };
@@ -41,6 +42,7 @@ fn connection_url_keeps_simple_credentials_as_is() {
         connect_timeout_secs: 5,
         idle_timeout_secs: 300,
         max_lifetime_secs: 1800,
+        slow_query_ms: 500,
         ssl_mode: SslMode::Prefer,
         schema: None,
     };
@@ -64,6 +66,7 @@ fn sqlite_memory_uses_sqlx_special_form() {
         connect_timeout_secs: 5,
         idle_timeout_secs: 300,
         max_lifetime_secs: 1800,
+        slow_query_ms: 500,
         ssl_mode: SslMode::Disable,
         schema: None,
     };
@@ -84,6 +87,7 @@ fn debug_output_redacts_secrets_but_serialization_keeps_them() {
         connect_timeout_secs: 5,
         idle_timeout_secs: 300,
         max_lifetime_secs: 1800,
+        slow_query_ms: 500,
         ssl_mode: SslMode::Prefer,
         schema: None,
     };
