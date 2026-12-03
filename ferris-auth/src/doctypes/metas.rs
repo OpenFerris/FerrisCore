@@ -7,8 +7,9 @@
 use ferris_schema::DoctypeMeta;
 
 use super::{
-    access_log_meta, activity_log_meta, api_key_meta, docperm_meta, has_role_meta, role_meta,
-    user_group_meta, user_invitation_meta, user_meta, user_permission_meta, user_type_meta,
+    access_log_meta, activity_log_meta, api_key_meta, audit_event_meta, docperm_meta,
+    has_role_meta, role_meta, user_group_meta, user_invitation_meta, user_meta,
+    user_permission_meta, user_type_meta,
 };
 
 /// Every DocType this crate declares, in registration order.
@@ -30,6 +31,7 @@ pub fn doctype_metas() -> Vec<DoctypeMeta> {
         // Logs
         activity_log_meta(),
         access_log_meta(),
+        audit_event_meta(),
         // Reports
     ]
 }

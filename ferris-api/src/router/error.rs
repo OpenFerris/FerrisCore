@@ -66,6 +66,10 @@ pub fn error_response(e: Error) -> Response {
         // deadline, a job timeout surfaced through an RPC) is a gateway
         // timeout, not a defect in the request: the caller may retry it.
         Error::Job(ferris_core::JobError::Timeout) => StatusCode::GATEWAY_TIMEOUT,
+        // A resource that is momentarily occupied (a plugin re-entering its own
+        // busy instance) is retryable, but not a bad gateway: the service is
+        // unavailable for this call right now.
+        Error::Job(ferris_core::JobError::Busy(_)) => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     let label = status
@@ -127,5 +131,15 @@ mod tests {
             message: "bad".into(),
         }));
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// A momentarily occupied resource is retryable: `503`, never a `500` or a
+    /// misleading `404`.
+    #[test]
+    fn a_busy_resource_is_retryable_service_unavailable() {
+        let response = error_response(Error::Job(ferris_core::JobError::Busy(
+            "plugin re-entered its own instance".into(),
+        )));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

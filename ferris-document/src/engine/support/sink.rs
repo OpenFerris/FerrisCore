@@ -1,6 +1,6 @@
 use super::super::*;
 use super::*;
-use ferris_core::hooks::HookPoint;
+use ferris_core::hooks::{HookPoint, JUST_INSERTED_KEY};
 use ferris_core::{DocumentError, Error, Result, SerializationError, Value};
 use ferris_db::{Affected, Db, Dialect, Stmt, Tx};
 use std::sync::Arc;
@@ -260,7 +260,18 @@ pub(in crate::engine) async fn run_after_insert_hooks(
     document: &mut Value,
 ) -> Result<()> {
     run_hooks(ctx, name, document, false, HookPoint::AfterInsert).await?;
-    run_hooks(ctx, name, document, false, HookPoint::OnUpdate).await?;
+    // The second point belongs to the same create. Mark it so a global observer
+    // (the document audit) records one row, not an insert plus a spurious
+    // update.
+    run_hooks_with_metadata(
+        ctx,
+        name,
+        document,
+        false,
+        HookPoint::OnUpdate,
+        &[(JUST_INSERTED_KEY, Value::Bool(true))],
+    )
+    .await?;
     Ok(())
 }
 

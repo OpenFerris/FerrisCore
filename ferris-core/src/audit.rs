@@ -48,6 +48,22 @@ pub enum AuditEvent {
         action: String,
         principal: String,
     },
+    /// A document write was committed (`Audit Event`).
+    ///
+    /// Emitted by the host's append-only document-audit hook for every
+    /// insert/update/submit/cancel/trash. `actor` is the ambient user of the
+    /// write (or the engine context's principal when the operation runs without
+    /// one); `app` is the plugin whose dispatch caused the write, empty for a
+    /// framework-originated one; `action` is the lifecycle verb (`insert`,
+    /// `update`, `submit`, `cancel`, `trash`). The hook never reads any of these
+    /// from the request body, so a caller cannot forge the trail.
+    DocumentWrite {
+        actor: String,
+        app: String,
+        doctype: String,
+        name: String,
+        action: String,
+    },
 }
 
 impl fmt::Display for AuditEvent {
@@ -71,6 +87,16 @@ impl fmt::Display for AuditEvent {
             } => write!(
                 f,
                 "app_lifecycle app={app} action={action} principal={principal}"
+            ),
+            Self::DocumentWrite {
+                actor,
+                app,
+                doctype,
+                name,
+                action,
+            } => write!(
+                f,
+                "document_write actor={actor} app={app} doctype={doctype} name={name} action={action}"
             ),
         }
     }
@@ -130,6 +156,35 @@ mod tests {
         assert_eq!(json["app"], "crm");
         assert_eq!(json["action"], "enable");
         assert_eq!(json["principal"], "Administrator");
+        let decoded: AuditEvent = serde_json::from_value(json).expect("event decodes");
+        assert_eq!(decoded, event);
+    }
+
+    /// The document trail is structured: every reader (the `Audit Event` rows,
+    /// an external log) can tell which app, document and action it describes
+    /// without parsing a sentence.
+    #[test]
+    fn a_document_write_event_renders_and_serialises_its_coordinates() {
+        let event = AuditEvent::DocumentWrite {
+            actor: "ada@example.com".into(),
+            app: "crm".into(),
+            doctype: "Equipo".into(),
+            name: "EQ-1".into(),
+            action: "update".into(),
+        };
+
+        assert_eq!(
+            event.to_string(),
+            "document_write actor=ada@example.com app=crm doctype=Equipo name=EQ-1 action=update"
+        );
+
+        let json = serde_json::to_value(&event).expect("event encodes");
+        assert_eq!(json["event"], "document_write");
+        assert_eq!(json["actor"], "ada@example.com");
+        assert_eq!(json["app"], "crm");
+        assert_eq!(json["doctype"], "Equipo");
+        assert_eq!(json["name"], "EQ-1");
+        assert_eq!(json["action"], "update");
         let decoded: AuditEvent = serde_json::from_value(json).expect("event decodes");
         assert_eq!(decoded, event);
     }

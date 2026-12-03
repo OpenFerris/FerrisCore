@@ -8,6 +8,15 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex};
 
+/// Pseudo-`DocType` that holds hooks which run for **every** `DocType`.
+///
+/// The registry normally keys on the exact name. A host-wide observer (the
+/// append-only document audit) cannot enumerate the doctypes an app registers
+/// after boot, so it registers under this key and [`HookRegistry::matching`]
+/// merges those entries into every dispatch. `*` is never a valid metadata
+/// `DocType` name, so it cannot collide with a declaration.
+pub const ALL_DOCTYPES: &str = "*";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookContext {
     pub doctype: String,
@@ -23,6 +32,14 @@ pub struct HookContext {
 /// unrelated global hooks (audit, indexing) still run. Set by
 /// `docstore::write-no-events`; see [`HookContext::suppress_events`].
 pub const SUPPRESS_EVENTS_KEY: &str = "ferris.suppress-events";
+
+/// `HookContext.metadata` key that marks the `OnUpdate` emitted right after an
+/// insert as part of that same create, not as a separate save.
+///
+/// The engine's after-insert sequence is `AfterInsert` → `OnUpdate`; a global
+/// observer that records both (the document audit) would otherwise store two
+/// rows for one create. The key carries `true` only for that second point.
+pub const JUST_INSERTED_KEY: &str = "ferris.just-inserted";
 
 impl HookContext {
     pub fn new(doctype: String, docname: String, user: String) -> Self {
@@ -254,6 +271,11 @@ impl HookRegistry {
 
     /// Clone the implementations matching `doctype`/`point` (conditions
     /// evaluated), ordered by descending priority.
+    ///
+    /// Entries registered under [`ALL_DOCTYPES`] are merged into every
+    /// dispatch. The sort is stable, so ties keep registration order: the
+    /// wildcard observer stays where it was registered relative to an equally
+    /// ranked per-doctype hook.
     fn matching(
         &self,
         doctype: &str,
@@ -261,14 +283,18 @@ impl HookRegistry {
         ctx: &HookContext,
         doc: &dyn DocumentHook,
     ) -> Vec<HookImpl> {
-        let Some(hooks) = self.hooks.get(doctype) else {
-            return Vec::new();
-        };
-        let mut filtered: Vec<&HookEntry> = hooks
-            .iter()
-            .filter(|h| h.point == point)
-            .filter(|h| h.condition.as_ref().map_or(true, |c| c(ctx, doc)))
-            .collect();
+        let mut filtered: Vec<&HookEntry> = Vec::new();
+        for key in [doctype, ALL_DOCTYPES] {
+            let Some(hooks) = self.hooks.get(key) else {
+                continue;
+            };
+            filtered.extend(
+                hooks
+                    .iter()
+                    .filter(|h| h.point == point)
+                    .filter(|h| h.condition.as_ref().map_or(true, |c| c(ctx, doc))),
+            );
+        }
         filtered.sort_by_key(|h| std::cmp::Reverse(h.priority));
         filtered
             .into_iter()
@@ -356,6 +382,30 @@ impl HookRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .register_tagged(tag, doctype, point, function, priority, condition);
+    }
+
+    /// Replace a hook that runs for **every** `DocType`.
+    ///
+    /// The entry is stored under [`ALL_DOCTYPES`] and merged into every
+    /// dispatch, including doctypes an app registers after boot. A host-wide
+    /// observer (the append-only document audit) uses this instead of
+    /// enumerating the registry, which would miss a later `DocType` and whose
+    /// copy would become stale on unload.
+    pub fn replace_global_all(
+        tag: &str,
+        point: HookPoint,
+        function: HookFn,
+        priority: i32,
+        condition: Option<Box<HookCondition>>,
+    ) {
+        Self::replace_global(
+            tag,
+            ALL_DOCTYPES.to_string(),
+            point,
+            function,
+            priority,
+            condition,
+        );
     }
 
     /// Replace the [`Hook`] object `tag` holds for this `doctype`/`point`.

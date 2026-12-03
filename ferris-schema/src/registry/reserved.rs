@@ -27,6 +27,7 @@ const RESERVED_DOCTYPE_NAMES: &[&str] = &[
     "Activity Log",
     "App Version",
     "Assignment Rule",
+    "Audit Event",
     "Auto Email Report",
     "Auto Repeat",
     "Automation Flow",
