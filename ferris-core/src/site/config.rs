@@ -213,6 +213,14 @@ impl SiteConfig {
         } else {
             effective.db_name
         };
+        // SQLite is a single-writer database: one connection is the supported
+        // shape and the driver caps it there anyway. Keeping the generated
+        // config honest means `ferris doctor` does not have to warn about a
+        // `max_connections` the runtime ignores.
+        let (max_connections, min_connections) = match r#type {
+            DatabaseType::SQLite => (1, 0),
+            DatabaseType::Postgres | DatabaseType::MySQL => (10, 2),
+        };
         let database = DatabaseConfig {
             r#type,
             host: non_empty(effective.db_host, "127.0.0.1"),
@@ -224,8 +232,8 @@ impl SiteConfig {
             name: db_name.clone(),
             user: non_empty(effective.db_user, &db_name),
             password: effective.db_password,
-            max_connections: 10,
-            min_connections: 2,
+            max_connections,
+            min_connections,
             connect_timeout_secs: 10,
             idle_timeout_secs: 300,
             max_lifetime_secs: 1800,

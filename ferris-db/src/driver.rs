@@ -313,22 +313,33 @@ pub(crate) async fn open_pool(config: &DatabaseConfig) -> Result<DbPool> {
             // per-commit fsync without risking corruption under WAL. The cache
             // and mmap sizes are per connection and SQLite otherwise keeps a
             // small 2 MiB page cache, which shows up on every list query.
+            //
+            // The busy timeout is deliberately long: a worker or the scheduler
+            // can hold the write lock for a whole batch, and the API must wait
+            // for it instead of failing with "database is locked". Thirty
+            // seconds covers a normal job; anything longer is a slow query the
+            // operator should see in the log. `wal_autocheckpoint` keeps the
+            // WAL from growing without bound between long-lived readers.
             let connect_options = SqliteConnectOptions::from_str(&url)
                 .map_err(connection_error)?
                 .create_if_missing(true)
                 .journal_mode(SqliteJournalMode::Wal)
                 .synchronous(SqliteSynchronous::Normal)
-                .busy_timeout(std::time::Duration::from_secs(5))
+                .busy_timeout(std::time::Duration::from_secs(30))
                 .foreign_keys(true)
                 .pragma("cache_size", "-16000")
                 .pragma("mmap_size", "268435456")
                 .pragma("temp_store", "MEMORY")
+                .pragma("wal_autocheckpoint", "1000")
                 .pragma("query_only", "OFF");
-            // SQLite has a single writer; more than a handful of connections
-            // only multiplies the per-connection page cache. The server's
-            // default is 20, which at 16 MiB each would be 320 MiB of cache
-            // alone. Eight is enough for concurrent readers under WAL.
-            let max_connections = config.max_connections.min(8);
+            // SQLite has a single writer, and a second connection that tries to
+            // write while the first holds the lock is exactly what produced the
+            // five-second "database is locked" stalls. A SQLite install is a
+            // single-writer install: the pool is capped at one connection, so
+            // every caller (API, worker and scheduler, which share this pool)
+            // queues behind the same session instead of racing for the file
+            // lock. PostgreSQL and MySQL keep their configured pool size.
+            let max_connections = crate::pool::effective_max_connections(config);
             let min_connections = config.min_connections.min(max_connections);
             Ok(DbPool::Sqlite(
                 options::<Sqlite>(config)

@@ -54,6 +54,31 @@ pub struct DoctypeFile {
     pub meta: DoctypeMeta,
 }
 
+/// How a fixture file writes the rows it declares.
+///
+/// `create` is the default and the safe one: a row that already exists is left
+/// untouched, so a re-applied bundle never overwrites live data. `upsert` is
+/// the explicit opt-in for reference data that must follow the file (currencies,
+/// units, statuses); it rewrites an existing row when the declaration differs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FixtureMode {
+    /// Insert a missing row; leave an existing one alone.
+    #[default]
+    Create,
+    /// Insert a missing row; update an existing one when the file differs.
+    Upsert,
+}
+
+impl fmt::Display for FixtureMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Create => "create",
+            Self::Upsert => "upsert",
+        })
+    }
+}
+
 /// One fixture row from `fixtures/*.json`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FixtureRecord {
@@ -63,6 +88,8 @@ pub struct FixtureRecord {
     pub doctype: String,
     /// The row name used for the upsert.
     pub name: String,
+    /// What to do when the row already exists.
+    pub mode: FixtureMode,
     /// The document body, without the wrapper `doctype` or system fields.
     pub value: Value,
 }

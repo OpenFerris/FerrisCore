@@ -9,9 +9,10 @@
 //! * [`validate`] checks the whole bundle against the contract and the live
 //!   schema registry, returning **every** problem with the file that carries
 //!   it;
-//! * [`apply`] registers the `DocType`s, creates their tables and upserts
+//! * [`apply`] registers the `DocType`s, creates their tables and writes
 //!   fixtures and framework metadata rows, in the fixed order the contract
-//!   requires.
+//!   requires. Fixtures default to `create` and only touch existing rows when
+//!   the file opts into `upsert`.
 //!
 //! The files are the source of truth and re-applying is idempotent. Removing a
 //! file never deletes a `DocType` or a row; explicit pruning is the host/CLI's
@@ -41,8 +42,9 @@ pub use apply::apply;
 pub use load::load;
 pub use types::{
     ApplyCounters, ApplyReport, CLIENT_SCRIPT_DOCTYPE, CLIENT_SCRIPTS_DIR, DOCTYPES_DIR, DocEvents,
-    DoctypeFile, FIXTURES_DIR, FixtureRecord, HOOKS_FILE, HooksFile, MetadataBundle, MetadataError,
-    MetadataErrorKind, MetadataRecord, PRINT_FORMAT_DOCTYPE, PRINT_FORMATS_DIR, PatchHooks,
-    REPORT_DOCTYPE, REPORTS_DIR, SERVER_SCRIPT_DOCTYPE, SERVER_SCRIPTS_DIR, SchedulerHooks,
+    DoctypeFile, FIXTURES_DIR, FixtureMode, FixtureRecord, HOOKS_FILE, HooksFile, MetadataBundle,
+    MetadataError, MetadataErrorKind, MetadataRecord, PRINT_FORMAT_DOCTYPE, PRINT_FORMATS_DIR,
+    PatchHooks, REPORT_DOCTYPE, REPORTS_DIR, SERVER_SCRIPT_DOCTYPE, SERVER_SCRIPTS_DIR,
+    SchedulerHooks,
 };
 pub use validate::{parse_hook_point, validate};
