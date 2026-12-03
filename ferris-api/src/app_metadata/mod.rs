@@ -20,7 +20,10 @@
 //! which is the only layer that owns those runtime registries. That layer also
 //! resolves whether an `app.module.function` handler is published and whether a
 //! `server_script:<name>` row exists: this bundle can check the shape, not the
-//! runtime catalogue.
+//! runtime catalogue. The same split applies to the `patch` table: this crate
+//! validates that each entry names a published-method shape and a known
+//! `DocType`, while the host installs it at the pre-validation point and
+//! applies the object the method returns.
 //!
 //! `customizations/` (Custom Field / Property Setter) and `locales/*.toml` are
 //! outside this bundle: `ferris migrate` already applies the former and boot
@@ -39,7 +42,7 @@ pub use load::load;
 pub use types::{
     ApplyCounters, ApplyReport, CLIENT_SCRIPT_DOCTYPE, CLIENT_SCRIPTS_DIR, DOCTYPES_DIR, DocEvents,
     DoctypeFile, FIXTURES_DIR, FixtureRecord, HOOKS_FILE, HooksFile, MetadataBundle, MetadataError,
-    MetadataErrorKind, MetadataRecord, PRINT_FORMAT_DOCTYPE, PRINT_FORMATS_DIR, REPORT_DOCTYPE,
-    REPORTS_DIR, SERVER_SCRIPT_DOCTYPE, SERVER_SCRIPTS_DIR, SchedulerHooks,
+    MetadataErrorKind, MetadataRecord, PRINT_FORMAT_DOCTYPE, PRINT_FORMATS_DIR, PatchHooks,
+    REPORT_DOCTYPE, REPORTS_DIR, SERVER_SCRIPT_DOCTYPE, SERVER_SCRIPTS_DIR, SchedulerHooks,
 };
 pub use validate::{parse_hook_point, validate};

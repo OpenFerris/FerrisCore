@@ -89,6 +89,16 @@ pub type DocEvents = BTreeMap<String, BTreeMap<String, Vec<String>>>;
 /// Scheduler handlers: cadence or cron expression -> jobs.
 pub type SchedulerHooks = BTreeMap<String, Vec<String>>;
 
+/// Field-derivation handlers: `DocType -> published methods`.
+///
+/// A patch method receives the in-flight document and returns a JSON object of
+/// `{field: value}` pairs. The host applies the pairs to the document before
+/// validation, so the generic form and `/api/resource` see the same derived
+/// values. Only published methods are accepted: a `server_script:` handler
+/// cannot derive fields in place, because the script row wires itself at its
+/// own lifecycle point.
+pub type PatchHooks = BTreeMap<String, Vec<String>>;
+
 /// The contents of `hooks.json`.
 ///
 /// Parsed and validated by this crate; registering the handlers in the runtime
@@ -100,6 +110,8 @@ pub struct HooksFile {
     pub doc_events: DocEvents,
     /// Scheduler declarations, keyed by cadence or cron expression.
     pub scheduler: SchedulerHooks,
+    /// Field-derivation handlers, keyed by `DocType` then published method.
+    pub patch: PatchHooks,
 }
 
 /// Everything a plugin world declares in files.

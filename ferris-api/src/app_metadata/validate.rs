@@ -18,7 +18,7 @@ use ferris_core::{Error, HookPoint, SchemaError, ValidationError};
 
 use super::types::{
     CLIENT_SCRIPT_DOCTYPE, DocEvents, MetadataBundle, MetadataError, MetadataErrorKind,
-    PRINT_FORMAT_DOCTYPE, REPORT_DOCTYPE, SERVER_SCRIPT_DOCTYPE, SchedulerHooks,
+    PRINT_FORMAT_DOCTYPE, PatchHooks, REPORT_DOCTYPE, SERVER_SCRIPT_DOCTYPE, SchedulerHooks,
 };
 
 /// Validate `bundle` against the contract and the live registry.
@@ -175,6 +175,7 @@ fn validate_hooks(bundle: &MetadataBundle, errors: &mut Vec<MetadataError>) {
     let path = bundle.hooks_path();
     validate_doc_events(bundle, &hooks.doc_events, &path, errors);
     validate_scheduler(&hooks.scheduler, &path, errors);
+    validate_patches(bundle, &hooks.patch, &path, errors);
 }
 
 fn validate_doc_events(
@@ -234,6 +235,35 @@ fn validate_scheduler(
                     path,
                     MetadataErrorKind::InvalidHandler,
                     format!("scheduler handler `{job}` for `{cadence}`: {message}"),
+                ));
+            }
+        }
+    }
+}
+
+fn validate_patches(
+    bundle: &MetadataBundle,
+    patches: &PatchHooks,
+    path: &std::path::Path,
+    errors: &mut Vec<MetadataError>,
+) {
+    for (doctype, handlers) in patches {
+        let doctype = doctype.trim();
+        if !known_doctype(doctype, bundle) {
+            errors.push(MetadataError::new(
+                path,
+                MetadataErrorKind::UnknownDoctype,
+                format!("`patch` names `{doctype}`, which is not a registered DocType"),
+            ));
+        }
+        for handler in handlers {
+            if !is_method_path(handler.trim()) {
+                errors.push(MetadataError::new(
+                    path,
+                    MetadataErrorKind::InvalidHandler,
+                    format!(
+                        "patch handler for `{doctype}` is `{handler}`; a patch must name a published method (`app.module.function`), never `server_script:`"
+                    ),
                 ));
             }
         }
