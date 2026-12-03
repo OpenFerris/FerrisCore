@@ -4,6 +4,8 @@ use crate::error::Result;
 use crate::value::Value;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,7 +65,15 @@ pub trait Hook: Send + Sync {
     fn priority(&self) -> i32 {
         0
     }
-    async fn execute(&self, ctx: &mut HookContext, doc: &mut dyn DocumentHook) -> Result<()>;
+    /// Run the hook. The returned future borrows the in-flight document, so an
+    /// implementation may read it, await a guest call and then write it back
+    /// with [`DocumentHook::set_field`] — the capability a [`HookFn`] cannot
+    /// offer because its future must be `'static`.
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a mut HookContext,
+        doc: &'a mut dyn DocumentHook,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 }
 
 pub trait DocumentHook: Send + Sync {
@@ -96,11 +106,19 @@ pub struct HookRegistry {
 
 type HookCondition = dyn Fn(&HookContext, &dyn DocumentHook) -> bool + Send + Sync;
 
+/// One registered implementation: the historical boxed closure or an object
+/// that needs the document after an `await`.
+#[derive(Clone)]
+enum HookImpl {
+    Function(Arc<HookFn>),
+    Object(Arc<dyn Hook>),
+}
+
 struct HookEntry {
     point: HookPoint,
     /// `Arc` so matching entries can be cloned out and awaited *without* holding
     /// the registry lock across an `await`.
-    function: Arc<HookFn>,
+    implementation: HookImpl,
     priority: i32,
     condition: Option<Arc<HookCondition>>,
     /// Owner of this entry. Re-registering the same `(tag, doctype, point)`
@@ -125,7 +143,7 @@ impl HookRegistry {
         priority: i32,
         condition: Option<Box<HookCondition>>,
     ) {
-        self.insert(None, doctype, point, function, priority, condition);
+        self.insert_function(None, doctype, point, function, priority, condition);
     }
 
     /// Register a hook owned by `tag`, dropping any entry the same `tag` already
@@ -139,7 +157,7 @@ impl HookRegistry {
         priority: i32,
         condition: Option<Box<HookCondition>>,
     ) {
-        self.insert(
+        self.insert_function(
             Some(tag.into()),
             doctype,
             point,
@@ -149,12 +167,73 @@ impl HookRegistry {
         );
     }
 
-    fn insert(
+    /// Register a [`Hook`] object, using its own [`Hook::priority`].
+    ///
+    /// Unlike [`HookFn`], the object's future borrows the in-flight document, so
+    /// it can apply changes after an `await`.
+    pub fn register_hook(
+        &mut self,
+        doctype: String,
+        point: HookPoint,
+        hook: Arc<dyn Hook>,
+        condition: Option<Box<HookCondition>>,
+    ) {
+        let priority = hook.priority();
+        self.insert_impl(
+            None,
+            doctype,
+            point,
+            HookImpl::Object(hook),
+            priority,
+            condition,
+        );
+    }
+
+    /// [`Self::register_hook`] tagged like [`Self::register_tagged`].
+    pub fn register_hook_tagged(
+        &mut self,
+        tag: &str,
+        doctype: String,
+        point: HookPoint,
+        hook: Arc<dyn Hook>,
+        condition: Option<Box<HookCondition>>,
+    ) {
+        let priority = hook.priority();
+        self.insert_impl(
+            Some(tag.into()),
+            doctype,
+            point,
+            HookImpl::Object(hook),
+            priority,
+            condition,
+        );
+    }
+
+    fn insert_function(
         &mut self,
         tag: Option<Arc<str>>,
         doctype: String,
         point: HookPoint,
         function: HookFn,
+        priority: i32,
+        condition: Option<Box<HookCondition>>,
+    ) {
+        self.insert_impl(
+            tag,
+            doctype,
+            point,
+            HookImpl::Function(Arc::new(function)),
+            priority,
+            condition,
+        );
+    }
+
+    fn insert_impl(
+        &mut self,
+        tag: Option<Arc<str>>,
+        doctype: String,
+        point: HookPoint,
+        implementation: HookImpl,
         priority: i32,
         condition: Option<Box<HookCondition>>,
     ) {
@@ -165,7 +244,7 @@ impl HookRegistry {
         }
         let entry = HookEntry {
             point,
-            function: Arc::new(function),
+            implementation,
             priority,
             condition: condition.map(Arc::from),
             tag,
@@ -173,15 +252,15 @@ impl HookRegistry {
         self.hooks.entry(doctype).or_default().push(entry);
     }
 
-    /// Clone the functions matching `doctype`/`point` (conditions evaluated),
-    /// orderered by descending priority.
+    /// Clone the implementations matching `doctype`/`point` (conditions
+    /// evaluated), ordered by descending priority.
     fn matching(
         &self,
         doctype: &str,
         point: HookPoint,
         ctx: &HookContext,
         doc: &dyn DocumentHook,
-    ) -> Vec<Arc<HookFn>> {
+    ) -> Vec<HookImpl> {
         let Some(hooks) = self.hooks.get(doctype) else {
             return Vec::new();
         };
@@ -191,7 +270,10 @@ impl HookRegistry {
             .filter(|h| h.condition.as_ref().map_or(true, |c| c(ctx, doc)))
             .collect();
         filtered.sort_by_key(|h| std::cmp::Reverse(h.priority));
-        filtered.into_iter().map(|h| h.function.clone()).collect()
+        filtered
+            .into_iter()
+            .map(|h| h.implementation.clone())
+            .collect()
     }
 
     pub async fn execute(
@@ -201,9 +283,12 @@ impl HookRegistry {
         ctx: &mut HookContext,
         doc: &mut dyn DocumentHook,
     ) -> Result<()> {
-        let functions = self.matching(doctype, point, ctx, doc);
-        for function in functions {
-            (function)(ctx, doc).await?;
+        let implementations = self.matching(doctype, point, ctx, doc);
+        for implementation in implementations {
+            match implementation {
+                HookImpl::Function(function) => (function)(ctx, doc).await?,
+                HookImpl::Object(hook) => hook.execute(ctx, doc).await?,
+            }
         }
         Ok(())
     }
@@ -218,12 +303,15 @@ impl HookRegistry {
         ctx: &mut HookContext,
         doc: &mut dyn DocumentHook,
     ) -> Result<()> {
-        let functions = {
+        let implementations = {
             let registry = Self::global().lock().unwrap_or_else(|e| e.into_inner());
             registry.matching(doctype, point, ctx, doc)
         };
-        for function in functions {
-            (function)(ctx, doc).await?;
+        for implementation in implementations {
+            match implementation {
+                HookImpl::Function(function) => (function)(ctx, doc).await?,
+                HookImpl::Object(hook) => hook.execute(ctx, doc).await?,
+            }
         }
         Ok(())
     }
@@ -268,6 +356,23 @@ impl HookRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .register_tagged(tag, doctype, point, function, priority, condition);
+    }
+
+    /// Replace the [`Hook`] object `tag` holds for this `doctype`/`point`.
+    ///
+    /// The object keeps the document borrowed across its `await`; see
+    /// [`Hook::execute`].
+    pub fn replace_hook_global(
+        tag: &str,
+        doctype: String,
+        point: HookPoint,
+        hook: Arc<dyn Hook>,
+        condition: Option<Box<HookCondition>>,
+    ) {
+        Self::global()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .register_hook_tagged(tag, doctype, point, hook, condition);
     }
 
     /// The single process-wide registry.

@@ -1,6 +1,7 @@
 use super::super::support::*;
 use super::super::*;
 use super::docstatus::after_docstatus_points;
+use super::idempotency::{self, AppCommandScope};
 use super::update::{UpdatedDocument, run_update_after_hooks};
 use ferris_core::hooks::{DocStatus, HookPoint};
 use ferris_core::{DocumentError, Error, Result, ValidationError, Value};
@@ -60,7 +61,32 @@ impl DocumentEngine {
     /// failing op itself returns. An after-hook error surfaces after the commit,
     /// the same contract as a single `create`/`update`.
     pub async fn apply(&self, ops: Vec<ApplyOp<'_>>) -> Result<Vec<Value>> {
-        if ops.is_empty() {
+        self.apply_inner(ops, None).await
+    }
+
+    /// Apply a batch idempotently, scoped to `(app, key)`.
+    ///
+    /// The command row is written in the **same transaction** as the ops, at
+    /// the end, so the ledger and the writes commit together. A replay with the
+    /// same key and payload hash returns the saved result without re-running;
+    /// the same key with a different hash is
+    /// [`DocumentError::IdempotencyConflict`]. The first caller to commit a key
+    /// wins: a concurrent second writer observes the unique conflict, rolls
+    /// back and replays the winner's result.
+    pub async fn apply_idempotent(
+        &self,
+        ops: Vec<ApplyOp<'_>>,
+        scope: AppCommandScope,
+    ) -> Result<Vec<Value>> {
+        self.apply_inner(ops, Some(scope)).await
+    }
+
+    async fn apply_inner(
+        &self,
+        ops: Vec<ApplyOp<'_>>,
+        command: Option<AppCommandScope>,
+    ) -> Result<Vec<Value>> {
+        if ops.is_empty() && command.is_none() {
             return Ok(Vec::new());
         }
         // A Virtual DocType has no shared SQL transaction: its provider owns
@@ -107,6 +133,16 @@ impl DocumentEngine {
         }
 
         let mut tx = self.db.begin().await?;
+        // A key that is already recorded never re-enters the write path: the
+        // same payload replays the committed result, a different one is a
+        // conflict. This read is inside the batch transaction, on the same
+        // connection the insert will use.
+        if let Some(scope) = command.as_ref()
+            && let Some(stored) = idempotency::load(&mut tx, scope).await?
+        {
+            tx.rollback().await.ok();
+            return idempotency::replay(scope, stored);
+        }
         let mut batch: BatchWrites<'_, '_> = BatchWrites {
             out: Vec::with_capacity(ops.len()),
             deleted: Vec::with_capacity(ops.len()),
@@ -118,6 +154,28 @@ impl DocumentEngine {
             .await;
         match result {
             Ok(()) => {
+                if let Some(scope) = command.as_ref() {
+                    let result_json = serde_json::to_string(&batch_result(&batch))?;
+                    if let Err(error) = idempotency::insert(&mut tx, scope, &result_json).await {
+                        // A concurrent caller committed the same (app, key)
+                        // between our lookup and this insert. Roll our writes
+                        // back and answer the winner's saved result.
+                        if idempotency::is_constraint_violation(&error) {
+                            tx.rollback().await.ok();
+                            let stored = idempotency::load_from_db(&self.db, scope)
+                                .await?
+                                .ok_or_else(|| {
+                                    Error::Database(ferris_core::DatabaseError::Transaction(
+                                        "an idempotency key vanished after a concurrent insert"
+                                            .to_string(),
+                                    ))
+                                })?;
+                            return idempotency::replay(scope, stored);
+                        }
+                        tx.rollback().await.ok();
+                        return Err(error);
+                    }
+                }
                 tx.commit().await?;
                 // The row is committed: the collected after-hooks and the final
                 // projection run now, once, in op order. The buffers are dropped
@@ -497,6 +555,20 @@ pub(super) enum DeferredKind {
     /// A committed lifecycle transition: the submit/cancel point sequence the
     /// single `set_docstatus` path emits after its own commit.
     Transition(DocStatus),
+}
+
+/// The documents a batch wrote, in result order, **before** the after-hooks and
+/// the virtual projection run.
+///
+/// This is what the idempotency ledger stores: a later replay returns the same
+/// rows without re-running a write or a hook. A `delete` contributes no slot,
+/// exactly like [`Self::apply`]'s return value.
+fn batch_result(batch: &BatchWrites<'_, '_>) -> Vec<Value> {
+    let mut values = vec![Value::Null; batch.out.len()];
+    for write in &batch.deferred {
+        values[write.out_index] = write.document.clone();
+    }
+    values
 }
 
 /// Deliver the collected after-hooks for every committed row, in op order.

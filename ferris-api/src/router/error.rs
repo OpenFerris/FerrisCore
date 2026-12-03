@@ -28,7 +28,9 @@ pub fn error_response(e: Error) -> Response {
         }
         Error::Document(
             ferris_core::DocumentError::AlreadyExists { .. }
-            | ferris_core::DocumentError::InvalidTransition { .. },
+            | ferris_core::DocumentError::InvalidTransition { .. }
+            | ferris_core::DocumentError::VersionConflict { .. }
+            | ferris_core::DocumentError::IdempotencyConflict { .. },
         )
         | Error::Workflow(ferris_core::WorkflowError::AlreadyExists(_))
         | Error::Tenant(ferris_core::error::TenantError::AlreadyExists(_))

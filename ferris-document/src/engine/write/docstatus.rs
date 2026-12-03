@@ -130,6 +130,9 @@ impl DocumentEngine {
         };
         self.authorize(ctx, name, authz_owner(ctx, owner_column.as_deref()), action)
             .await?;
+        // A transition is a save of the row the caller read, so a stale
+        // `modified` must be refused before the lifecycle hooks run.
+        super::check_expected_version(ctx, &ctx.doctype, name, &current)?;
 
         let mut document = set_docstatus_value(current, target);
         if let Some(state) = workflow_state {

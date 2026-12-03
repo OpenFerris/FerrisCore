@@ -287,6 +287,7 @@ pub(in crate::engine) fn effective_context<'m>(
         allow_anonymous: ctx.allow_anonymous,
         allow_explicit_name: ctx.allow_explicit_name,
         suppress_events: ctx.suppress_events,
+        expected_version: ctx.expected_version.clone(),
         reveal_password_hash: ctx.reveal_password_hash,
         reveal_secrets: ctx.reveal_secrets,
         defaults: ctx.defaults.clone(),

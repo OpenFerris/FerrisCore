@@ -8,11 +8,21 @@ use axum::{
 };
 use ferris_auth::middleware::AuthenticatedUser;
 use ferris_core::Value;
+use serde::Deserialize;
 
 use crate::store::DocStore;
 use crate::types::{ListParams, ListRequest};
 
 use super::{ApiState, error_response};
+
+/// The optional optimistic-concurrency precondition carried by the write
+/// routes. A missing value keeps the last-write-wins behaviour; a present one is
+/// the `modified` the caller read.
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct VersionQuery {
+    #[serde(default)]
+    expected_version: Option<String>,
+}
 
 pub(super) async fn list(
     State(state): State<Arc<ApiState>>,
@@ -90,9 +100,18 @@ pub(super) async fn create(
 pub(super) async fn update(
     State(state): State<Arc<ApiState>>,
     Path((doctype, name)): Path<(String, String)>,
+    Query(version): Query<VersionQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    match DocStore::update(&state.pool, &doctype, &name, body).await {
+    match DocStore::update_with_version(
+        &state.pool,
+        &doctype,
+        &name,
+        body,
+        version.expected_version.as_deref(),
+    )
+    .await
+    {
         Ok(value) => Json(value).into_response(),
         Err(e) => error_response(e),
     }
@@ -130,11 +149,19 @@ fn reject_doctype_metadata_write(action: &str) -> Response {
 pub(super) async fn remove(
     State(state): State<Arc<ApiState>>,
     Path((doctype, name)): Path<(String, String)>,
+    Query(version): Query<VersionQuery>,
 ) -> Response {
     if doctype == ferris_document::doctypes::DOCTYPE {
         return reject_doctype_metadata_write("DELETE /api/doctype/<name>");
     }
-    match DocStore::delete(&state.pool, &doctype, &name).await {
+    match DocStore::delete_with_version(
+        &state.pool,
+        &doctype,
+        &name,
+        version.expected_version.as_deref(),
+    )
+    .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => error_response(e),
     }
@@ -143,12 +170,14 @@ pub(super) async fn remove(
 pub(super) async fn submit(
     State(state): State<Arc<ApiState>>,
     Path((doctype, name)): Path<(String, String)>,
+    Query(version): Query<VersionQuery>,
 ) -> Response {
-    match DocStore::set_docstatus(
+    match DocStore::set_docstatus_with_version(
         &state.pool,
         &doctype,
         &name,
         ferris_document::DocStatus::Submitted,
+        version.expected_version.as_deref(),
     )
     .await
     {
@@ -160,12 +189,14 @@ pub(super) async fn submit(
 pub(super) async fn cancel(
     State(state): State<Arc<ApiState>>,
     Path((doctype, name)): Path<(String, String)>,
+    Query(version): Query<VersionQuery>,
 ) -> Response {
-    match DocStore::set_docstatus(
+    match DocStore::set_docstatus_with_version(
         &state.pool,
         &doctype,
         &name,
         ferris_document::DocStatus::Cancelled,
+        version.expected_version.as_deref(),
     )
     .await
     {
@@ -212,9 +243,17 @@ pub(super) async fn get_single(
 pub(super) async fn save_single(
     State(state): State<Arc<ApiState>>,
     Path(doctype): Path<String>,
+    Query(version): Query<VersionQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    match DocStore::save_single(&state.pool, &doctype, body).await {
+    match DocStore::save_single_with_version(
+        &state.pool,
+        &doctype,
+        body,
+        version.expected_version.as_deref(),
+    )
+    .await
+    {
         Ok(value) => Json(value).into_response(),
         Err(e) => error_response(e),
     }

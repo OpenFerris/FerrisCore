@@ -86,10 +86,26 @@ impl DocStore {
     /// Returns a validation error for an unknown `doctype`, the engine
     /// permission/validation error, or the storage error of the write.
     pub async fn save_single(pool: &Db, doctype: &str, data: Value) -> Result<Value> {
+        Self::save_single_with_version(pool, doctype, data, None).await
+    }
+
+    /// [`Self::save_single`] with an optional optimistic-concurrency
+    /// precondition. A Single that has never been materialised has no stored
+    /// `modified`, so the caller omits it and the create branch is unaffected.
+    pub async fn save_single_with_version(
+        pool: &Db,
+        doctype: &str,
+        data: Value,
+        expected_version: Option<&str>,
+    ) -> Result<Value> {
         validate_doctype(doctype)?;
         let meta = effective_meta(pool, doctype).await?;
+        let mut ctx = context(doctype, "", meta.as_ref());
+        if let Some(expected) = expected_version {
+            ctx = ctx.with_expected_version(expected);
+        }
         DocumentEngine::new(pool.clone())
-            .save_single(&context(doctype, "", meta.as_ref()), data)
+            .save_single(&ctx, data)
             .await
     }
 }

@@ -42,7 +42,9 @@ pub fn safe_error_message(error: &Error) -> String {
             | Error::Document(
                 DocumentError::NotFound { .. }
                     | DocumentError::AlreadyExists { .. }
-                    | DocumentError::InvalidTransition { .. },
+                    | DocumentError::InvalidTransition { .. }
+                    | DocumentError::VersionConflict { .. }
+                    | DocumentError::IdempotencyConflict { .. },
             )
             | Error::Schema(SchemaError::DocTypeNotFound(_) | SchemaError::DuplicateField { .. })
             | Error::Auth(AuthError::NotFound(_))

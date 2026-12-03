@@ -67,12 +67,12 @@ fn mark_runtime_table_ready(db: &ferris_db::Db, table: &'static str) {
 impl DocumentEngine {
     /// Ensure the runtime side tables exist, once per database (DOC7/DOC8).
     ///
-    /// Both are created lazily like a doctype table — the same contract the
+    /// All three are created lazily like a doctype table — the same contract the
     /// engine already uses — so a site that ran no side-table migration still
-    /// gets a working history and share table. The result is cached by
-    /// [`ferris_db::Db::id`], not by engine instance: the API builds one engine
-    /// per request, and a per-instance cache would put two DDL statements on
-    /// every read.
+    /// gets a working history, share table and idempotency ledger. The result is
+    /// cached by [`ferris_db::Db::id`], not by engine instance: the API builds
+    /// one engine per request, and a per-instance cache would put a DDL
+    /// statement on every read.
     pub(super) async fn ensure_runtime_tables(&self) -> Result<()> {
         let db = self.db();
         let _guard = RUNTIME_TABLE_LOCK.lock().await;
@@ -85,6 +85,10 @@ impl DocumentEngine {
             db.ensure_index("idx_share_doc", TAB_SHARE, &["doctype", "docname"], false)
                 .await?;
             mark_runtime_table_ready(db, TAB_SHARE);
+        }
+        if !runtime_table_ready(db, super::write::APP_COMMAND_TABLE) {
+            super::write::ensure_app_command_table(db).await?;
+            mark_runtime_table_ready(db, super::write::APP_COMMAND_TABLE);
         }
         Ok(())
     }
