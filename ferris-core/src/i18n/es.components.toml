@@ -695,6 +695,7 @@
 "components.form.write.error.redo" = "No se pudo rehacer"
 "components.form.write.error.move" = "No se pudo mover el campo"
 "components.form.write.error.settings" = "No se pudieron guardar los ajustes del DocType"
+"components.form.write.error.conflict" = "Este documento cambió desde que lo cargaste. Se recargó la versión más reciente."
 "components.form.validation.required" = "Campo obligatorio"
 "components.form.validation.email" = "Email inválido"
 "components.form.validation.phone" = "Teléfono inválido"

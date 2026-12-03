@@ -28,11 +28,26 @@ impl DocStore {
         name: &str,
         target: ferris_document::DocStatus,
     ) -> Result<Value> {
+        Self::set_docstatus_with_version(pool, doctype, name, target, None).await
+    }
+
+    /// [`Self::set_docstatus`] with an optional optimistic-concurrency
+    /// precondition (the `modified` the caller read).
+    pub async fn set_docstatus_with_version(
+        pool: &Db,
+        doctype: &str,
+        name: &str,
+        target: ferris_document::DocStatus,
+        expected_version: Option<&str>,
+    ) -> Result<Value> {
         validate_doctype(doctype)?;
         validate_name(name)?;
         let meta = effective_meta(pool, doctype).await?;
         let naming = doctype.to_uppercase();
-        let ctx = context(doctype, &naming, meta.as_ref());
+        let mut ctx = context(doctype, &naming, meta.as_ref());
+        if let Some(expected) = expected_version {
+            ctx = ctx.with_expected_version(expected);
+        }
         let value = DocumentEngine::new(pool.clone())
             .set_docstatus(&ctx, name, target)
             .await?;

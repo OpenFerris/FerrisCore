@@ -280,7 +280,23 @@ impl DocStore {
         Ok(value)
     }
 
-    pub async fn update(pool: &Db, doctype: &str, name: &str, mut data: Value) -> Result<Value> {
+    pub async fn update(pool: &Db, doctype: &str, name: &str, data: Value) -> Result<Value> {
+        Self::update_with_version(pool, doctype, name, data, None).await
+    }
+
+    /// [`Self::update`] with an optional optimistic-concurrency precondition.
+    ///
+    /// `expected_version` is the `modified` the caller read. The engine compares
+    /// it with the stored row before writing; a mismatch is
+    /// [`ferris_core::DocumentError::VersionConflict`] (HTTP 409). `None` keeps
+    /// the historical last-write-wins behaviour.
+    pub async fn update_with_version(
+        pool: &Db,
+        doctype: &str,
+        name: &str,
+        mut data: Value,
+        expected_version: Option<&str>,
+    ) -> Result<Value> {
         validate_doctype(doctype)?;
         validate_name(name)?;
         if doctype == crate::workspace_store::WORKSPACE {
@@ -294,8 +310,12 @@ impl DocStore {
             None
         };
         let meta = effective_meta(pool, doctype).await?;
+        let mut ctx = context(doctype, "", meta.as_ref());
+        if let Some(expected) = expected_version {
+            ctx = ctx.with_expected_version(expected);
+        }
         let value = DocumentEngine::new(pool.clone())
-            .update(&context(doctype, "", meta.as_ref()), name, data)
+            .update(&ctx, name, data)
             .await?;
         if is_customization_doctype(doctype) {
             sync_after_write(pool, doctype, before.as_ref(), Some(&value)).await?;
@@ -348,6 +368,21 @@ impl DocStore {
     }
 
     pub async fn delete(pool: &Db, doctype: &str, name: &str) -> Result<()> {
+        Self::delete_with_version(pool, doctype, name, None).await
+    }
+
+    /// [`Self::delete`] with an optional optimistic-concurrency precondition.
+    ///
+    /// The stored `modified` must match `expected_version` (when present) before
+    /// the row is removed; a stale caller gets
+    /// [`ferris_core::DocumentError::VersionConflict`] instead of deleting a
+    /// document it never read.
+    pub async fn delete_with_version(
+        pool: &Db,
+        doctype: &str,
+        name: &str,
+        expected_version: Option<&str>,
+    ) -> Result<()> {
         validate_doctype(doctype)?;
         validate_name(name)?;
         if doctype == crate::workspace_store::WORKSPACE {
@@ -362,9 +397,11 @@ impl DocStore {
             None
         };
         let meta = effective_meta(pool, doctype).await?;
-        DocumentEngine::new(pool.clone())
-            .delete(&context(doctype, "", meta.as_ref()), name)
-            .await?;
+        let mut ctx = context(doctype, "", meta.as_ref());
+        if let Some(expected) = expected_version {
+            ctx = ctx.with_expected_version(expected);
+        }
+        DocumentEngine::new(pool.clone()).delete(&ctx, name).await?;
         // Removing the DocType row removes the customization it projected; a
         // deleted field must disappear from `effective_meta` on the next read.
         if is_customization_doctype(doctype) {

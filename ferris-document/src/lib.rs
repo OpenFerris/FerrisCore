@@ -34,8 +34,9 @@ pub use cursor::ListCursor;
 pub use document::{ChildDocument, Document, DocumentExt};
 pub use engagement::{CommentStore, DocComment, EngagementPage, LikeState, LikeStore};
 pub use engine::{
-    ApplyKind, ApplyOp, DefaultContext, DocumentEngine, EngineContext, ListPage, ListQuery,
-    SYSTEM_FIELDS, VirtualDoctypeProvider, VirtualFieldContextProvider, VirtualFieldProvider,
+    AppCommandScope, ApplyKind, ApplyOp, DEFAULT_APP_COMMAND_TTL_SECONDS, DefaultContext,
+    DocumentEngine, EngineContext, ListPage, ListQuery, SYSTEM_FIELDS, VirtualDoctypeProvider,
+    VirtualFieldContextProvider, VirtualFieldProvider, purge_expired_app_commands,
     register_virtual_doctype, register_virtual_field, register_virtual_field_with_context,
     table_name, user_permission_allows_document,
 };

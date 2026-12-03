@@ -695,6 +695,7 @@
 "components.form.write.error.redo" = "Could not redo"
 "components.form.write.error.move" = "Could not move the field"
 "components.form.write.error.settings" = "Could not save the DocType settings"
+"components.form.write.error.conflict" = "This document changed since you loaded it. The latest version has been reloaded."
 "components.form.validation.required" = "This field is required"
 "components.form.validation.email" = "Invalid email"
 "components.form.validation.phone" = "Invalid phone number"

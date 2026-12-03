@@ -168,6 +168,9 @@ impl DocumentEngine {
         // row decides *which* row. Without this, a `User Permission` was a
         // read-only illusion for deletes.
         enforce_user_permission(ctx, &existing, Permission::Delete)?;
+        // The delete replaces the row it just read, so its `modified` is the
+        // version the client must still hold.
+        super::check_expected_version(ctx, &ctx.doctype, name, &existing)?;
         run_hooks(ctx, name, &mut existing, false, HookPoint::BeforeDelete).await?;
 
         // Only a cancelled document is booked evidence; its snapshot goes to

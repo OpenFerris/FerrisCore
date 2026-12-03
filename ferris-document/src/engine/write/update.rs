@@ -203,6 +203,10 @@ impl DocumentEngine {
         // the operator's `User Permission` rule.
         enforce_user_permission(ctx, &existing, Permission::Write)?;
 
+        // Optimistic concurrency: the row read on this transaction's connection
+        // is the version the write would replace, so the precondition is
+        // checked here, before the merge and the hooks.
+        super::check_expected_version(ctx, &ctx.doctype, name, &existing)?;
         // Creation time is engine-stamped and only ever written here, so the
         // reconstructed document is as authoritative as the column. `owner`
         // deliberately comes from the column (already returned above).

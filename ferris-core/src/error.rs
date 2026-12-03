@@ -231,6 +231,29 @@ pub enum DocumentError {
         from: String,
         to: String,
     },
+    /// The client's `expected-version` precondition no longer matches the
+    /// stored row.
+    ///
+    /// The request is well formed but stale, so it is a `409 conflict`; the
+    /// caller must re-read the document. `expected` is the `modified` the
+    /// client sent and `current` the stored one, so the client can tell a
+    /// genuine race from a malformed precondition.
+    #[error(
+        "`{doctype}/{name}` changed since it was read (expected `{expected}`, stored `{current}`)"
+    )]
+    VersionConflict {
+        doctype: String,
+        name: String,
+        expected: String,
+        current: String,
+    },
+    /// An idempotency key was reused for a different command payload.
+    ///
+    /// The first batch with `(app, key)` is already committed; replaying the
+    /// key with a different body would silently return the wrong documents, so
+    /// it is a `409 conflict` instead.
+    #[error("idempotency key `{key}` for app `{app}` was reused with a different payload")]
+    IdempotencyConflict { app: String, key: String },
     #[error("document is submitted, cannot modify")]
     Submitted,
     #[error("document is cancelled")]

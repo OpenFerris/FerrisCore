@@ -269,6 +269,13 @@ pub struct EngineContext<'a> {
     /// as usual, but no guest handler re-enters on it. Used to break the
     /// reentrancy loop a plugin creates when it reacts to its own write.
     pub suppress_events: bool,
+    /// The canonical `modified` the client read before this write.
+    ///
+    /// `update`, `submit`, `cancel` and `delete` compare it with the stored
+    /// `modified` **before** writing; a mismatch is a
+    /// [`ferris_core::DocumentError::VersionConflict`]. `None` opts out, and
+    /// `create` ignores it.
+    pub expected_version: Option<String>,
     /// Leave `Password` fields unmasked on read.
     ///
     /// This is an internal authentication-store privilege, not a role: the
@@ -307,6 +314,7 @@ impl<'a> EngineContext<'a> {
             allow_anonymous: false,
             allow_explicit_name: false,
             suppress_events: false,
+            expected_version: None,
             reveal_password_hash: false,
             reveal_secrets: false,
             defaults: DefaultContext::default(),
@@ -334,6 +342,16 @@ impl<'a> EngineContext<'a> {
     /// Suppress the plugin `doctype-event` forwarder for this operation.
     pub fn suppress_events(mut self) -> Self {
         self.suppress_events = true;
+        self
+    }
+
+    /// Require the stored row to still carry this `modified` value.
+    ///
+    /// The engine compares it before writing an `update`/`submit`/`cancel`/
+    /// `delete`; a mismatch is [`ferris_core::DocumentError::VersionConflict`].
+    /// `create` ignores it.
+    pub fn with_expected_version(mut self, expected: impl Into<String>) -> Self {
+        self.expected_version = Some(expected.into());
         self
     }
 
@@ -478,6 +496,7 @@ pub(crate) mod support;
 mod write;
 
 pub use defaults::DefaultContext;
+pub use write::{AppCommandScope, DEFAULT_APP_COMMAND_TTL_SECONDS, purge_expired_app_commands};
 
 pub use support::SYSTEM_FIELDS;
 pub(crate) use support::is_engine_field;
