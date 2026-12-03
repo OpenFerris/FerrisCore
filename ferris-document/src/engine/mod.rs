@@ -49,6 +49,26 @@ pub struct ListQuery {
     /// engine: the caller resolves it against its own side tables (see
     /// `only_liked` in the API layer) and the engine keeps doing the filtering.
     pub only_names: Option<HashSet<String>>,
+    /// Page after this keyset boundary instead of after `offset` rows.
+    ///
+    /// Cursor paging is what a migration uses: the boundary is a key, not a
+    /// position, so a row written while the walk runs cannot shift a page and
+    /// skip or repeat another. `offset` is ignored when a cursor is set.
+    pub cursor: Option<crate::ListCursor>,
+}
+
+/// One page of a list: its rows, the filtered total, and the token that asks
+/// for the next page.
+///
+/// `next_cursor` is `None` exactly when there is no following row. A short page
+/// is already the end; a full page asks the engine for one row after its last
+/// key (a keyset `LIMIT 1` probe) before handing out a token, so a caller never
+/// has to make one extra request to discover the end.
+#[derive(Debug, Clone)]
+pub struct ListPage {
+    pub documents: Vec<Value>,
+    pub total: u64,
+    pub next_cursor: Option<String>,
 }
 
 impl ListQuery {

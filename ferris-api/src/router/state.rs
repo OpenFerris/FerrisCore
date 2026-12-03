@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use ferris_auth::{MfaConfig, MfaManager};
 use ferris_core::FeatureFlags;
+use ferris_core::ports::ServiceHandles;
 use ferris_db::Db;
 
 use crate::method::MethodRegistry;
@@ -33,6 +34,10 @@ pub struct ApiState {
     /// The composition root fills this before the router is built, so
     /// `/api/openapi.json` and the mounted routes share one source.
     pub openapi_fragments: Arc<[OpenApiFragment]>,
+    /// The host's service handles. The data routes enqueue a background export
+    /// or import through the queue port; an install with no queue answers the
+    /// job endpoints with a typed "no queue" error instead of pretending.
+    pub handles: ServiceHandles,
 }
 
 impl ApiState {
@@ -45,7 +50,15 @@ impl ApiState {
             mfa: MfaManager::new(MfaConfig::default()),
             features: FeatureFlags::default(),
             openapi_fragments: Arc::from(Vec::<OpenApiFragment>::new()),
+            handles: ServiceHandles::new(),
         }
+    }
+
+    /// Carry the host's queue/mailer handles.
+    #[must_use]
+    pub fn with_handles(mut self, handles: ServiceHandles) -> Self {
+        self.handles = handles;
+        self
     }
 
     /// [`Self::new`], plus the operator policy path the server boots with.

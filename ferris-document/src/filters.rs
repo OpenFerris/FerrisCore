@@ -264,6 +264,16 @@ pub fn order_documents(mut documents: Vec<Value>, order_by: &str) -> Vec<Value> 
     documents
 }
 
+/// Compare two order cells without the empty-last rule.
+///
+/// This is the raw comparison [`order_documents`] applies to non-empty cells,
+/// exposed so keyset paging in Rust can order a row against a cursor exactly
+/// the way the sort does. Callers handle empty cells themselves, since "empty
+/// sorts last" is a property of the sort, not of the value.
+pub(crate) fn compare_cells(a: Option<&Value>, b: Option<&Value>) -> Ordering {
+    cmp(&cell_str(a), &cell_str(b))
+}
+
 /// Coerce a cell to its display string (numbers, booleans, objects).
 fn cell_str(v: Option<&Value>) -> String {
     match v {

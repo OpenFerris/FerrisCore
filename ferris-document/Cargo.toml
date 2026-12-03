@@ -16,6 +16,7 @@ ferris-core = { path = "../ferris-core" }
 ferris-db = { path = "../ferris-db" }
 ferris-schema = { path = "../ferris-schema" }
 rust_decimal = { workspace = true }
+base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

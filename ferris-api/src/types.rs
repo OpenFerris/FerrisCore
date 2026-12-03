@@ -72,6 +72,11 @@ pub struct ListResponse<T> {
     pub offset: u32,
     pub page: u64,
     pub page_size: u32,
+    /// The token that asks for the next page without `OFFSET` (`None` when the
+    /// page was short). The Desk's pager keeps using `page`, but a migration or
+    /// a bulk export follows this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// JSON error body.

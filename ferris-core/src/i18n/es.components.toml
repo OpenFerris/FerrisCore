@@ -730,6 +730,7 @@
 "components.list.export.empty" = "Nada que exportar"
 "components.list.export.failed" = "No se pudo descargar el archivo"
 "components.list.export.filtered_done" = "Se exportó el conjunto filtrado."
+"components.list.export.queued" = "Exportando en segundo plano…"
 "components.list.filter.group" = "Inicia un nuevo grupo OR"
 "components.list.filter.operator" = "Operador"
 "components.list.quick_filters" = "Filtros rápidos"

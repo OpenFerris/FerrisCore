@@ -936,6 +936,7 @@ name = "ferris-document"
 version = "0.4.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "ferris-core",
  "ferris-db",

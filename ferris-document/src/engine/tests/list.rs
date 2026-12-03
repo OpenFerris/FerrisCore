@@ -1,5 +1,212 @@
 use super::*;
 
+/// The keyset test walks a table while it is being written.
+///
+/// Inserts sort **before** the cursor (a smaller title) so they must never
+/// reach a later page, and an already-seen row is deleted so its absence cannot
+/// shift anything. The collected set must still be exactly the 5 000 rows that
+/// existed when the walk started: no duplicate, no hole.
+#[tokio::test]
+async fn keyset_pages_do_not_skip_or_repeat_under_concurrent_writes() {
+    const ROWS: i64 = 5_000;
+    const PAGE: u32 = 200;
+
+    let engine = engine().await;
+    let db = engine.db().clone();
+    let table = engine.ensure_table("ToDo").await.unwrap();
+
+    let insert = format!(
+        "INSERT INTO {table} (name, docstatus, creation, modified, title) VALUES (?, 0, ?, ?, ?)"
+    );
+    let mut tx = db.begin().await.unwrap();
+    for index in 0..ROWS {
+        tx.execute(&Stmt::new(
+            insert.clone(),
+            vec![
+                Value::string(format!("KEY-{index:05}")),
+                Value::from(1_700_000_000i64),
+                Value::from(1_700_000_000i64 + index),
+                // Three rows share each title, so the `name` tiebreaker is what
+                // makes the order total.
+                Value::string(format!("bucket-{:05}", index / 3)),
+            ],
+        ))
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let ctx = EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true);
+    let mut seen: Vec<String> = Vec::new();
+    let mut cursor = None;
+    let mut first_deleted = false;
+    loop {
+        let params = crate::ListQuery {
+            limit: Some(PAGE),
+            order_by: Some("title asc".to_string()),
+            cursor: cursor.clone(),
+            ..Default::default()
+        };
+        let page = engine.list_page(&ctx, &params).await.unwrap();
+        for document in &page.documents {
+            seen.push(
+                document
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+        }
+        let Some(next) = page.next_cursor else {
+            break;
+        };
+        cursor = Some(crate::ListCursor::decode(&next).unwrap());
+
+        if !first_deleted {
+            first_deleted = true;
+            db.execute(&Stmt::new(
+                format!("DELETE FROM {table} WHERE name = ?"),
+                vec![Value::string("KEY-00000")],
+            ))
+            .await
+            .unwrap();
+        }
+        // These sort before every `bucket-*`: a page that still used `OFFSET`
+        // would be pushed forward by them and skip rows.
+        db.execute(&Stmt::new(
+            insert.clone(),
+            vec![
+                Value::string(format!("AAA-{}", seen.len())),
+                Value::from(1_700_000_000i64),
+                Value::from(1_700_000_000i64),
+                Value::string("aaa-first"),
+            ],
+        ))
+        .await
+        .unwrap();
+    }
+
+    let unique: std::collections::HashSet<&String> = seen.iter().collect();
+    assert_eq!(seen.len(), ROWS as usize, "a row was returned twice");
+    assert_eq!(unique.len(), ROWS as usize, "a row was missed");
+    let expected: std::collections::HashSet<String> =
+        (0..ROWS).map(|index| format!("KEY-{index:05}")).collect();
+    assert_eq!(
+        unique
+            .into_iter()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>(),
+        expected
+    );
+}
+
+/// A short page ends the walk, and a **full final page** already reports
+/// `next_cursor: None` (the probe proves there is nothing after it), so a
+/// caller never makes an extra empty request.
+#[tokio::test]
+async fn the_cursor_terminates_and_a_full_final_page_is_the_end() {
+    let engine = engine().await;
+    let ctx = EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true);
+    for index in 0..4 {
+        let title = format!("t{index}");
+        engine
+            .create(&ctx, ferris_core::value!({ "title": title }))
+            .await
+            .unwrap();
+    }
+
+    let first = engine
+        .list_page(
+            &ctx,
+            &crate::ListQuery {
+                limit: Some(2),
+                order_by: Some("name asc".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Four rows in pages of two: the first page is full and has a successor.
+    assert_eq!(first.documents.len(), 2);
+    let cursor = crate::ListCursor::decode(&first.next_cursor.expect("second page")).unwrap();
+
+    let second = engine
+        .list_page(
+            &ctx,
+            &crate::ListQuery {
+                limit: Some(2),
+                order_by: Some("name asc".to_string()),
+                cursor: Some(cursor),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // The second page is *full* and still final: the probe must answer `None`.
+    assert_eq!(second.documents.len(), 2);
+    assert!(second.next_cursor.is_none());
+
+    // A short page is also the end.
+    let short = engine
+        .list_page(
+            &ctx,
+            &crate::ListQuery {
+                limit: Some(10),
+                order_by: Some("name asc".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(short.documents.len(), 4);
+    assert!(short.next_cursor.is_none());
+}
+
+/// A cursor issued for another order is refused, not silently applied.
+#[tokio::test]
+async fn a_cursor_from_another_order_is_a_typed_error() {
+    let engine = engine().await;
+    let ctx = EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true);
+    engine
+        .create(&ctx, ferris_core::value!({ "title": "one" }))
+        .await
+        .unwrap();
+    engine
+        .create(&ctx, ferris_core::value!({ "title": "two" }))
+        .await
+        .unwrap();
+
+    let first = engine
+        .list_page(
+            &ctx,
+            &crate::ListQuery {
+                limit: Some(1),
+                order_by: Some("name asc".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let cursor = crate::ListCursor::decode(&first.next_cursor.expect("more rows")).unwrap();
+
+    let error = engine
+        .list_page(
+            &ctx,
+            &crate::ListQuery {
+                limit: Some(1),
+                order_by: Some("name desc".to_string()),
+                cursor: Some(cursor),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("stale cursor");
+    assert!(matches!(
+        error,
+        Error::Validation(ValidationError::InvalidValue { ref field, .. }) if field == "cursor"
+    ));
+}
+
 #[tokio::test]
 async fn test_list_filters_and_total() {
     let engine = engine().await;

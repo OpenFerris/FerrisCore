@@ -10,6 +10,21 @@
 //! the failed rows by index), and every request is bounded — unbounded input is
 //! an amplification factor, not an import. The routes are not behind a feature
 //! flag: this is the generic store's own surface, like `/api/resource`.
+// `ferris_core::Error` is the shared taxonomy; boxing it would make every caller
+// match on a `Box` it never inspects.
+#![allow(clippy::result_large_err)]
+
+mod batch;
+mod jobs;
+
+pub use jobs::*;
+
+pub use batch::{
+    CHECKPOINT_TABLE, DataJobProgress, DataJobState, DataJobStore, EXPORT_JOB, ExportJobRequest,
+    IMPORT_JOB, ImportJobRequest, JOB_PAGE, STAGE_TABLE, job_progress as job_status,
+    run_export_job, run_export_job_pages, run_import_job, run_import_job_rows, set_job_state,
+};
+
 use std::sync::Arc;
 
 use axum::{
@@ -31,6 +46,13 @@ use crate::types::ListRequest;
 
 /// Rows accepted by one `POST /api/data/import/{doctype}`.
 pub const MAX_IMPORT_ROWS: usize = 1_000;
+
+/// Rows a background import accepts in one staged request.
+///
+/// The synchronous cap exists because the batch runs inside the request; a job
+/// stages the rows and returns, so it can take a larger upload while still
+/// bounding the HTTP body. A bigger migration chunks across jobs.
+pub const MAX_JOB_IMPORT_ROWS: usize = 100_000;
 
 /// Documents accepted by one `POST /api/data/bulk-update/{doctype}`.
 pub const MAX_BULK_NAMES: usize = 1_000;
@@ -55,6 +77,11 @@ const LAYOUT_FIELDTYPES: &[&str] = &["Tab Break", "Section Break", "Column Break
 /// stored engine can be older than the current declaration, so the handler
 /// rechecks the capability it reads from `effective_meta`. A superuser keeps
 /// the bypass every other engine decision grants them.
+///
+/// # Errors
+///
+/// Returns the engine's permission denial when the caller lacks the right, and
+/// its metadata/storage error while resolving the `DocType`.
 pub async fn authorize_data_action(
     pool: &Db,
     user: &User,
@@ -81,7 +108,7 @@ pub async fn authorize_data_action(
 
 /// How an import treats a row that carries a `name`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ImportMode {
+pub(crate) enum ImportMode {
     Insert,
     Upsert,
 }
@@ -98,6 +125,13 @@ impl ImportMode {
             .into()),
         }
     }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Upsert => "upsert",
+        }
+    }
 }
 
 /// Body of `POST /api/data/import/{doctype}`.
@@ -109,6 +143,13 @@ pub struct ImportRequest {
     /// `"insert"` (default) or `"upsert"`.
     #[serde(default)]
     pub mode: Option<String>,
+    /// Stage the rows and run the import as a background job.
+    ///
+    /// The synchronous path stays for a small batch; a job is the one to use
+    /// for a file larger than [`MAX_IMPORT_ROWS`], because it reports progress,
+    /// survives a restart and resumes from its checkpoint.
+    #[serde(default)]
+    pub as_job: bool,
 }
 
 /// A row that did not make it, addressed by its zero-based index in `rows`.
@@ -154,28 +195,60 @@ pub async fn run_import(pool: &Db, doctype: &str, req: &ImportRequest) -> Result
         errors: Vec::new(),
     };
     for (index, row) in req.rows.iter().enumerate() {
-        if !matches!(row, Value::Object(_)) {
-            report.errors.push(RowError {
-                row: index,
-                error: "row must be a JSON object".to_string(),
-            });
-            continue;
-        }
-        let target = upsert_name(mode, row);
-        let outcome = match target {
-            Some(name) => DocStore::update(pool, doctype, name, row.clone()).await,
-            None => DocStore::create(pool, doctype, row.clone()).await,
-        };
-        match outcome {
-            Ok(_) if target.is_some() => report.updated += 1,
-            Ok(_) => report.inserted += 1,
-            Err(e) => report.errors.push(RowError {
-                row: index,
-                error: row_error_message(&e),
-            }),
+        match import_row(pool, doctype, mode, row).await {
+            Ok(ImportOutcome::Inserted) => report.inserted += 1,
+            Ok(ImportOutcome::Updated) => report.updated += 1,
+            Err(error) => report.errors.push(RowError { row: index, error }),
         }
     }
     Ok(report)
+}
+
+/// What one imported row did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImportOutcome {
+    Inserted,
+    Updated,
+}
+
+/// Apply one row of an import.
+///
+/// The single row policy for both the synchronous endpoint and the background
+/// job: `upsert` updates a named document, every other row is a `create`, and a
+/// failure is the caller-visible message (never a leaked internal error).
+///
+/// # Errors
+///
+/// Returns the row's failure message when the row is not an object, or when the
+/// store rejects it. The caller records it against the row and keeps going.
+pub(crate) async fn import_row(
+    pool: &Db,
+    doctype: &str,
+    mode: ImportMode,
+    row: &Value,
+) -> std::result::Result<ImportOutcome, String> {
+    if !matches!(row, Value::Object(_)) {
+        return Err("row must be a JSON object".to_string());
+    }
+    let target = upsert_name(mode, row);
+    let outcome = match target {
+        Some(name) => match DocStore::update(pool, doctype, name, row.clone()).await {
+            Ok(_) => Ok(ImportOutcome::Updated),
+            // An `upsert` of a name that does not exist creates it. Treating
+            // the miss as an error would make a resumable job unable to seed a
+            // table, which is the opposite of what an upsert is for.
+            Err(Error::Document(ferris_core::DocumentError::NotFound { .. })) => {
+                DocStore::create(pool, doctype, row.clone())
+                    .await
+                    .map(|_| ImportOutcome::Inserted)
+            }
+            Err(error) => Err(error),
+        },
+        None => DocStore::create(pool, doctype, row.clone())
+            .await
+            .map(|_| ImportOutcome::Inserted),
+    };
+    outcome.map_err(|e| row_error_message(&e))
 }
 
 /// The name an `upsert` row updates; a row without one is an insert, since
@@ -428,47 +501,84 @@ pub async fn collect_export_filtered(
         .unwrap_or(DEFAULT_EXPORT_LIMIT)
         .clamp(1, MAX_EXPORT_ROWS);
     let columns = export_columns(pool, doctype).await?;
-    let projection = Some(columns.clone());
-    let order_by = Some(
-        query
-            .order_by
-            .as_deref()
-            .map(str::trim)
-            .filter(|order| !order.is_empty())
-            .unwrap_or("name asc")
-            .to_string(),
-    );
+    let order = export_order(query);
+
+    let mut rows: Vec<Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    while u32::try_from(rows.len()).unwrap_or(u32::MAX) < limit {
+        let collected = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+        let take = (limit - collected).min(EXPORT_PAGE);
+        let page = export_page(pool, doctype, &columns, query, &order, cursor, take).await?;
+        // The store clamps one page to 1000 rows, so `returned` fits in `u32`.
+        let returned = u32::try_from(page.rows.len()).unwrap_or(u32::MAX);
+        rows.extend(page.rows);
+        // A short page is the end. A full page always hands back a cursor (even
+        // when it is the last one), so the next round is either more rows or an
+        // empty page that reports `None`.
+        if returned < take || page.next_cursor.is_none() {
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+    Ok(ExportData { columns, rows })
+}
+
+/// The ordering an export pages by.
+///
+/// `name asc` is the default because it is total and never null: a keyset over
+/// `name` can always continue. A caller-supplied order is honoured, but the
+/// export then depends on that field being non-null on every row.
+fn export_order(query: &ExportQuery) -> String {
+    query
+        .order_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|order| !order.is_empty())
+        .unwrap_or("name asc")
+        .to_string()
+}
+
+/// One keyset page of an export.
+pub(crate) struct ExportPage {
+    pub rows: Vec<Value>,
+    pub next_cursor: Option<String>,
+}
+
+/// Read one page of the filtered set with a keyset cursor.
+///
+/// This is the one pager both the synchronous export and the background job
+/// use: a page is always "after the last row", never "N rows in", so a bulk
+/// export cannot skip or repeat rows written while it runs.
+async fn export_page(
+    pool: &Db,
+    doctype: &str,
+    columns: &[String],
+    query: &ExportQuery,
+    order_by: &str,
+    cursor: Option<String>,
+    take: u32,
+) -> Result<ExportPage> {
     let search = query
         .search
         .as_deref()
         .map(str::trim)
         .filter(|term| !term.is_empty())
         .map(str::to_string);
-
-    let mut rows: Vec<Value> = Vec::new();
-    let mut offset: u32 = 0;
-    while u32::try_from(rows.len()).unwrap_or(u32::MAX) < limit {
-        let collected = u32::try_from(rows.len()).unwrap_or(u32::MAX);
-        let take = (limit - collected).min(EXPORT_PAGE);
-        let params = ListRequest {
-            limit_start: u64::from(offset),
-            limit_page_length: u64::from(take),
-            filters: query.filters.clone(),
-            order_by: order_by.clone(),
-            search: search.clone(),
-            fields: projection.clone(),
-            only_liked: None,
-        };
-        let page = DocStore::list_requested(pool, doctype, &params, None).await?;
-        // The store clamps one page to 1000 rows, so `returned` fits in `u32`.
-        let returned = u32::try_from(page.data.len()).unwrap_or(u32::MAX);
-        rows.extend(page.data);
-        if returned < take {
-            break;
-        }
-        offset = offset.saturating_add(take);
-    }
-    Ok(ExportData { columns, rows })
+    let params = ListRequest {
+        limit_start: 0,
+        limit_page_length: u64::from(take),
+        filters: query.filters.clone(),
+        order_by: Some(order_by.to_string()),
+        search,
+        fields: Some(columns.to_vec()),
+        only_liked: None,
+        cursor,
+    };
+    let page = DocStore::list_requested(pool, doctype, &params, None).await?;
+    Ok(ExportPage {
+        rows: page.data,
+        next_cursor: page.next_cursor,
+    })
 }
 
 /// Render an export as RFC 4180 CSV.
@@ -483,6 +593,17 @@ pub fn to_csv(columns: &[String], rows: &[Value]) -> String {
     let header: Vec<String> = columns.iter().map(|column| csv_escape(column)).collect();
     out.push_str(&header.join(","));
     out.push_str("\r\n");
+    out.push_str(&csv_body(columns, rows));
+    out
+}
+
+/// The data rows of a CSV, without the header.
+///
+/// A streamed export writes the header once and then calls this per page, so a
+/// chunk never repeats a blank header line.
+#[must_use]
+pub(super) fn csv_body(columns: &[String], rows: &[Value]) -> String {
+    let mut out = String::new();
     for row in rows {
         let line: Vec<String> = columns
             .iter()
@@ -561,6 +682,11 @@ fn attachment_response(content_type: &str, filename: &str, body: String) -> Resp
 }
 
 /// `POST /api/data/import/{doctype}`.
+///
+/// A batch over [`MAX_IMPORT_ROWS`] runs inline; `as_job: true` stages the rows
+/// and runs the same per-row policy in the background, with progress and a
+/// resumable checkpoint. Both paths share [`import_row`], so the job cannot
+/// apply a different policy than the request.
 pub async fn import(
     State(state): State<Arc<ApiState>>,
     AuthenticatedUser(user): AuthenticatedUser,
@@ -571,6 +697,9 @@ pub async fn import(
         authorize_data_action(&state.pool, &user, &doctype, Permission::Import).await
     {
         return error_response(error);
+    }
+    if req.as_job {
+        return jobs::import_as_job(&state, &user, &doctype, &req).await;
     }
     match run_import(&state.pool, &doctype, &req).await {
         Ok(report) => Json(report).into_response(),
@@ -683,6 +812,7 @@ mod tests {
                     Value::String("not a row".to_string()),
                 ],
                 mode: Some("insert".to_string()),
+                as_job: false,
             };
             let report = run_import(&pool, "Probe", &req).await.expect("batch runs");
             assert_eq!((report.inserted, report.updated), (2, 0));
@@ -698,9 +828,17 @@ mod tests {
     async fn import_rejects_an_oversized_batch() {
         let pool = pool().await;
         let rows = vec![ferris_core::value!({ "title": "x" }); MAX_IMPORT_ROWS + 1];
-        let error = run_import(&pool, "Probe", &ImportRequest { rows, mode: None })
-            .await
-            .unwrap_err();
+        let error = run_import(
+            &pool,
+            "Probe",
+            &ImportRequest {
+                rows,
+                mode: None,
+                as_job: false,
+            },
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, Error::Validation(_)));
     }
 
