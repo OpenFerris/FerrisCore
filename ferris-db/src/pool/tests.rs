@@ -109,9 +109,53 @@ async fn sqlite_connection_pragmas_are_applied() {
         .fetch_one(&Stmt::raw("PRAGMA busy_timeout"))
         .await
         .unwrap();
-    assert_eq!(busy.opt_i64("timeout"), Some(5000));
+    assert_eq!(
+        busy.opt_i64("timeout"),
+        Some(30_000),
+        "a worker batch may hold the write lock longer than five seconds"
+    );
+    let synchronous = db
+        .fetch_one(&Stmt::raw("PRAGMA synchronous"))
+        .await
+        .unwrap();
+    assert_eq!(
+        synchronous.opt_i64("synchronous"),
+        Some(1),
+        "1 is NORMAL: no per-commit fsync under WAL"
+    );
+    let autocheckpoint = db
+        .fetch_one(&Stmt::raw("PRAGMA wal_autocheckpoint"))
+        .await
+        .unwrap();
+    assert_eq!(autocheckpoint.opt_i64("wal_autocheckpoint"), Some(1000));
     let cache = db.fetch_one(&Stmt::raw("PRAGMA cache_size")).await.unwrap();
     assert_eq!(cache.opt_i64("cache_size"), Some(-16000));
+}
+
+/// A SQLite pool is a single-writer pool: one connection, whatever the config
+/// asks for. More than one connection is what made the API wait on the file
+/// lock while a worker wrote.
+#[tokio::test]
+async fn sqlite_pool_is_capped_at_one_connection() {
+    let mut cfg = config(DatabaseType::SQLite);
+    cfg.name = ":memory:".into();
+    cfg.max_connections = 20;
+    assert_eq!(effective_max_connections(&cfg), 1);
+
+    let db = open_unmanaged(&cfg).await.expect("the pool opens");
+    let crate::DbPool::Sqlite(pool) = db.pool() else {
+        panic!("a SQLite config opens a SQLite pool");
+    };
+    assert_eq!(pool.options().get_max_connections(), 1);
+}
+
+#[test]
+fn postgres_and_mysql_keep_their_configured_pool_size() {
+    for r#type in [DatabaseType::Postgres, DatabaseType::MySQL] {
+        let mut cfg = config(r#type);
+        cfg.max_connections = 20;
+        assert_eq!(effective_max_connections(&cfg), 20);
+    }
 }
 
 /// A file-backed SQLite database opens in WAL mode, not the rollback journal

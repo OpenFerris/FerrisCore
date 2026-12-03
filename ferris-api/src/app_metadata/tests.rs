@@ -335,7 +335,7 @@ async fn hooks_with_an_unknown_event_or_bad_handler_are_rejected() {
 }
 
 #[tokio::test]
-async fn applying_a_changed_fixture_updates_the_existing_row() {
+async fn applying_a_changed_upsert_fixture_updates_the_existing_row() {
     let _lock = crate::test_support::process_lock();
     register_framework_doctypes();
 
@@ -344,10 +344,13 @@ async fn applying_a_changed_fixture_updates_the_existing_row() {
     world.write("doctypes/widget.json", &doctype_json(&widget, ""));
     world.write(
         "fixtures/row.json",
-        &format!(r#"[{{"doctype": "{widget}", "name": "row-1", "title": "first", "qty": 1}}]"#),
+        &format!(
+            r#"{{"doctype": "{widget}", "mode": "upsert", "records": [{{"name": "row-1", "title": "first", "qty": 1}}]}}"#
+        ),
     );
 
     let mut bundle = load(&world.root).expect("the tree loads");
+    assert_eq!(bundle.fixtures[0].mode, FixtureMode::Upsert);
     let db = ferris_db::memory_db().await.expect("open the database");
     apply(&db, &bundle).await.expect("the first apply");
     assert_eq!(row_count(&db, &widget).await, 1);
@@ -367,6 +370,90 @@ async fn applying_a_changed_fixture_updates_the_existing_row() {
         1,
         "the row is not duplicated"
     );
+}
+
+/// The default is `create`: a re-applied bundle must not overwrite a row the
+/// operator edited. This is the regression behind "fixtures pisan datos vivos".
+#[tokio::test]
+async fn a_create_fixture_never_overwrites_a_live_row() {
+    let _lock = crate::test_support::process_lock();
+    register_framework_doctypes();
+
+    let world = TempWorld::new("fixture-create");
+    let widget = unique("Meta Probe Create");
+    world.write("doctypes/widget.json", &doctype_json(&widget, ""));
+    world.write(
+        "fixtures/row.json",
+        &format!(r#"[{{"doctype": "{widget}", "name": "row-1", "title": "from-file", "qty": 1}}]"#),
+    );
+
+    let mut bundle = load(&world.root).expect("the tree loads");
+    assert_eq!(
+        bundle.fixtures[0].mode,
+        FixtureMode::Create,
+        "a flat array keeps the safe default"
+    );
+    let db = ferris_db::memory_db().await.expect("open the database");
+    apply(&db, &bundle).await.expect("the first apply");
+
+    bundle.fixtures[0]
+        .value
+        .set("title".to_string(), Value::from("changed-in-file"));
+    let report = apply(&db, &bundle).await.expect("the second apply");
+
+    assert_eq!(report.fixtures.skipped, 1, "{report:?}");
+    assert_eq!(report.fixtures.updated, 0, "{report:?}");
+    assert_eq!(report.fixtures.created, 0, "{report:?}");
+    let stored = read_row(&db, &widget, "row-1").await;
+    assert_eq!(
+        stored.get("title").and_then(Value::as_str),
+        Some("from-file"),
+        "create leaves the existing row alone"
+    );
+}
+
+/// A grouped file that omits `mode` behaves like the array form.
+#[tokio::test]
+async fn a_grouped_fixture_without_a_mode_defaults_to_create() {
+    let _lock = crate::test_support::process_lock();
+    register_framework_doctypes();
+
+    let world = TempWorld::new("fixture-default");
+    let widget = unique("Meta Probe Default");
+    world.write("doctypes/widget.json", &doctype_json(&widget, ""));
+    world.write(
+        "fixtures/row.json",
+        &format!(
+            r#"{{"doctype": "{widget}", "records": [{{"name": "row-1", "title": "first"}}]}}"#
+        ),
+    );
+
+    let bundle = load(&world.root).expect("the tree loads");
+    assert_eq!(bundle.fixtures[0].mode, FixtureMode::Create);
+    assert_eq!(bundle.fixtures[0].name, "row-1");
+}
+
+#[tokio::test]
+async fn an_unknown_fixture_mode_names_the_file() {
+    let _lock = crate::test_support::process_lock();
+    register_framework_doctypes();
+
+    let world = TempWorld::new("fixture-mode");
+    let widget = unique("Meta Probe Mode");
+    world.write("doctypes/widget.json", &doctype_json(&widget, ""));
+    world.write(
+        "fixtures/row.json",
+        &format!(
+            r#"{{"doctype": "{widget}", "mode": "replace", "records": [{{"name": "row-1"}}]}}"#
+        ),
+    );
+
+    let error = load(&world.root).expect_err("an unknown mode is refused");
+    assert_eq!(error.path, world.path("fixtures/row.json"));
+    assert_eq!(error.kind, MetadataErrorKind::InvalidFormat);
+    assert!(error.message.contains("replace"), "{error}");
+    assert!(error.message.contains("create"), "{error}");
+    assert!(error.message.contains("upsert"), "{error}");
 }
 
 /// `load` rejects a root that is not a directory instead of returning an empty

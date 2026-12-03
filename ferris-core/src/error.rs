@@ -373,6 +373,11 @@ pub enum JobError {
     QueueNotFound(String),
     #[error("queue backend unavailable: {0}")]
     Connection(String),
+    /// The operation needs a resource that is momentarily occupied and cannot
+    /// be queued without risking a deadlock (a plugin re-entering its own busy
+    /// instance). Retryable: the caller may try again once the work finishes.
+    #[error("resource busy: {0}")]
+    Busy(String),
 }
 
 #[derive(Error, Debug)]

@@ -28,9 +28,10 @@
 //!
 //! The audit DocTypes are declared here but written by the host: `Activity Log`
 //! and `Access Log` rows come from `ferris-server`'s observability sink
-//! (`record_activity` / `write_audit`), never from this crate. `Access Log` is
-//! therefore live and stays in the Users workspace; removing it would break a
-//! writer that lives outside `ferris-auth`.
+//! (`record_activity` / `write_audit`), and `Audit Event` from its global
+//! document-write observer, never from this crate. `Access Log` and `Audit
+//! Event` are therefore live and stay in the Users workspace; removing one
+//! would break a writer that lives outside `ferris-auth`.
 //!
 //! Field sets are deliberately Frappe-shaped but trimmed to what a declaration
 //! needs; a DocType grows fields when something reads them, not before.
@@ -42,6 +43,7 @@
 mod access_log;
 mod activity_log;
 mod api_key;
+mod audit_event;
 mod common;
 mod docperm;
 mod has_role;
@@ -59,6 +61,7 @@ mod tests;
 pub use access_log::access_log_meta;
 pub use activity_log::activity_log_meta;
 pub use api_key::api_key_meta;
+pub use audit_event::audit_event_meta;
 pub use common::MODULE;
 pub use docperm::docperm_meta;
 pub use has_role::has_role_meta;

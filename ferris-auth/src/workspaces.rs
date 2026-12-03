@@ -34,7 +34,11 @@ pub fn users_workspace() -> WorkspaceSpec {
         .group("Permissions", vec![Item::doctype("User Permission")])
         .group(
             "Logs",
-            vec![Item::doctype("Activity Log"), Item::doctype("Access Log")],
+            vec![
+                Item::doctype("Activity Log"),
+                Item::doctype("Access Log"),
+                Item::doctype("Audit Event"),
+            ],
         )
 }
 

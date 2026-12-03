@@ -262,3 +262,37 @@ fn hook_point_serializes_exactly_as_as_str() {
         assert_eq!(back, point);
     }
 }
+
+/// A hook registered under [`ALL_DOCTYPES`] runs for every document, including
+/// a doctype the caller never enumerated. This is what lets the host-wide audit
+/// observer cover a `DocType` an app registers after boot.
+#[tokio::test]
+async fn a_wildcard_hook_runs_for_every_doctype() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mut registry = HookRegistry::new();
+    registry.register_tagged(
+        "audit",
+        ALL_DOCTYPES.into(),
+        HookPoint::AfterInsert,
+        counting(&hits),
+        0,
+        None,
+    );
+
+    let mut ctx = HookContext::new("Other".into(), "other-1".into(), "admin".into());
+    let mut doc = CountingDoc {
+        fields: HashMap::new(),
+    };
+    registry
+        .execute("Other", HookPoint::AfterInsert, &mut ctx, &mut doc)
+        .await
+        .unwrap();
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+    // The wildcard does not fire on another point.
+    registry
+        .execute("Other", HookPoint::AfterSave, &mut ctx, &mut doc)
+        .await
+        .unwrap();
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+}
