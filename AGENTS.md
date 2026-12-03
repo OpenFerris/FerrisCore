@@ -54,6 +54,16 @@ docker compose run --rm ferris sh -lc 'rustc -V && cargo -V && rustup target lis
 
 Must print `1.98.1` for both `rustc` and `cargo` and both WASM targets.
 
+### Build cache: one target dir, incremental always on
+
+- `CARGO_TARGET_DIR=/home/stvll/environments/rust/.cache/cargo-target` is the
+  only target dir (container `~/.zshrc`, mirrored in `~/.cargo/config.toml` and
+  `~/.profile`). Never pass a per-checkout or per-worktree target dir.
+- Incremental is on (`incremental = true`, `CARGO_INCREMENTAL=1`); CI keeps it
+  off. `sccache` is not the rustc wrapper: it rejects incremental.
+- Below 20 GiB free, run FerrisFramework `scripts/free-build-space.sh`; never
+  `cargo clean`.
+
 ### Forbidden
 
 - **Never** run `cargo`, `rustc`, `rustup`, `node`, `npm` or `tailwindcss` on the
@@ -226,6 +236,25 @@ Notes:
 
 ## 5. Repository hygiene and branches
 
+### Greenfield: no legacy
+
+Ferris is `0.x` (dev). There is no supported previous contract to preserve, so
+do not carry compatibility code.
+
+- Rename, move, split or delete freely. No aliases, `deprecated` wrappers,
+  duplicate fields, `serde` fallbacks for old shapes, migration shims or
+  "keep the old name" comments.
+- A breaking change updates every caller, fixture, doc and test in the same
+  change. Delete the old path; do not leave it commented out or behind a flag.
+- Storage migrations exist to protect user data, never to keep an old API
+  alive. If the shape is wrong, change the shape and migrate the data.
+- The WIT, the CLI, the HTTP API and the JSON on disk are dev contracts. Bump
+  the version when the release policy requires it; do not add compatibility
+  code for 0.x.
+- When you touch legacy code, remove it and say so in the commit, instead of
+  adding a second path.
+
+
 - Branch layout (same in all three repositories):
 
 | Branch | Role |
@@ -318,4 +347,6 @@ container and their result, and anything left unverified or knowingly skipped.
       and its CI checks out this branch.
 - [ ] `git diff` reread; no `cargo clean`, no host artifacts, no `target/` noise.
 - [ ] If context was compacted: the summary keeps the task, the no-re-exploration
+- [ ] No legacy shim, alias or "keep the old name" field: what the change
+      replaces was deleted.
       context, the explicit rules and the next step.

@@ -79,6 +79,7 @@ fn flag(document: &Value, key: &str) -> bool {
     match document.get(key) {
         Some(Value::Bool(value)) => *value,
         Some(Value::Number(number)) => number.as_i64().is_some_and(|value| value != 0),
+        Some(Value::Decimal(number)) => !number.is_zero(),
         Some(Value::String(value)) => value == "1" || value.eq_ignore_ascii_case("true"),
         Some(Value::Null | Value::Array(_) | Value::Object(_)) | None => false,
     }
@@ -173,7 +174,33 @@ async fn sync_custom_field(pool: &Db, before: Option<&Value>, after: Option<&Val
             read_only: flag(document, "read_only"),
         })
         .await?;
-    mirror_list_flags(&store, &doctype, &fieldname, document).await
+    mirror_list_flags(&store, &doctype, &fieldname, document).await?;
+    mirror_link_filters(&store, &doctype, &fieldname, document).await
+}
+
+/// Write `link_filters` as the property setter the merge applies.
+///
+/// The canonical custom-field row has no `link_filters` column (adding one
+/// would need a migration); the property setter is the same mechanism
+/// `in_list_view`/`in_standard_filter` already use, and its write path
+/// validates the expression against the field it targets.
+async fn mirror_link_filters(
+    store: &CustomizationStore,
+    doctype: &str,
+    fieldname: &str,
+    document: &Value,
+) -> Result<()> {
+    let Some(raw) = document.get("link_filters").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    store
+        .set_property(PropertySetter {
+            doctype: doctype.to_string(),
+            fieldname: Some(fieldname.to_string()),
+            property: "link_filters".to_string(),
+            value: raw.trim().to_string(),
+        })
+        .await
 }
 
 async fn sync_property_setter(

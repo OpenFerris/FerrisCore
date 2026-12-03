@@ -55,6 +55,20 @@ mod types;
 // types are public so a caller can explain *why* a filter did not reach SQL.
 pub use types::{Plan, Residual, ResidualReason, is_column_field, is_filterable_field};
 
+/// Whether a document order value can be bound to its order column.
+///
+/// The engine builds a response cursor from a reconstructed row; if the value
+/// cannot be represented in the column's domain the next request would have to
+/// bind the wrong type (or a timestamp the column does not store). Asking here
+/// keeps a cursor the server issues always consumable.
+pub(crate) fn cursor_value_is_bindable(
+    field: &str,
+    value: &ferris_core::Value,
+    columns: &[ferris_schema::FieldMeta],
+) -> bool {
+    types::order_column_value(field, value, columns).is_some()
+}
+
 // The OR-group count and the `LIKE` escaper, re-exported only for the test
 // modules (`#[cfg(test)]`), which assert the planner agrees with the Rust
 // evaluator (DOC5) without reaching into a private module.

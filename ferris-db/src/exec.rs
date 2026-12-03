@@ -29,6 +29,7 @@ use ferris_core::{Error, Result, Value};
 use sqlx::{Decode, MySql, Postgres, Sqlite, Type};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// A statement bound for execution.
 #[derive(Clone)]
@@ -131,6 +132,11 @@ pub struct Db {
     /// opaque counter, not a connection string: the pool no longer exposes the
     /// URL, and a pointer would be invalid after the last handle drops.
     id: u64,
+    /// Statements slower than this (in milliseconds) are logged. `0` disables
+    /// the check. Carried by every clone.
+    slow_query_ms: u64,
+    /// Slow statements seen by this handle and its clones, since boot.
+    slow_queries: std::sync::Arc<AtomicU64>,
 }
 
 /// Source of [`Db::id`] values.
@@ -166,6 +172,8 @@ impl Db {
             pool,
             dialect,
             id: NEXT_DB_ID.fetch_add(1, Ordering::Relaxed),
+            slow_query_ms: config.slow_query_ms,
+            slow_queries: std::sync::Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -175,6 +183,8 @@ impl Db {
             pool,
             dialect,
             id: NEXT_DB_ID.fetch_add(1, Ordering::Relaxed),
+            slow_query_ms: ferris_core::config::default_slow_query_ms(),
+            slow_queries: std::sync::Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -227,14 +237,54 @@ impl Db {
         self.pool.acquire().await
     }
 
+    /// The effective slow-query threshold, in milliseconds (`0` disables it).
+    #[must_use]
+    pub const fn slow_query_ms(&self) -> u64 {
+        self.slow_query_ms
+    }
+
+    /// Replace the slow-query threshold for this handle and its future clones.
+    pub fn set_slow_query_ms(&mut self, milliseconds: u64) {
+        self.slow_query_ms = milliseconds;
+    }
+
+    /// Slow statements this handle (and its clones) have logged since boot.
+    #[must_use]
+    pub fn slow_queries(&self) -> u64 {
+        self.slow_queries.load(Ordering::Relaxed)
+    }
+
+    /// Log `sql` when it exceeded the configured threshold.
+    ///
+    /// `sql` is the statement **after** dialect rewriting and still carries its
+    /// placeholders (`?`, `$1`): no bound value reaches the log. The `DocType`
+    /// is the first `tab<Name>` the statement names, so an operator can group
+    /// slow reads by entity without parsing the query themselves.
+    fn note_slow(&self, started: Instant, sql: &str) {
+        let elapsed = started.elapsed();
+        if !is_slow(elapsed, self.slow_query_ms) {
+            return;
+        }
+        self.slow_queries.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            threshold_ms = self.slow_query_ms,
+            doctype = doctype_of(sql).unwrap_or("-"),
+            statement = sql,
+            "slow query"
+        );
+    }
+
     /// Run a statement, returning how many rows it changed.
     pub async fn execute(&self, stmt: &Stmt) -> Result<Affected> {
+        let started = Instant::now();
         let stmt = stmt.for_dialect(self.dialect);
         let result = match &self.pool {
             DbPool::Sqlite(pool) => driver::execute::<Sqlite, _>(pool, stmt.as_ref()).await,
             DbPool::Postgres(pool) => driver::execute::<Postgres, _>(pool, stmt.as_ref()).await,
             DbPool::MySql(pool) => driver::execute::<MySql, _>(pool, stmt.as_ref()).await,
         };
+        self.note_slow(started, stmt.sql());
         if let Err(error) = &result {
             tracing::debug!(statement = stmt.sql(), %error, "query failed");
         }
@@ -276,12 +326,14 @@ impl Db {
 
     /// Fetch every row.
     pub async fn fetch_all(&self, stmt: &Stmt) -> Result<Vec<Row>> {
+        let started = Instant::now();
         let stmt = stmt.for_dialect(self.dialect);
         let result = match &self.pool {
             DbPool::Sqlite(pool) => driver::fetch_all::<Sqlite, _>(pool, stmt.as_ref()).await,
             DbPool::Postgres(pool) => driver::fetch_all::<Postgres, _>(pool, stmt.as_ref()).await,
             DbPool::MySql(pool) => driver::fetch_all::<MySql, _>(pool, stmt.as_ref()).await,
         };
+        self.note_slow(started, stmt.sql());
         if let Err(error) = &result {
             tracing::debug!(statement = stmt.sql(), %error, "query failed");
         }
@@ -290,6 +342,7 @@ impl Db {
 
     /// Fetch the first row, or `None` when there is none.
     pub async fn fetch_optional(&self, stmt: &Stmt) -> Result<Option<Row>> {
+        let started = Instant::now();
         let stmt = stmt.for_dialect(self.dialect);
         let result = match &self.pool {
             DbPool::Sqlite(pool) => driver::fetch_optional::<Sqlite, _>(pool, stmt.as_ref()).await,
@@ -298,6 +351,7 @@ impl Db {
             }
             DbPool::MySql(pool) => driver::fetch_optional::<MySql, _>(pool, stmt.as_ref()).await,
         };
+        self.note_slow(started, stmt.sql());
         if let Err(error) = &result {
             tracing::debug!(statement = stmt.sql(), %error, "query failed");
         }
@@ -306,12 +360,14 @@ impl Db {
 
     /// Fetch exactly one row, erroring when there is none.
     pub async fn fetch_one(&self, stmt: &Stmt) -> Result<Row> {
+        let started = Instant::now();
         let stmt = stmt.for_dialect(self.dialect);
         let result = match &self.pool {
             DbPool::Sqlite(pool) => driver::fetch_one::<Sqlite, _>(pool, stmt.as_ref()).await,
             DbPool::Postgres(pool) => driver::fetch_one::<Postgres, _>(pool, stmt.as_ref()).await,
             DbPool::MySql(pool) => driver::fetch_one::<MySql, _>(pool, stmt.as_ref()).await,
         };
+        self.note_slow(started, stmt.sql());
         if let Err(error) = &result {
             tracing::debug!(statement = stmt.sql(), %error, "query failed");
         }
@@ -328,6 +384,7 @@ impl Db {
             + Decode<'r, MySql>
             + Type<MySql>,
     {
+        let started = Instant::now();
         let stmt = stmt.for_dialect(self.dialect);
         let result = match &self.pool {
             DbPool::Sqlite(pool) => driver::fetch_scalar::<Sqlite, _, T>(pool, stmt.as_ref()).await,
@@ -336,6 +393,7 @@ impl Db {
             }
             DbPool::MySql(pool) => driver::fetch_scalar::<MySql, _, T>(pool, stmt.as_ref()).await,
         };
+        self.note_slow(started, stmt.sql());
         if let Err(error) = &result {
             tracing::debug!(statement = stmt.sql(), %error, "query failed");
         }
@@ -502,6 +560,46 @@ impl Db {
     pub async fn begin(&self) -> Result<Tx> {
         Tx::begin(&self.pool).await
     }
+}
+
+/// Whether a statement of `elapsed` crosses the slow-query threshold.
+///
+/// A threshold of `0` disables the check, so an operator can silence the log
+/// without recompiling.
+#[must_use]
+pub fn is_slow(elapsed: Duration, threshold_ms: u64) -> bool {
+    threshold_ms != 0 && elapsed >= Duration::from_millis(threshold_ms)
+}
+
+/// The `DocType` whose table a statement names first, when it names one.
+///
+/// The engine writes `tab<DocType>` with the whitespace stripped (`Path Log`
+/// becomes `tabPathLog`), which is what this returns without the `tab` prefix.
+/// It is a best-effort label for a log line, never an authorization input; SQL
+/// that names no document table answers `None`.
+#[must_use]
+pub fn doctype_of(sql: &str) -> Option<&str> {
+    let bytes = sql.as_bytes();
+    let mut index = 0;
+    while index + 3 < bytes.len() {
+        let window = &bytes[index..index + 3];
+        if window.eq_ignore_ascii_case(b"tab") {
+            let start = index + 3;
+            if bytes.get(start).is_some_and(|byte| is_identifier(*byte)) {
+                let end = bytes[start..]
+                    .iter()
+                    .position(|byte| !is_identifier(*byte))
+                    .map_or(bytes.len(), |offset| start + offset);
+                return Some(&sql[start..end]);
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+const fn is_identifier(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
 /// The statement that counts the rows `stmt` matches.

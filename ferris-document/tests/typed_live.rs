@@ -48,6 +48,7 @@ fn configs() -> Vec<(&'static str, DatabaseConfig)> {
                 connect_timeout_secs: 10,
                 idle_timeout_secs: 30,
                 max_lifetime_secs: 300,
+                slow_query_ms: 500,
                 ssl_mode: SslMode::Disable,
                 schema: None,
             },
@@ -74,6 +75,7 @@ fn configs() -> Vec<(&'static str, DatabaseConfig)> {
                 connect_timeout_secs: 10,
                 idle_timeout_secs: 30,
                 max_lifetime_secs: 300,
+                slow_query_ms: 500,
                 ssl_mode: SslMode::Disable,
                 schema: None,
             },
@@ -162,7 +164,11 @@ async fn typed_columns_and_child_rows_round_trip_on_the_live_engines() {
             .unwrap_or_else(|error| panic!("{label} select parent: {error}"));
         assert_eq!(row.opt_str("title").as_deref(), Some("live"), "{label}");
         assert_eq!(row.opt_i64("qty"), Some(3), "{label}");
-        assert_eq!(row.opt_decimal_f64("price"), Some(12.5), "{label}");
+        assert_eq!(
+            row.opt_decimal("price"),
+            Some(rust_decimal::Decimal::new(125, 1)),
+            "{label}"
+        );
         assert_eq!(row.opt_bool("active"), Some(true), "{label}");
         assert_eq!(
             row.opt_date("due").as_deref(),

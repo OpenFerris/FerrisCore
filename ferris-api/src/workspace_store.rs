@@ -1172,6 +1172,32 @@ mod tests {
         ferris_schema::register_doctype(roles);
     }
 
+    /// `Workspace.roles` (the `Has Role` child table) narrows a page that would
+    /// otherwise be public. It is a filter over the viewer's `User.roles`, never
+    /// a grant: a role row cannot give an account a role it does not hold.
+    #[test]
+    fn workspace_roles_admit_only_holders() {
+        let flags = WorkspaceFlags {
+            public: true,
+            standard: true,
+            roles: vec!["Desk User".into()],
+            ..WorkspaceFlags::default()
+        };
+        let mut holder = ferris_auth::User::system_user("ana@local".into(), "Ana".into());
+        holder.roles = vec!["Desk User".into()];
+        assert!(visible_to(&flags, Some(&holder)));
+
+        let mut outsider = ferris_auth::User::system_user("bo@local".into(), "Bo".into());
+        outsider.roles = vec!["Website User".into()];
+        assert!(!visible_to(&flags, Some(&outsider)));
+
+        outsider.roles.push("System Manager".into());
+        assert!(
+            visible_to(&flags, Some(&outsider)),
+            "an administrator sees every page"
+        );
+    }
+
     /// C7: `User.allow_modules` hides a workspace whose module is outside the
     /// whitelist, while an empty list keeps every module visible and an
     /// administrator is never narrowed.
@@ -1408,6 +1434,24 @@ mod tests {
         let engine = DocumentEngine::new(db.clone());
         let meta = ferris_schema::get_doctype(WORKSPACE);
         let ctx = context(meta.as_deref());
+        // The parent page is a real `Link` to another `Workspace`, so the test
+        // has to create the parent it references (the strict link check is part
+        // of the write path now).
+        engine
+            .create_owned_by(
+                &ctx,
+                "ada@example.com",
+                Value::from_json(serde_json::json!({
+                    "name": "probe-root",
+                    "label": "Probe Root",
+                    "title": "Probe Root",
+                    "module": "Probe",
+                    "type": "Workspace",
+                    "standard": true,
+                })),
+            )
+            .await
+            .unwrap();
         let body = Value::from_json(serde_json::json!({
             "name": "page-probe",
             "label": "Page Probe",

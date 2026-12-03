@@ -20,7 +20,7 @@ mod server;
 
 pub use apps::AppsConfig;
 pub use auth::{AuthConfig, OAuthConfig, OAuthProvider};
-pub use database::{DatabaseConfig, DatabaseType, SslMode};
+pub use database::{DatabaseConfig, DatabaseType, SslMode, default_slow_query_ms};
 pub use email::{EmailAccountConfig, EmailConfig};
 pub use features::{FeatureFlags, SecretsConfig};
 pub use files::{AzureConfig, FilesConfig, GcsConfig, S3Config, StorageBackend};

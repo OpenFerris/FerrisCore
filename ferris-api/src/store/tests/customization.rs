@@ -181,3 +181,63 @@ async fn the_doctype_list_flag_is_mirrored_as_a_property_setter() {
     })
     .await;
 }
+
+/// A custom `Link` field carries its `link_filters` through the `Custom Field`
+/// DocType: the bridge writes it as the property setter the merge applies, and
+/// an expression the engine cannot parse is refused instead of stored.
+#[tokio::test]
+async fn a_custom_link_field_link_filters_reaches_effective_meta() {
+    register_probe();
+    ferris_schema::doctypes::register_doctypes();
+    let pool = pool().await;
+    DocStore::init(&pool).unwrap();
+
+    ferris_document::with_user(Some(admin()), async {
+        DocStore::create(
+            &pool,
+            "Custom Field",
+            ferris_core::value!({
+                "dt": "Probe",
+                "fieldname": "related",
+                "label": "Related",
+                "fieldtype": "Link",
+                "options": "Probe",
+                "link_filters": r#"[["status","equals","Open"]]"#
+            }),
+        )
+        .await
+        .expect("a Link custom field with filters is accepted");
+
+        let meta = ferris_schema::effective_meta(&pool, "Probe")
+            .await
+            .unwrap()
+            .expect("Probe is registered");
+        let field = meta
+            .fields
+            .iter()
+            .find(|field| field.fieldname == "related")
+            .expect("the custom field is effective");
+        assert_eq!(
+            field.link_filters.as_deref(),
+            Some(r#"[["status","equals","Open",false]]"#)
+        );
+
+        let refused = DocStore::create(
+            &pool,
+            "Custom Field",
+            ferris_core::value!({
+                "dt": "Probe",
+                "fieldname": "broken_link",
+                "fieldtype": "Link",
+                "options": "Probe",
+                "link_filters": r#"[["status","=","Open"]]"#
+            }),
+        )
+        .await;
+        assert!(
+            refused.is_err(),
+            "an operator the engine does not know must be refused"
+        );
+    })
+    .await;
+}

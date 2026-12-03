@@ -133,6 +133,12 @@ pub enum ResidualReason {
     /// Rust (`equals 12:34` matches `12:34:56`). A `Datetime` column stores the
     /// literal text, so the SQL comparison cannot reproduce that.
     TimestampNotPushed,
+    /// The field is an exact decimal and the operator is a range/order on
+    /// SQLite. A new SQLite table stores decimals as canonical `TEXT`, where
+    /// `>`/`<` are lexicographic (`"10" < "9"`); pushing one would change the
+    /// row set. Postgres/MySQL store `NUMERIC`/`DECIMAL` and push it; SQLite
+    /// keeps the exact comparison in Rust (`filters::cmp` parses `Decimal`).
+    DecimalNotOrderedInSqlite,
 }
 
 impl ResidualReason {
@@ -152,6 +158,9 @@ impl ResidualReason {
             Self::TimestampNotPushed => {
                 "timestamp comparison uses the filter's precision, which the text column cannot express"
             }
+            Self::DecimalNotOrderedInSqlite => {
+                "exact decimal range/order stays in Rust on SQLite; a TEXT column would compare lexicographically"
+            }
         }
     }
 }
@@ -160,6 +169,20 @@ impl ResidualReason {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum OrderKey {
     Column(String),
+}
+
+/// The last row of a keyset page, already in the order column's representation.
+///
+/// The ordering pair is `(column, name)` with `name` always ascending, which is
+/// the same total order the paging `ORDER BY` emits. Keeping the pair typed
+/// here (rather than re-reading it from a document) is what makes the SQL
+/// predicate and the Rust fallback agree.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct KeyCursor {
+    pub column: String,
+    pub value: Value,
+    pub name: String,
+    pub desc: bool,
 }
 
 /// The SQL half of a list request: a `WHERE` body, an `ORDER BY` and a page.
@@ -181,6 +204,9 @@ pub struct Plan {
     /// plan rather than only in the returned [`Residual`] list so
     /// [`Plan::is_complete`] cannot disagree with what `build` reported.
     pub(crate) residual: usize,
+    /// The keyset boundary for a cursor page (`None` on the first page, and
+    /// whenever ordering happens in Rust).
+    pub(crate) keyset: Option<KeyCursor>,
 }
 
 /// The `SMALLINT` a `docstatus` word is stored as.
@@ -346,6 +372,11 @@ pub(super) fn is_numeric_column(field: &FieldMeta) -> bool {
     matches!(fieldtype(field), "Int" | "Float" | "Currency" | "Percent")
 }
 
+/// Whether the column stores an exact decimal (`Currency`/`Percent`).
+pub(super) fn is_decimal_column(field: &FieldMeta) -> bool {
+    matches!(fieldtype(field), "Currency" | "Percent")
+}
+
 /// Whether the column stores text, so `LIKE` has the Rust evaluator's meaning.
 pub(super) fn is_text_column(field: &FieldMeta) -> bool {
     !is_numeric_column(field) && fieldtype(field) != "Check"
@@ -364,6 +395,10 @@ fn float_value(value: &Value) -> Option<f64> {
         .as_f64()
         .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))?;
     number.is_finite().then_some(number)
+}
+
+fn decimal_value(value: &Value) -> Option<rust_decimal::Decimal> {
+    value.as_decimal()
 }
 
 fn bool_value(value: &Value) -> Option<bool> {
@@ -398,8 +433,41 @@ fn text_value(value: &Value) -> Option<String> {
 pub(super) fn coerce_column_value(field: &FieldMeta, value: &Value) -> Option<Value> {
     match fieldtype(field) {
         "Int" => int_value(value).map(Value::from),
-        "Float" | "Currency" | "Percent" => float_value(value).map(Value::from),
+        "Float" => float_value(value).map(Value::from),
+        // Normalize so a SQLite `TEXT` equality compares the same canonical
+        // bytes the write path stored (`100.00` and `100` are one value).
+        "Currency" | "Percent" => {
+            decimal_value(value).map(|value| Value::Decimal(value.normalize()))
+        }
         "Check" => bool_value(value).map(Value::from),
+        _ => text_value(value).map(Value::from),
+    }
+}
+
+/// A document order value as the value its order column compares.
+///
+/// `creation`/`modified` are RFC 3339 on the document and epoch seconds on
+/// disk; `docstatus` is a word on the document and a `SMALLINT` on disk. A
+/// keyset predicate binds against the column, so the cursor has to travel in
+/// the column's domain or PostgreSQL rejects the comparison and SQLite compares
+/// text against an integer (which matches nothing).
+///
+/// `None` means the value cannot be represented: a keyset cursor for that row
+/// is refused rather than silently binding the wrong domain.
+pub(super) fn order_column_value(
+    field: &str,
+    value: &Value,
+    columns: &[FieldMeta],
+) -> Option<Value> {
+    if let Some(declared) = declared_column(columns, field) {
+        return coerce_column_value(declared, value);
+    }
+    match field {
+        "docstatus" => docstatus_code(value).map(Value::from),
+        "creation" | "modified" => value
+            .as_str()
+            .and_then(timestamp_range)
+            .map(|(start, _span)| Value::from(start)),
         _ => text_value(value).map(Value::from),
     }
 }

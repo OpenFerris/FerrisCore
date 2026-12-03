@@ -87,6 +87,7 @@ impl DocumentEngine {
         // a version failure reported an error for a document that was already
         // stored. The transaction is opened after the lazily-created tables, so
         // no DDL runs on it.
+        super::fetch::warm(self, shape.meta.as_ref()).await?;
         let mut tx = self.db.begin().await?;
         let outcome = {
             let mut sink = WriteSink::Tx(&mut tx);
@@ -100,25 +101,25 @@ impl DocumentEngine {
                     pre_authorized: Some(PreAuthorized {
                         owner: owner.clone(),
                     }),
-                    run_after: false,
                     shape: &shape,
                 },
             )
             .await
         };
         match outcome {
-            Ok(mut document) => {
+            Ok(mut updated) => {
                 tx.commit().await?;
                 // After-hooks run once the row is committed so a hook that
                 // re-enters the engine (milestone, dashlink) can see it.
-                let submitted = document
-                    .get("docstatus")
-                    .and_then(Value::as_str)
-                    .map(docstatus_from_str)
-                    .is_some_and(DocStatus::is_submitted);
-                let changed = document_changed(&stored, &document);
-                run_update_after_hooks(ctx, name, &mut document, submitted, changed).await?;
-                Ok(document)
+                run_update_after_hooks(
+                    ctx,
+                    name,
+                    &mut updated.document,
+                    updated.submitted,
+                    updated.changed,
+                )
+                .await?;
+                virtual_read(ctx, updated.document)
             }
             Err(error) => {
                 let _ = tx.rollback().await;
@@ -130,7 +131,11 @@ impl DocumentEngine {
     /// [`Self::update`] through an explicit [`WriteSink`]: the pool for a
     /// single call, `apply`'s open transaction for a batch. `table` is already
     /// ensured by the caller.
-    #[allow(clippy::unused_self)] // kept a method so `update`/`apply` share one path
+    ///
+    /// The returned [`UpdatedDocument`] is the row as written but **not**
+    /// projected and with no after-hook run: the caller owns both, so a batch
+    /// can fire them once its transaction commits (a rolled-back batch must not
+    /// announce a row it threw away).
     pub(super) async fn update_via(
         &self,
         sink: &mut WriteSink<'_>,
@@ -138,7 +143,7 @@ impl DocumentEngine {
         ctx: &EngineContext<'_>,
         name: &str,
         data: Value,
-    ) -> Result<Value> {
+    ) -> Result<UpdatedDocument> {
         // A batch (`apply`) resolves the shape here, before it reads or writes
         // the row; the metadata cache makes it the same value `ensure_table`
         // just used.
@@ -151,7 +156,6 @@ impl DocumentEngine {
             data,
             UpdateMode {
                 pre_authorized: None,
-                run_after: true,
                 shape: &shape,
             },
         )
@@ -176,10 +180,9 @@ impl DocumentEngine {
         name: &str,
         data: Value,
         mode: UpdateMode<'_>,
-    ) -> Result<Value> {
+    ) -> Result<UpdatedDocument> {
         let UpdateMode {
             pre_authorized,
-            run_after,
             shape,
         } = mode;
         // The helpers below read `ctx.meta`; use the effective declaration so a
@@ -215,6 +218,9 @@ impl DocumentEngine {
             Value::Object(map) => map,
             _ => ferris_core::Map::new(),
         };
+        // The fields the body named. An explicit `null` is a choice ("clear
+        // it"), so it is excluded from both default filling and fetching.
+        let explicit: HashSet<String> = incoming_fields.keys().cloned().collect();
 
         // Reject any attempt to move a system field, *before* the merge, so the
         // authorization below can never observe a caller-supplied `owner`. The
@@ -278,6 +284,24 @@ impl DocumentEngine {
             }
         }
 
+        // Defaults and `fetch_from` are write-time metadata, but a save is not
+        // an insert: a field that already holds a value is never replaced, and
+        // the body wins over both. They run only on a draft — filling a field
+        // would otherwise trip the post-submit lock below. A `null` in the body
+        // is an explicit clear and is skipped.
+        if docstatus_from_str(
+            field_str(&stored, "docstatus")
+                .as_deref()
+                .unwrap_or("draft"),
+        ) == DocStatus::Draft
+        {
+            super::super::defaults::apply_update_defaults(ctx, &mut merged, &explicit)?;
+            if let Some(meta) = ctx.meta {
+                super::fetch::apply_fetches(self, sink, ctx, meta, &mut merged, Some(&explicit))
+                    .await?;
+            }
+        }
+
         // §C5: post-submit lock. `docstatus` was already pinned above; this
         // stops a submitted row from being silently rewritten (only
         // `allow_on_submit` fields survive) and a cancelled row from being
@@ -326,6 +350,13 @@ impl DocumentEngine {
         if let Some(meta) = ctx.meta {
             crate::validation::validate_update_rules(meta, &stored, &document)?;
         }
+
+        // The merged document's Links are checked before the write, on the
+        // transaction's own connection. Validating the merged state (not just
+        // the incoming keys) is deliberate: a stored link whose target was
+        // deleted must resurface instead of letting an unrelated edit bless
+        // the dangling reference.
+        validate_links(sink, &ctx.doctype, shape, &document).await?;
 
         // Measured after the before-save hooks: they are allowed to compute
         // fields, and only the values about to be persisted are a real change.
@@ -377,10 +408,15 @@ impl DocumentEngine {
         // transition only once the row is written, so a rolled-back save cannot
         // announce a state change that never happened.
         emit_workflow_move(ctx, workflow_move.as_ref());
-        if run_after {
-            run_update_after_hooks(ctx, name, &mut document, submitted, changed).await?;
-        }
-        virtual_read(ctx, document)
+        // The after-save points and the virtual projection belong to the caller:
+        // `update` runs them after `COMMIT`, and `apply` after its whole batch
+        // commits. Running them here would let a reverted batch announce (and
+        // let a hook observe) a row that never existed.
+        Ok(UpdatedDocument {
+            document,
+            submitted,
+            changed,
+        })
     }
 
     /// Reuse a matching pre-transaction authorization, or authorize now.
@@ -403,9 +439,9 @@ impl DocumentEngine {
 /// Run the after-save points against a committed row.
 ///
 /// Shared by the transactional [`DocumentEngine::update`] (after `COMMIT`) and
-/// [`DocumentEngine::update_via`] (inside the batch transaction). Keeping one
+/// the batch runner in `apply` (after the whole batch commits). Keeping one
 /// implementation means the event order cannot drift between the two paths.
-async fn run_update_after_hooks(
+pub(super) async fn run_update_after_hooks(
     ctx: &EngineContext<'_>,
     name: &str,
     document: &mut Value,
@@ -433,16 +469,26 @@ struct PreAuthorized {
     owner: Option<String>,
 }
 
+/// A row written by [`DocumentEngine::update_via`], before its after-hooks and
+/// virtual projection.
+///
+/// `submitted` comes from the **stored** status (never the untrusted body) and
+/// `changed` from the before-save state; both decide which after-save points
+/// run, so they travel with the document to the caller that owns the commit.
+pub(super) struct UpdatedDocument {
+    pub(super) document: Value,
+    pub(super) submitted: bool,
+    pub(super) changed: bool,
+}
+
 /// How an in-transaction update differs from the batch path.
 ///
-/// Bundled so the write entry point keeps a readable arity: `update` already
-/// authorized and runs its after-hooks once the row is committed, while `apply`
-/// leaves both to the batch transaction.
+/// Bundled so the write entry point keeps a readable arity: the authorization
+/// decision `update` already made, and the physical shape resolved once and
+/// shared with the row read. The after-hooks are always the caller's job.
 struct UpdateMode<'a> {
     /// The decision `update` made before opening the transaction.
     pre_authorized: Option<PreAuthorized>,
-    /// Whether the after-save hooks run before the transaction closes.
-    run_after: bool,
     /// The physical shape, resolved once and shared with the row read.
     shape: &'a DocShape,
 }

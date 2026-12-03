@@ -114,6 +114,19 @@ pub fn register_doctypes() {
 mod tests {
     use super::*;
 
+    /// `DocType` and `DocField` carry the storage contract; the static list
+    /// must protect them before this crate registers.
+    #[test]
+    fn document_doctypes_are_statically_reserved() {
+        for meta in doctype_metas() {
+            assert!(
+                ferris_schema::is_reserved_doctype_name(&meta.name),
+                "{} is missing from RESERVED_DOCTYPE_NAMES",
+                meta.name
+            );
+        }
+    }
+
     #[test]
     fn doc_type_is_a_first_class_doctype_in_the_build_module() {
         let meta = doc_type_meta();

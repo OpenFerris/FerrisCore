@@ -195,6 +195,11 @@ pub struct FieldMeta {
     pub label: Option<String>,
     pub fieldtype: String,
     pub options: Option<String>,
+    /// Narrowing for a `Link` field's picker: a JSON list of
+    /// `[field, operator, value, or?]` rows, the same grammar the list views
+    /// send. The server applies it on top of the caller's permissions, never
+    /// instead of them. See [`crate::registry::normalize_link_filters`].
+    pub link_filters: Option<String>,
     pub default: Option<String>,
     pub reqd: bool,
     pub read_only: bool,

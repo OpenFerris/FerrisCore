@@ -307,7 +307,24 @@ fn assert_reserved(result: ferris_core::Result<()>, name: &str) {
 #[test]
 fn reserved_names_are_refused_before_the_framework_registers_them() {
     let registry = SchemaRegistry::new();
-    for name in ["User", "Role", "DocPerm", "Session", "DocType", "File"] {
+    for name in [
+        "User",
+        "Role",
+        "DocPerm",
+        "Session",
+        "DocType",
+        "File",
+        "Communication",
+        "Email Queue",
+        "Notification",
+        "ToDo",
+        "Tag",
+        "Event",
+        "Dashboard Settings",
+        "App Version",
+        "Report",
+        "Print Format",
+    ] {
         assert_reserved(registry.try_register_app("crm", named(name, "crm")), name);
     }
     // Normalization closes the whitespace/case spelling of the same name.
@@ -376,18 +393,33 @@ fn app_ownership_is_exclusive_and_the_host_sets_the_module() {
 #[test]
 fn a_doctype_cannot_collide_on_the_physical_table() {
     let registry = SchemaRegistry::new();
-    registry.register(named("ToDo", "Desk"));
-    match registry.try_register_app("crm", named("To Do", "crm")) {
+    registry.register(named("Probe Item", "Desk"));
+    match registry.try_register_app("crm", named("ProbeItem", "crm")) {
         Err(ferris_core::Error::Schema(ferris_core::SchemaError::DocTypeTableCollision {
             name,
             other,
             table,
         })) => {
-            assert_eq!(name, "To Do");
-            assert_eq!(other, "ToDo");
-            assert_eq!(table, "tabToDo");
+            assert_eq!(name, "ProbeItem");
+            assert_eq!(other, "Probe Item");
+            assert_eq!(table, "tabProbeItem");
         }
         other => panic!("expected DocTypeTableCollision, got {other:?}"),
+    }
+}
+
+/// The static list is the pre-registration defense, so every DocType this
+/// crate compiles must be in it. The feature crates keep the same test against
+/// their own declarations; a name that reaches the registry without a static
+/// reservation is a window an app could take first.
+#[test]
+fn every_schema_doctype_name_is_statically_reserved() {
+    for meta in crate::doctypes::doctype_metas() {
+        assert!(
+            super::reserved::is_reserved_doctype_name(&meta.name),
+            "{} is declared but missing from RESERVED_DOCTYPE_NAMES",
+            meta.name
+        );
     }
 }
 
@@ -484,4 +516,57 @@ fn app_doctypes_are_validated_before_registration() {
     registry
         .validate_app_doctype("crm", &valid)
         .expect("a clean declaration is accepted");
+}
+
+/// A declared `Link` may narrow its picker, but only with the list-filter
+/// grammar and only over fields the target stores.
+#[test]
+fn link_filters_are_validated_with_the_target_metadata() {
+    const TARGET: &str = "LinkFilterValidateTarget";
+    crate::register_doctype(DoctypeMeta {
+        name: TARGET.to_string(),
+        module: "Test".to_string(),
+        fields: vec![
+            FieldMeta::data("status"),
+            FieldMeta::section_break("layout"),
+        ],
+        ..Default::default()
+    });
+
+    let link = |filters: &str| {
+        let mut meta = named("LinkFilterValidateSource", "crm");
+        meta.fields = vec![
+            FieldMeta::data("title"),
+            FieldMeta::link("target", TARGET).link_filters(filters),
+        ];
+        meta
+    };
+
+    let registry = SchemaRegistry::new();
+    registry
+        .validate_app_doctype("crm", &link(r#"[["status","equals","Open"]]"#))
+        .expect("a filter over a target column is accepted");
+
+    for invalid in [
+        r#"[["status","=","Open"]]"#,
+        r#"[["status","regex","Open"]]"#,
+        r#"[["missing","equals","Open"]]"#,
+        r#"[["layout","equals","x"]]"#,
+        "not json",
+    ] {
+        assert!(
+            registry
+                .validate_app_doctype("crm", &link(invalid))
+                .is_err(),
+            "{invalid} should be refused"
+        );
+    }
+
+    let mut non_link = named("LinkFilterValidateOther", "crm");
+    non_link.fields =
+        vec![FieldMeta::data("title").link_filters(r#"[["status","equals","Open"]]"#)];
+    assert!(
+        registry.validate_app_doctype("crm", &non_link).is_err(),
+        "link_filters on a non-Link field is refused"
+    );
 }

@@ -139,7 +139,9 @@ pub async fn set_grant(
     }
     // The first grant for a role clones that role's current rule, so an
     // override never silently drops the read/write/... rights it did not mean
-    // to touch. `select` stays 0: the row replaces only the same permlevel.
+    // to touch. `replace_standard` stays 0: the row replaces only the same
+    // permlevel. `select` is copied from the cloned rule as the ordinary
+    // Select right, never as a merge marker.
     let mut rule = rules
         .iter()
         .find(|existing| existing.role == role && existing.permlevel == 0)
@@ -254,10 +256,11 @@ async fn find_custom_row(
 
 /// Rewrite only the `custom_permissions` column of a stored row.
 ///
-/// The rest of the row (the role's rights, `select`, `permlevel`) is left
-/// untouched, so granting a permission type cannot silently drop a right. The
-/// effective metadata embeds `Custom DocPerm`, so a write bumps the generation
-/// exactly like the generic `DocStore` path does.
+/// The rest of the row (the role's rights, `select` as a right,
+/// `replace_standard`, `permlevel`) is left untouched, so granting a permission
+/// type cannot silently drop a right. The effective metadata embeds
+/// `Custom DocPerm`, so a write bumps the generation exactly like the generic
+/// `DocStore` path does.
 async fn persist_row(
     pool: &Db,
     doctype: &str,
@@ -306,7 +309,8 @@ fn rule_payload(rule: &PermissionRule, doctype: &str) -> Result<Value> {
         "import": rule.import,
         "export": rule.export,
         "if_owner": rule.if_owner,
-        "select": false,
+        "select": rule.select,
+        "replace_standard": false,
         "custom_permissions": serialized_list(&rule.custom_permissions)?,
     })))
 }

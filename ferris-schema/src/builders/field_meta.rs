@@ -342,6 +342,17 @@ impl FieldMeta {
         self
     }
 
+    /// Narrow a `Link` picker with the list-filter grammar:
+    /// `[[field, operator, value, or?], …]`.
+    ///
+    /// Validated when the `DocType` is registered and again when the server
+    /// applies it to a picker request.
+    #[must_use]
+    pub fn link_filters(mut self, filters: impl Into<String>) -> Self {
+        self.link_filters = Some(filters.into());
+        self
+    }
+
     /// Mark the field read-only.
     #[must_use]
     pub fn read_only(mut self) -> Self {

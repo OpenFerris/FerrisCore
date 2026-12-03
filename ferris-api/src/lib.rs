@@ -3,6 +3,7 @@
 pub mod activity;
 pub mod aggregate;
 pub mod api_keys;
+pub mod app_metadata;
 pub mod auth_sessions;
 pub mod authz;
 pub mod collab;
@@ -36,6 +37,7 @@ pub mod password_policy;
 pub mod permission_admin;
 pub mod preferences;
 pub mod recovery;
+pub mod report_filters;
 pub mod router;
 pub mod rpc;
 pub mod seed;

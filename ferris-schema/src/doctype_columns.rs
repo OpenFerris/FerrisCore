@@ -61,7 +61,8 @@ fn normalized_fieldtype(field: &FieldMeta) -> &str {
 /// | `Data`, `Select`, `Link`, `Dynamic Link`, `Attach`, `Table MultiSelect` | `VARCHAR(255)` |
 /// | `Small Text`, `Text`, `Long Text`, `Text Editor`, `Code`, `JSON` | `TEXT` |
 /// | `Int` | `BIGINT` |
-/// | `Float`, `Currency`, `Percent` | `DOUBLE` |
+/// | `Float` | `DOUBLE` |
+/// | `Currency`, `Percent` | `NUMERIC(21,9)`/`DECIMAL(21,9)` (`TEXT` on SQLite) |
 /// | `Check` | `BOOLEAN` |
 /// | `Date` | `DATE` (`TEXT` on SQLite) |
 /// | `Datetime` | `TIMESTAMP`/`DATETIME` (`TEXT` on SQLite) |
@@ -69,11 +70,11 @@ fn normalized_fieldtype(field: &FieldMeta) -> &str {
 /// | Other known fieldtypes (`Time`, `Rating`, `Color`, `File`, …) | `TEXT` |
 ///
 /// The concrete driver per backend decodes `BOOLEAN`, `DATE` and `NUMERIC`
-/// natively; SQLite keeps `TEXT` for dates (it has no date storage class) and
-/// `NUMERIC` affinity for money.
+/// natively; SQLite keeps `TEXT` for dates and exact decimals because it has
+/// neither storage class.
 /// `Date`/`Datetime` use the native type on Postgres/MySQL and `TEXT` on
 /// SQLite. `Float` is approximate (`DOUBLE PRECISION`/`DOUBLE`/`REAL`), while
-/// `Currency`/`Percent` are exact (`NUMERIC(21,9)`/`DECIMAL(21,9)`/`NUMERIC`).
+/// `Currency`/`Percent` are exact (`NUMERIC(21,9)`/`DECIMAL(21,9)`/`TEXT`).
 /// The bind path casts the ISO/decimal text per dialect.
 ///
 /// # Errors
@@ -107,12 +108,20 @@ fn column_type(fieldtype: &str, dialect: Dialect) -> Result<&'static str> {
             Dialect::MySQL => "DOUBLE",
             Dialect::SQLite => "REAL",
         },
-        // Money is exact. SQLite has no decimal storage class; `NUMERIC`
-        // affinity keeps the value as a real/integer and the getter widens it.
+        // Money is exact. Postgres/MySQL have a native fixed-point type.
+        // SQLite has no decimal storage class: `NUMERIC` affinity would rewrite
+        // the text to a REAL and lose cents, so a new SQLite table stores the
+        // canonical decimal **string** in a `TEXT` column. Reads parse it into
+        // `Value::Decimal`; an old `NUMERIC`/`REAL` column is still read
+        // tolerantly (see `ferris_db::Row::opt_decimal`). A table whose SQLite
+        // affinity still coerces text to REAL keeps the old on-disk shape:
+        // Ferris is greenfield (`0.x`) and has no migration that rebuilds it.
+        // Development databases are recreated, and every new table is born in
+        // `TEXT`, which is the only spelling with full on-disk exactness.
         "Currency" | "Percent" => match dialect {
             Dialect::Postgres => "NUMERIC(21,9)",
             Dialect::MySQL => "DECIMAL(21,9)",
-            Dialect::SQLite => "NUMERIC",
+            Dialect::SQLite => "TEXT",
         },
         "Check" => "BOOLEAN",
         // SQLite stores dates as ISO-8601 text (`TEXT` affinity); the driver

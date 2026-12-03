@@ -168,6 +168,7 @@ fn scalar_string(value: &Value) -> String {
         Value::String(text) => text.clone(),
         Value::Bool(flag) => flag.to_string(),
         Value::Number(number) => number.to_string(),
+        Value::Decimal(number) => ferris_core::canonical_decimal(*number),
         Value::Null | Value::Array(_) | Value::Object(_) => String::new(),
     }
 }
@@ -191,6 +192,7 @@ fn truthy(value: Option<&Value>) -> bool {
         Some(Value::Bool(flag)) => *flag,
         Some(Value::String(text)) => matches!(text.trim(), "1" | "true" | "True" | "yes" | "Yes"),
         Some(Value::Number(number)) => number.as_i64().is_some_and(|number| number != 0),
+        Some(Value::Decimal(number)) => !number.is_zero(),
         Some(Value::Null | Value::Array(_) | Value::Object(_)) | None => false,
     }
 }

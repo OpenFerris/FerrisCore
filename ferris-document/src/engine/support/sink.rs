@@ -137,9 +137,9 @@ impl WriteSink<'_> {
 }
 
 /// A document fully prepared for its row write: name, owner, docstatus and
-/// the before-insert hook output all resolved. `write_prepared` is the only
-/// step left, so `insert` (one row) and `create_bulk` (one transaction) share
-/// the exact same write path.
+/// the before-insert hook output all resolved. `insert_row` is the only step
+/// left, so `insert` (one row) and the batch paths share the exact same write
+/// path.
 pub(crate) struct PreparedInsert {
     pub(in crate::engine) table: String,
     pub(in crate::engine) name: String,
@@ -154,17 +154,6 @@ pub(crate) struct PreparedInsert {
     /// transaction cannot name its `Db` and the write path must not probe DDL
     /// from inside one.
     pub(in crate::engine) index_search: bool,
-}
-
-/// Run one prepared insert through `sink`, then the after-insert lifecycle.
-pub(in crate::engine) async fn write_prepared(
-    sink: &mut WriteSink<'_>,
-    prepared: &PreparedInsert,
-    ctx: &EngineContext<'_>,
-) -> Result<Value> {
-    let mut document = insert_row(sink, prepared, ctx).await?;
-    run_after_insert_hooks(ctx, &prepared.name, &mut document).await?;
-    Ok(virtual_read(ctx, document)?)
 }
 
 /// Write only the document row (no after-hooks, no virtual projection).
@@ -260,10 +249,11 @@ pub(in crate::engine) async fn insert_row(
 
 /// Run the after-insert points against a committed row.
 ///
-/// Kept separate from [`insert_row`] so the transactional create path can call
-/// it after `COMMIT`; the batch paths call it through [`write_prepared`] while
-/// their transaction is open. The hooks observe the row as inserted; a hook
-/// that writes it again (the `dashlink` seal) wins over the in-memory copy.
+/// Kept separate from [`insert_row`] so the transactional paths (single
+/// `create`, `create_bulk`, `apply`) call it after `COMMIT`: the row must be
+/// visible to a hook, and a reverted batch must announce nothing. The hooks
+/// observe the row as inserted; a hook that writes it again (the `dashlink`
+/// seal) wins over the in-memory copy.
 pub(in crate::engine) async fn run_after_insert_hooks(
     ctx: &EngineContext<'_>,
     name: &str,

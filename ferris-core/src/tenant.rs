@@ -530,6 +530,7 @@ mod tests {
                 connect_timeout_secs: 10,
                 idle_timeout_secs: 300,
                 max_lifetime_secs: 1800,
+                slow_query_ms: 500,
                 ssl_mode: crate::config::SslMode::Prefer,
                 schema: Some("public".into()),
             },

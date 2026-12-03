@@ -27,6 +27,7 @@ fn declared() -> Vec<FieldMeta> {
 fn an_int_range_is_pushed_with_an_integer_parameter() {
     let columns = declared();
     let (plan, residual) = Plan::build(
+        Dialect::SQLite,
         &HashMap::new(),
         &[op("qty", FilterOp::Gt, "5")],
         None,
@@ -55,6 +56,7 @@ fn numeric_in_and_every_range_operator_are_pushed() {
         (FilterOp::Lte, "<="),
     ] {
         let (plan, residual) = Plan::build(
+            Dialect::SQLite,
             &HashMap::new(),
             &[op("qty", operator, "5")],
             None,
@@ -74,6 +76,7 @@ fn numeric_in_and_every_range_operator_are_pushed() {
     }
 
     let (plan, residual) = Plan::build(
+        Dialect::SQLite,
         &HashMap::new(),
         &[op("qty", FilterOp::In, "1, 2,3")],
         None,
@@ -99,6 +102,7 @@ fn numeric_in_and_every_range_operator_are_pushed() {
 fn text_equality_and_like_are_pushed() {
     let columns = declared();
     let (plan, residual) = Plan::build(
+        Dialect::SQLite,
         &HashMap::new(),
         &[op("title", FilterOp::Equals, "x")],
         None,
@@ -111,6 +115,7 @@ fn text_equality_and_like_are_pushed() {
     assert_eq!(stmt.params()[0], Value::string("x"));
 
     let (plan, residual) = Plan::build(
+        Dialect::SQLite,
         &HashMap::new(),
         &[op("title", FilterOp::Like, "ell")],
         None,
@@ -128,7 +133,7 @@ fn text_equality_and_like_are_pushed() {
 
     let mut filters = HashMap::new();
     filters.insert("title".to_string(), Value::string("x"));
-    let (plan, residual) = Plan::build(&filters, &[], None, None, &columns);
+    let (plan, residual) = Plan::build(Dialect::SQLite, &filters, &[], None, None, &columns);
     assert!(residual.is_empty(), "{residual:?}");
     assert!(
         plan.count("tabListColumns", Dialect::SQLite)
@@ -146,6 +151,7 @@ fn residual_cases_keep_the_plan_incomplete() {
     let columns = declared();
 
     let (plan, residual) = Plan::build(
+        Dialect::SQLite,
         &HashMap::new(),
         &[op("tag", FilterOp::Equals, "keep")],
         None,
@@ -157,6 +163,7 @@ fn residual_cases_keep_the_plan_incomplete() {
     assert!(!plan.is_complete());
 
     let (plan, residual) = Plan::build(
+        Dialect::SQLite,
         &HashMap::new(),
         &[op("qty", FilterOp::Gt, "not a number")],
         None,
@@ -168,6 +175,7 @@ fn residual_cases_keep_the_plan_incomplete() {
     assert!(!plan.is_complete());
 
     let (plan, residual) = Plan::build(
+        Dialect::SQLite,
         &HashMap::new(),
         &[op("title", FilterOp::Equals, "")],
         None,
@@ -186,6 +194,7 @@ fn residual_cases_keep_the_plan_incomplete() {
 fn a_date_is_pushed_but_a_precision_aware_timestamp_is_not() {
     let columns = declared();
     let (plan, residual) = Plan::build(
+        Dialect::SQLite,
         &HashMap::new(),
         &[op("due", FilterOp::Equals, "2026-01-02")],
         None,
@@ -202,6 +211,7 @@ fn a_date_is_pushed_but_a_precision_aware_timestamp_is_not() {
 
     let with_datetime = vec![field("published_at", "Datetime")];
     let (plan, residual) = Plan::build(
+        Dialect::SQLite,
         &HashMap::new(),
         &[op("published_at", FilterOp::Equals, "2026-10-30T12:34")],
         None,
@@ -217,7 +227,14 @@ fn a_date_is_pushed_but_a_precision_aware_timestamp_is_not() {
 #[test]
 fn ordering_by_a_declared_column_is_sql() {
     let columns = declared();
-    let (plan, residual) = Plan::build(&HashMap::new(), &[], None, Some("qty desc"), &columns);
+    let (plan, residual) = Plan::build(
+        Dialect::SQLite,
+        &HashMap::new(),
+        &[],
+        None,
+        Some("qty desc"),
+        &columns,
+    );
     assert!(residual.is_empty(), "{residual:?}");
     assert!(!plan.orders_in_rust());
     let sql = plan
@@ -360,6 +377,7 @@ async fn an_indexed_declared_column_is_used_by_sqlite() {
 
     let columns = vec![field("title", "Data"), field("qty", "Int")];
     let (plan, residual) = Plan::build(
+        Dialect::SQLite,
         &HashMap::new(),
         &[op("qty", FilterOp::Equals, "7")],
         None,
@@ -390,4 +408,134 @@ async fn an_indexed_declared_column_is_used_by_sqlite() {
         !details.iter().any(|detail| detail.contains("SCAN")),
         "{details:?}"
     );
+}
+
+/// Exact decimals are pushed only where the storage compares them numerically.
+///
+/// PostgreSQL/MySQL store `NUMERIC`/`DECIMAL`, so a range is exact and can use
+/// the column (and its index); a new SQLite table stores the canonical
+/// **string**, where `"10" < "9"`, so the exact comparison stays in Rust and is
+/// reported instead of silently changing the row set.
+#[test]
+fn a_decimal_range_is_pushed_on_native_columns_and_stays_in_rust_on_sqlite() {
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    let columns = vec![field("amount", "Currency"), field("rate", "Percent")];
+    let expected = Decimal::from_str("100").unwrap();
+
+    for dialect in [Dialect::Postgres, Dialect::MySQL] {
+        assert!(dialect != Dialect::SQLite);
+        let (plan, residual) = Plan::build(
+            dialect,
+            &HashMap::new(),
+            &[op("amount", FilterOp::Gt, "100.00")],
+            None,
+            None,
+            &columns,
+        );
+        assert!(residual.is_empty(), "{dialect:?}: {residual:?}");
+        assert!(plan.is_complete(), "{dialect:?}");
+        let stmt = plan.select_all("tabDecimalProbe", dialect).unwrap();
+        assert!(
+            stmt.sql().contains("amount") && stmt.sql().contains(" > ?"),
+            "{dialect:?}: {}",
+            stmt.sql()
+        );
+        assert_eq!(
+            stmt.params()[0].as_decimal(),
+            Some(expected),
+            "{dialect:?} binds the exact decimal, not a float"
+        );
+    }
+
+    let (plan, residual) = Plan::build(
+        Dialect::SQLite,
+        &HashMap::new(),
+        &[op("amount", FilterOp::Gt, "100.00")],
+        None,
+        None,
+        &columns,
+    );
+    assert!(!plan.is_complete());
+    assert_eq!(residual.len(), 1, "{residual:?}");
+    assert_eq!(
+        residual[0].reason,
+        ResidualReason::DecimalNotOrderedInSqlite
+    );
+}
+
+/// The same split governs `ORDER BY`: the native column orders numerically,
+/// the SQLite text column is ordered by the Rust evaluator.
+#[test]
+fn a_decimal_order_is_sql_on_native_columns_and_rust_on_sqlite() {
+    let columns = vec![field("amount", "Currency")];
+
+    for dialect in [Dialect::Postgres, Dialect::MySQL] {
+        let (plan, residual) = Plan::build(
+            dialect,
+            &HashMap::new(),
+            &[],
+            None,
+            Some("amount desc"),
+            &columns,
+        );
+        assert!(residual.is_empty(), "{dialect:?}: {residual:?}");
+        assert!(!plan.orders_in_rust(), "{dialect:?}");
+        let sql = plan
+            .select_page("tabDecimalProbe", dialect, 20, 0)
+            .unwrap()
+            .sql()
+            .to_string();
+        assert!(
+            sql.contains("ORDER BY") && sql.contains("amount") && sql.contains("DESC"),
+            "{dialect:?}: {sql}"
+        );
+    }
+
+    let (plan, residual) = Plan::build(
+        Dialect::SQLite,
+        &HashMap::new(),
+        &[],
+        None,
+        Some("amount desc"),
+        &columns,
+    );
+    assert!(plan.orders_in_rust());
+    assert_eq!(
+        residual[0].reason,
+        ResidualReason::DecimalNotOrderedInSqlite
+    );
+}
+
+/// Equality is exact on every dialect, and SQLite compares the canonical
+/// string the write path stored: `100.00` must bind as `100`, not as the
+/// four-character text `"100.00"`.
+#[test]
+fn a_decimal_equality_binds_the_canonical_spelling() {
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    let columns = vec![field("amount", "Currency")];
+    for dialect in [Dialect::Postgres, Dialect::MySQL, Dialect::SQLite] {
+        let (plan, residual) = Plan::build(
+            dialect,
+            &HashMap::new(),
+            &[op("amount", FilterOp::Equals, "100.00")],
+            None,
+            None,
+            &columns,
+        );
+        assert!(residual.is_empty(), "{dialect:?}: {residual:?}");
+        let stmt = plan.select_all("tabDecimalProbe", dialect).unwrap();
+        assert!(
+            stmt.sql().contains("amount") && stmt.sql().contains(" = ?"),
+            "{dialect:?}: {}",
+            stmt.sql()
+        );
+        assert_eq!(
+            stmt.params()[0],
+            Value::from(Decimal::from_str("100").unwrap())
+        );
+    }
 }

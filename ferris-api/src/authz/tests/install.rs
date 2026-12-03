@@ -273,8 +273,7 @@ fn statements_name_both_resource_shapes() {
 fn manage_is_never_emitted_as_an_action() {
     // `PermissionRule::check(Manage)` is true for any rule with
     // read+write+delete, and `Manage` expands to every action at decision
-    // time. Emitting it would grant all fourteen rights from a three-right
-    // rule.
+    // time. Emitting it would grant every right from a three-right rule.
     let policy = doc_type_policy(
         "Authz Manage",
         &[rule("Authz Manager", true, true, true)],

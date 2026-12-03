@@ -16,6 +16,9 @@ use super::server::ServerConfig;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    /// Database settings. `[db]` is accepted as an alias so a short section
+    /// (`[db] slow_query_ms = 250`) reads naturally.
+    #[serde(alias = "db")]
     pub database: DatabaseConfig,
     pub redis: RedisConfig,
     pub server: ServerConfig,

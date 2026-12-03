@@ -58,7 +58,7 @@ pub use permissions::{
 pub use site::{AppManifest, SiteConfig, SiteManager, is_valid_site_name};
 pub use tenant::{SkippedTenant, TenantConfig, TenantLoad, TenantManager, WasmAppConfig};
 pub use user::{CreateUserInput, UpdateUserInput, User, UserFilters, UserRole, UserType};
-pub use value::{Map, Value};
+pub use value::{Map, Value, canonical_decimal};
 
 // The `value!` macro is exported via #[macro_export] and available as
 // crate::value!; users can import it with `use ferris_core::value;`.

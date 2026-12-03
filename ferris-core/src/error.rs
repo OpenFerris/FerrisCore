@@ -186,6 +186,23 @@ pub enum ValidationError {
     InvalidValue { field: String, message: String },
     #[error("constraint violated: {0}")]
     Constraint(String),
+    /// A `Link`/`Dynamic Link`/`Table MultiSelect` value names a document that
+    /// does not exist in the target `DocType`.
+    ///
+    /// It carries all four facts a caller needs to fix the body (source
+    /// `DocType`, field path, target `DocType` and the missing value) and is mapped
+    /// to `422 Unprocessable Entity` by the REST layer. The generic
+    /// [`Self::Field`] variant stays a `400`: the body is syntactically fine
+    /// here, it just points at a row that is not there.
+    #[error(
+        "`{doctype}.{field}` names `{value}`, but no `{target}` document with that name exists"
+    )]
+    LinkNotFound {
+        doctype: String,
+        field: String,
+        target: String,
+        value: String,
+    },
     /// A malformed input that is not tied to a named document field (a raw
     /// value, a query parameter, a payload envelope). Prefer [`ValidationError::InvalidValue`]
     /// or a field-specific variant when the field is known; this is the typed
@@ -200,6 +217,20 @@ pub enum DocumentError {
     NotFound { doctype: String, name: String },
     #[error("document already exists: {doctype}/{name}")]
     AlreadyExists { doctype: String, name: String },
+    /// A lifecycle transition the document's current state does not allow.
+    ///
+    /// The request is well formed, so this is a `409 conflict` (the same class
+    /// as [`Self::AlreadyExists`]) and not a validation `400`: submitting an
+    /// already-submitted document or cancelling a draft is a disagreement with
+    /// the stored state, and retrying only works after the caller re-reads the
+    /// document.
+    #[error("`{doctype}/{name}` cannot transition from {from} to {to}")]
+    InvalidTransition {
+        doctype: String,
+        name: String,
+        from: String,
+        to: String,
+    },
     #[error("document is submitted, cannot modify")]
     Submitted,
     #[error("document is cancelled")]

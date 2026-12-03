@@ -7,17 +7,25 @@
 //! the deliberately small, side-effect-free subset Frappe uses in practice:
 //!
 //! - field references (`status`, or `doc.status` for Frappe-style expressions);
+//! - the special variables `__islocal` (the document has no stored row yet) and
+//!   `__unsaved` (the document is new or has unsaved changes), bare or as
+//!   `doc.__islocal`;
+//! - `parent.<field>` for a child-table row whose parent document the context
+//!   provides;
 //! - string (`'open'`, `"open"`), number, `true`/`false`/`null` (and Python's
 //!   `True`/`False`/`None`) literals;
 //! - list literals (`('a', 'b')`, `['a', 'b']`) and membership (`in`,
 //!   `not in`);
-//! - `==`, `!=`, `>`, `<`, `>=`, `<=`, `&&`, `||`, `!` (plus the Python
-//!   spellings `and`, `or`, `not`), parentheses and a unary minus;
+//! - `==`/`===` and `!=`/`!==`, `>`, `<`, `>=`, `<=`, `&&`, `||`, `!` (plus the
+//!   Python spellings `and`, `or`, `not`), parentheses and a unary minus;
+//! - member access on a resolved value: `.length` (lists and text) and
+//!   `.includes(x)` (lists and text), e.g. `doc.items.length`;
 //! - an optional `eval:` prefix.
 //!
-//! Arithmetic, function calls and property access beyond the `doc.` prefix are
-//! **not** part of the language. [`evaluate`] returns a [`RuleError`] for
-//! anything it does not understand; callers decide the policy:
+//! Dots are member access, so a field name itself may not contain one. Every
+//! other member, an unknown root with a dot, a method call, arithmetic, or a
+//! special variable the caller did not supply is a typed [`RuleError`] — never a
+//! silent `false`. Callers decide the policy:
 //!
 //! * the Desk fails **open** (a typo must not hide a control the user needs to
 //!   save the form) — see `ferris-desk-core::rules`;
@@ -86,6 +94,22 @@ impl RuleValue {
     }
 }
 
+/// Whether an expression is malformed or merely outside what this context can
+/// answer.
+///
+/// Both are refused, but the distinction matters to a caller: a
+/// [`Self::Unsupported`] error for `__islocal` or `parent.x` means the grammar
+/// accepted the expression and the *supplier* of the context has to provide the
+/// missing state; [`Self::Syntax`] means the metadata itself is wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleErrorKind {
+    /// The expression is not in the language.
+    Syntax,
+    /// The expression is in the language but the context cannot resolve it
+    /// (a missing `is_new`/`is_dirty`/`parent`, an unknown member, …).
+    Unsupported,
+}
+
 /// Why an expression was refused.
 ///
 /// The message is meant for a validation error shown to the metadata author; it
@@ -95,6 +119,8 @@ pub struct RuleError {
     /// Zero-based character offset in the expression (after the `eval:` prefix).
     pub position: usize,
     pub message: String,
+    /// Whether the metadata is malformed or the context is incomplete.
+    pub kind: RuleErrorKind,
 }
 
 impl RuleError {
@@ -102,15 +128,28 @@ impl RuleError {
         Self {
             position,
             message: message.into(),
+            kind: RuleErrorKind::Syntax,
+        }
+    }
+
+    fn unsupported(position: usize, message: impl Into<String>) -> Self {
+        Self {
+            position,
+            message: message.into(),
+            kind: RuleErrorKind::Unsupported,
         }
     }
 }
 
 impl fmt::Display for RuleError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self.kind {
+            RuleErrorKind::Syntax => "invalid condition",
+            RuleErrorKind::Unsupported => "unsupported condition",
+        };
         write!(
             formatter,
-            "invalid condition at character {}: {}",
+            "{label} at character {}: {}",
             self.position + 1,
             self.message
         )
@@ -121,18 +160,58 @@ impl std::error::Error for RuleError {}
 
 type RuleResult<T> = std::result::Result<T, RuleError>;
 
-/// Evaluate `expression` against `lookup`.
+/// The shape every caller already uses for a field lookup.
+pub type FieldLookup<'a> = dyn Fn(&str) -> Option<RuleValue> + 'a;
+
+/// The document state a condition may ask for beyond its own fields.
+///
+/// Every fact is optional: [`Default`] is the "the caller did not supply this"
+/// context, so `__islocal`, `__unsaved` and `parent.x` are refused with a typed
+/// [`RuleErrorKind::Unsupported`] instead of resolving to a falsy empty value.
+/// A caller that *does* know the state (the Desk form, a server validating a
+/// child row) fills in the fields it has.
+#[derive(Clone, Copy, Default)]
+pub struct RuleContext<'a> {
+    /// `__islocal`: the document has no stored row yet.
+    pub is_new: Option<bool>,
+    /// `__unsaved`: the document is new or has changes that are not saved.
+    pub is_dirty: Option<bool>,
+    /// The parent document, for a child-table row's `parent.<field>`.
+    pub parent: Option<&'a FieldLookup<'a>>,
+}
+
+/// Evaluate `expression` against `lookup` with the default (empty) context.
 ///
 /// An empty expression (or the bare `eval:` prefix) means "true". An unknown
 /// *field* resolves to the empty string, which is falsy, the same way an
 /// undefined value behaves in JavaScript. Anything the parser does not
-/// understand is an error, never a silent `false`.
+/// understand — including a special variable the context does not carry — is an
+/// error, never a silent `false`.
 ///
 /// # Errors
 ///
-/// Returns [`RuleError`] for a malformed expression or a token the language does
-/// not define, including the character offset.
+/// Returns [`RuleError`] for a malformed expression, a token the language does
+/// not define, or a construction the context cannot resolve, including the
+/// character offset.
 pub fn evaluate(expression: &str, lookup: &dyn Fn(&str) -> Option<RuleValue>) -> RuleResult<bool> {
+    evaluate_with(expression, lookup, &RuleContext::default())
+}
+
+/// Evaluate `expression` against `lookup` and `context`.
+///
+/// This is [`evaluate`] plus the document state (`__islocal`, `__unsaved`,
+/// `parent.<field>`) a child-table or form caller can provide. The context is
+/// still explicit: omitting a fact is a typed error, not `false`.
+///
+/// # Errors
+///
+/// Same as [`evaluate`], plus [`RuleErrorKind::Unsupported`] when the expression
+/// uses a fact the context does not provide.
+pub fn evaluate_with(
+    expression: &str,
+    lookup: &dyn Fn(&str) -> Option<RuleValue>,
+    context: &RuleContext<'_>,
+) -> RuleResult<bool> {
     let expression = expression.trim();
     let expression = expression
         .strip_prefix("eval:")
@@ -141,7 +220,7 @@ pub fn evaluate(expression: &str, lookup: &dyn Fn(&str) -> Option<RuleValue>) ->
         return Ok(true);
     }
     let tokens = tokenize(expression)?;
-    let value = Parser::new(&tokens, expression.chars().count()).parse(lookup)?;
+    let value = Parser::new(&tokens, expression.chars().count(), lookup, context).parse()?;
     Ok(value.truthy())
 }
 
@@ -168,6 +247,7 @@ enum Token {
     LBracket,
     RBracket,
     Comma,
+    Dot,
     Minus,
 }
 
@@ -189,6 +269,22 @@ fn tokenize(input: &str) -> RuleResult<Vec<Spanned>> {
         if current.is_whitespace() {
             i += 1;
             continue;
+        }
+        // `===`/`!==` are exact aliases of `==`/`!=`: Frappe expressions are
+        // frequently written by people with a JavaScript habit, and refusing
+        // them used to switch the rule off. Checked before the two-character
+        // operators so the third character is not left as a stray token.
+        if i + 2 < chars.len() {
+            let strict = match (current, chars[i + 1], chars[i + 2]) {
+                ('=', '=', '=') => Some(Token::Eq),
+                ('!', '=', '=') => Some(Token::Ne),
+                _ => None,
+            };
+            if let Some(token) = strict {
+                tokens.push(Spanned { token, at: i });
+                i += 3;
+                continue;
+            }
         }
         if i + 1 < chars.len() {
             let pair = (current, chars[i + 1]);
@@ -244,6 +340,12 @@ fn tokenize(input: &str) -> RuleResult<Vec<Spanned>> {
             ',' => {
                 i += 1;
                 Token::Comma
+            }
+            // A dot after a value is member access. A leading `.5` was already
+            // consumed by the number branch above, so this is unambiguous.
+            '.' => {
+                i += 1;
+                Token::Dot
             }
             '\'' | '"' => {
                 let quote = current;
@@ -304,7 +406,9 @@ fn tokenize(input: &str) -> RuleResult<Vec<Spanned>> {
                 i += 1;
                 while i < chars.len() {
                     let character = chars[i];
-                    if character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.') {
+                    // No dot here: `doc.items.length` is three identifiers
+                    // joined by member access, not one identifier.
+                    if character.is_ascii_alphanumeric() || matches!(character, '_' | '-') {
                         i += 1;
                     } else {
                         break;
@@ -334,16 +438,25 @@ fn tokenize(input: &str) -> RuleResult<Vec<Spanned>> {
     Ok(tokens)
 }
 
-struct Parser<'a> {
-    tokens: &'a [Spanned],
+struct Parser<'t, 'c> {
+    tokens: &'t [Spanned],
+    lookup: &'c dyn Fn(&str) -> Option<RuleValue>,
+    context: &'c RuleContext<'c>,
     position: usize,
     end: usize,
 }
 
-impl<'a> Parser<'a> {
-    const fn new(tokens: &'a [Spanned], end: usize) -> Self {
+impl<'t, 'c> Parser<'t, 'c> {
+    const fn new(
+        tokens: &'t [Spanned],
+        end: usize,
+        lookup: &'c dyn Fn(&str) -> Option<RuleValue>,
+        context: &'c RuleContext<'c>,
+    ) -> Self {
         Self {
             tokens,
+            lookup,
+            context,
             position: 0,
             end,
         }
@@ -386,8 +499,8 @@ impl<'a> Parser<'a> {
         Err(RuleError::new(self.at(), message))
     }
 
-    fn parse(&mut self, lookup: &dyn Fn(&str) -> Option<RuleValue>) -> RuleResult<RuleValue> {
-        let value = self.parse_or(lookup)?;
+    fn parse(&mut self) -> RuleResult<RuleValue> {
+        let value = self.parse_or()?;
         if self.position == self.tokens.len() {
             Ok(value)
         } else {
@@ -395,42 +508,39 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_or(&mut self, lookup: &dyn Fn(&str) -> Option<RuleValue>) -> RuleResult<RuleValue> {
-        let mut left = self.parse_and(lookup)?;
+    fn parse_or(&mut self) -> RuleResult<RuleValue> {
+        let mut left = self.parse_and()?;
         while self.eat(&Token::Or) {
-            let right = self.parse_and(lookup)?;
+            let right = self.parse_and()?;
             left = RuleValue::Bool(left.truthy() || right.truthy());
         }
         Ok(left)
     }
 
-    fn parse_and(&mut self, lookup: &dyn Fn(&str) -> Option<RuleValue>) -> RuleResult<RuleValue> {
-        let mut left = self.parse_equality(lookup)?;
+    fn parse_and(&mut self) -> RuleResult<RuleValue> {
+        let mut left = self.parse_equality()?;
         while self.eat(&Token::And) {
-            let right = self.parse_equality(lookup)?;
+            let right = self.parse_equality()?;
             left = RuleValue::Bool(left.truthy() && right.truthy());
         }
         Ok(left)
     }
 
-    fn parse_equality(
-        &mut self,
-        lookup: &dyn Fn(&str) -> Option<RuleValue>,
-    ) -> RuleResult<RuleValue> {
-        let mut left = self.parse_comparison(lookup)?;
+    fn parse_equality(&mut self) -> RuleResult<RuleValue> {
+        let mut left = self.parse_comparison()?;
         loop {
             if self.eat(&Token::Eq) {
-                let right = self.parse_comparison(lookup)?;
+                let right = self.parse_comparison()?;
                 left = RuleValue::Bool(equal(&left, &right));
             } else if self.eat(&Token::Ne) {
-                let right = self.parse_comparison(lookup)?;
+                let right = self.parse_comparison()?;
                 left = RuleValue::Bool(!equal(&left, &right));
             } else if self.eat(&Token::In) {
-                let right = self.parse_membership(lookup)?;
+                let right = self.parse_membership()?;
                 left = RuleValue::Bool(membership(&left, &right, false));
             } else if self.peek() == Some(&Token::Not) && self.peek_next() == Some(&Token::In) {
                 self.position += 2;
-                let right = self.parse_membership(lookup)?;
+                let right = self.parse_membership()?;
                 left = RuleValue::Bool(membership(&left, &right, true));
             } else {
                 return Ok(left);
@@ -438,11 +548,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_comparison(
-        &mut self,
-        lookup: &dyn Fn(&str) -> Option<RuleValue>,
-    ) -> RuleResult<RuleValue> {
-        let mut left = self.parse_unary(lookup)?;
+    fn parse_comparison(&mut self) -> RuleResult<RuleValue> {
+        let mut left = self.parse_unary()?;
         loop {
             let operator = match self.peek() {
                 Some(Token::Gt) => Token::Gt,
@@ -452,7 +559,7 @@ impl<'a> Parser<'a> {
                 _ => return Ok(left),
             };
             self.position += 1;
-            let right = self.parse_unary(lookup)?;
+            let right = self.parse_unary()?;
             let ordering = compare(&left, &right);
             left = RuleValue::Bool(matches!(
                 (operator, ordering),
@@ -464,13 +571,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_unary(&mut self, lookup: &dyn Fn(&str) -> Option<RuleValue>) -> RuleResult<RuleValue> {
+    fn parse_unary(&mut self) -> RuleResult<RuleValue> {
         if self.eat(&Token::Not) {
-            let value = self.parse_unary(lookup)?;
+            let value = self.parse_unary()?;
             return Ok(RuleValue::Bool(!value.truthy()));
         }
         if self.eat(&Token::Minus) {
-            let value = self.parse_unary(lookup)?;
+            let value = self.parse_unary()?;
             return match value {
                 RuleValue::Number(number) => Ok(RuleValue::Number(-number)),
                 other => {
@@ -481,18 +588,15 @@ impl<'a> Parser<'a> {
                 }
             };
         }
-        self.parse_primary(lookup)
+        self.parse_primary()
     }
 
     /// The right-hand side of `in`/`not in`: a bracketed list or one value.
-    fn parse_membership(
-        &mut self,
-        lookup: &dyn Fn(&str) -> Option<RuleValue>,
-    ) -> RuleResult<RuleValue> {
+    fn parse_membership(&mut self) -> RuleResult<RuleValue> {
         let closer = match self.peek() {
             Some(Token::LParen) => Token::RParen,
             Some(Token::LBracket) => Token::RBracket,
-            _ => return self.parse_comparison(lookup),
+            _ => return self.parse_comparison(),
         };
         self.position += 1;
         let mut items = Vec::new();
@@ -500,7 +604,7 @@ impl<'a> Parser<'a> {
             return Ok(RuleValue::List(items));
         }
         loop {
-            items.push(self.parse_or(lookup)?);
+            items.push(self.parse_or()?);
             if self.eat(&closer) {
                 break;
             }
@@ -515,13 +619,11 @@ impl<'a> Parser<'a> {
         Ok(RuleValue::List(items))
     }
 
-    fn parse_primary(
-        &mut self,
-        lookup: &dyn Fn(&str) -> Option<RuleValue>,
-    ) -> RuleResult<RuleValue> {
+    fn parse_primary(&mut self) -> RuleResult<RuleValue> {
+        let at = self.at();
         match self.advance().cloned() {
             Some(Token::LParen) => {
-                let value = self.parse_or(lookup)?;
+                let value = self.parse_or()?;
                 if !self.eat(&Token::RParen) {
                     return self.error("expected `)`");
                 }
@@ -533,7 +635,7 @@ impl<'a> Parser<'a> {
                     return Ok(RuleValue::List(items));
                 }
                 loop {
-                    items.push(self.parse_or(lookup)?);
+                    items.push(self.parse_or()?);
                     if self.eat(&Token::RBracket) {
                         break;
                     }
@@ -551,13 +653,186 @@ impl<'a> Parser<'a> {
             Some(Token::True) => Ok(RuleValue::Bool(true)),
             Some(Token::False) => Ok(RuleValue::Bool(false)),
             Some(Token::Null) => Ok(RuleValue::Text(String::new())),
-            Some(Token::Ident(name)) => {
-                let name = name.strip_prefix("doc.").unwrap_or(&name);
-                Ok(lookup(name).unwrap_or_else(|| RuleValue::Text(String::new())))
-            }
+            Some(Token::Ident(name)) => self.parse_path(at, &name),
             Some(token) => self.error(format!("unexpected token {token:?}")),
             None => self.error("unexpected end of expression"),
         }
+    }
+
+    /// Resolve an identifier and its `.member` chain.
+    ///
+    /// Only `doc.` and `parent.` are roots that take members. A bare identifier
+    /// stays a plain field reference (the existing grammar), and any other
+    /// dotted identifier is refused instead of being looked up as one impossible
+    /// field name — the bug that made `doc.kind === 'x'` false in silence.
+    fn parse_path(&mut self, at: usize, root: &str) -> RuleResult<RuleValue> {
+        let mut members: Vec<(usize, String)> = Vec::new();
+        while self.peek() == Some(&Token::Dot) {
+            let dot_at = self.at();
+            self.position += 1;
+            let member_at = self.at();
+            match self.advance().cloned() {
+                Some(Token::Ident(name)) => members.push((member_at, name)),
+                Some(token) => {
+                    return Err(RuleError::unsupported(
+                        dot_at,
+                        format!("expected a member name after `.`, found {token:?}"),
+                    ));
+                }
+                None => {
+                    return Err(RuleError::unsupported(
+                        dot_at,
+                        "expected a member name after `.`",
+                    ));
+                }
+            }
+        }
+
+        match root {
+            "__islocal" | "__unsaved" => {
+                if let Some((member_at, member)) = members.first() {
+                    return Err(RuleError::unsupported(
+                        *member_at,
+                        format!("`{root}.{member}` is not a supported expression"),
+                    ));
+                }
+                self.special_state(at, root)
+            }
+            "parent" => {
+                let Some((_, field)) = members.first() else {
+                    return Err(RuleError::unsupported(
+                        at,
+                        "`parent` needs a field (`parent.<field>`)",
+                    ));
+                };
+                let Some(parent) = self.context.parent else {
+                    return Err(RuleError::unsupported(
+                        at,
+                        format!(
+                            "`parent.{field}` is not available in this context (no parent \
+                             document)"
+                        ),
+                    ));
+                };
+                let base = parent(field).unwrap_or_else(|| RuleValue::Text(String::new()));
+                self.apply_members(base, &members[1..])
+            }
+            "doc" => {
+                let Some((_, field)) = members.first() else {
+                    // A field literally named `doc` keeps its old meaning.
+                    return Ok(self.field("doc"));
+                };
+                // Frappe also spells the special variables as `doc.__islocal`;
+                // both spellings mean the document's state, not a column.
+                if matches!(field.as_str(), "__islocal" | "__unsaved") {
+                    if let Some((member_at, member)) = members.get(1) {
+                        return Err(RuleError::unsupported(
+                            *member_at,
+                            format!("`doc.{field}.{member}` is not a supported expression"),
+                        ));
+                    }
+                    return self.special_state(at, field);
+                }
+                let base = self.field(field);
+                self.apply_members(base, &members[1..])
+            }
+            _ => {
+                if let Some((member_at, member)) = members.first() {
+                    return Err(RuleError::unsupported(
+                        *member_at,
+                        format!(
+                            "unknown identifier `{root}.{member}`: only `doc.` and `parent.` \
+                             take a member"
+                        ),
+                    ));
+                }
+                Ok(self.field(root))
+            }
+        }
+    }
+
+    /// `__islocal`/`__unsaved` from the context, or a typed error when the
+    /// context does not carry them.
+    fn special_state(&self, at: usize, name: &str) -> RuleResult<RuleValue> {
+        let known = if name == "__islocal" {
+            self.context.is_new
+        } else {
+            self.context.is_dirty
+        };
+        known.map(RuleValue::Bool).ok_or_else(|| {
+            RuleError::unsupported(
+                at,
+                format!("`{name}` needs the document's state and this context does not provide it"),
+            )
+        })
+    }
+
+    /// A named field of the current document; an unknown one is the empty
+    /// string, the same as an undefined value in JavaScript.
+    fn field(&self, name: &str) -> RuleValue {
+        (self.lookup)(name).unwrap_or_else(|| RuleValue::Text(String::new()))
+    }
+
+    /// Apply the `.member` chain that follows a resolved root value.
+    fn apply_members(
+        &mut self,
+        mut value: RuleValue,
+        members: &[(usize, String)],
+    ) -> RuleResult<RuleValue> {
+        for (at, member) in members {
+            value = match member.as_str() {
+                "length" => length_of(*at, &value)?,
+                "includes" => self.parse_includes(*at, &value)?,
+                other => {
+                    return Err(RuleError::unsupported(
+                        *at,
+                        format!(
+                            "unknown member `.{other}`: the language supports `.length` and \
+                             `.includes(...)`"
+                        ),
+                    ));
+                }
+            };
+        }
+        Ok(value)
+    }
+
+    /// `value.includes(argument)` on a list or a text.
+    fn parse_includes(&mut self, at: usize, base: &RuleValue) -> RuleResult<RuleValue> {
+        if !matches!(base, RuleValue::List(_) | RuleValue::Text(_)) {
+            return Err(RuleError::unsupported(
+                at,
+                "`.includes(...)` is only defined for lists and text",
+            ));
+        }
+        if !self.eat(&Token::LParen) {
+            return Err(RuleError::unsupported(
+                at,
+                "`.includes(...)` needs exactly one argument",
+            ));
+        }
+        let argument = self.parse_or()?;
+        if !self.eat(&Token::RParen) {
+            return self.error("expected `)` after the `includes` argument");
+        }
+        Ok(RuleValue::Bool(membership(&argument, base, false)))
+    }
+}
+
+/// `.length` of a list or a text.
+///
+/// Text counts Unicode scalar values, the way Python's `len` does; a check box
+/// or a number has no length and is refused instead of answering `0`.
+// A length cannot come close to `f64`'s 2^53 exact-integer limit.
+#[allow(clippy::cast_precision_loss)]
+fn length_of(at: usize, value: &RuleValue) -> RuleResult<RuleValue> {
+    match value {
+        RuleValue::List(items) => Ok(RuleValue::Number(items.len() as f64)),
+        RuleValue::Text(text) => Ok(RuleValue::Number(text.chars().count() as f64)),
+        RuleValue::Bool(_) | RuleValue::Number(_) => Err(RuleError::unsupported(
+            at,
+            "`.length` is only defined for lists and text",
+        )),
     }
 }
 

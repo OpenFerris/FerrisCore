@@ -8,6 +8,8 @@ mod document_routes;
 mod errors;
 mod features;
 mod harness;
+mod link_filters;
+mod links;
 mod module;
 mod password_policy;
 mod preferences;

@@ -44,8 +44,8 @@ struct DocTypeRules {
 ///
 /// The rules stay grouped by `DocType` (instead of becoming statements right
 /// away) because a site-specific `Custom DocPerm` override has to be merged
-/// **before** translation: a `select` row revokes the compiled `DocPerm` too,
-/// and a statement already emitted cannot be taken back.
+/// **before** translation: a `replace_standard` row revokes the compiled
+/// `DocPerm` too, and a statement already emitted cannot be taken back.
 fn collect_registry_rules(source: &PolicySource) -> (Vec<(String, DocTypeRules)>, PolicyInstall) {
     let mut report = PolicyInstall::default();
     let mut rules = Vec::new();
@@ -227,10 +227,11 @@ pub async fn install_policies_with_role_permissions(
     }
     // Site-specific `Custom DocPerm` rows override the standard ones at
     // runtime too, not only in the metadata payload, and they are merged
-    // **before** translation. A `select` row revokes the role's compiled
-    // `DocPerm` as well: emitting the compiled rule first and then filtering the
-    // stored rows left that statement installed, so a role the operator had
-    // explicitly deselected kept the right (SCH-01/SEC-10).
+    // **before** translation. A `replace_standard` row revokes the role's
+    // compiled `DocPerm` as well: emitting the compiled rule first and then
+    // filtering the stored rows left that statement installed, so a role the
+    // operator had explicitly deselected kept the right (SCH-01/SEC-10).
+    // `select` is an ordinary right and never triggers this branch.
     for (doctype, overrides) in crate::custom_docperm::all(pool).await? {
         let entry = rules_entry(&mut rules, &mut index, &doctype);
         ferris_schema::custom_docperm::merge_rules(&mut entry.rules, overrides);
@@ -292,14 +293,15 @@ mod tests {
         );
     }
 
-    /// SCH-01/SEC-10: a `Custom DocPerm` row with `select` is a full revocation
-    /// for its role, and it must also revoke the rules the DocType *compiled*.
+    /// SCH-01/SEC-10: a `Custom DocPerm` row with `replace_standard` is a full
+    /// revocation for its role, and it must also revoke the rules the DocType
+    /// *compiled*.
     ///
     /// The merge used to run over the persisted `DocPerm` rows only, after the
     /// registry rules had already become policy statements, so a role removed
     /// from the Role Permission Manager kept the compiled read.
     #[tokio::test]
-    async fn a_select_custom_docperm_removes_the_compiled_rule() {
+    async fn a_replace_standard_custom_docperm_removes_the_compiled_rule() {
         let _restore = engine_scope();
         let doctype = "B2 Select Custom DocPerm";
         let role = "B2 Select Role";
@@ -327,18 +329,20 @@ mod tests {
                 Column::new("role", "VARCHAR(255)"),
                 Column::new("permlevel", "INTEGER"),
                 Column::new("select", "BOOLEAN"),
+                Column::new("replace_standard", "BOOLEAN"),
             ],
         )
         .await
         .unwrap();
         pool.execute(&ferris_db::Stmt::new(
-            "INSERT INTO tabCustomDocPerm (name, parent, role, permlevel, \"select\") \
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO tabCustomDocPerm (name, parent, role, permlevel, \"select\", replace_standard) \
+             VALUES (?, ?, ?, ?, ?, ?)",
             vec![
                 ferris_core::Value::from("row-1"),
                 ferris_core::Value::from(doctype),
                 ferris_core::Value::from(role),
                 ferris_core::Value::from(0_i64),
+                ferris_core::Value::from(false),
                 ferris_core::Value::from(true),
             ],
         ))
@@ -356,7 +360,77 @@ mod tests {
         let resource = Resource::new(doctype, "DOC-1").with_owner("ada@example.com");
         assert!(
             !check_permission(&user, &resource, Permission::Read),
-            "a select Custom DocPerm must revoke the rule the DocType compiled"
+            "a replace_standard Custom DocPerm must revoke the rule the DocType compiled"
+        );
+    }
+
+    /// `select` is the ordinary Select right, not the old replacement marker: a
+    /// custom row that carries it grants the Select decision (and keeps the
+    /// read it was cloned with).
+    #[tokio::test]
+    async fn select_is_a_right_on_a_custom_row() {
+        let _restore = engine_scope();
+        let doctype = "B2 Real Select DocPerm";
+        let role = "B2 Real Select Role";
+        ferris_schema::register_doctype(ferris_schema::DoctypeMeta {
+            name: doctype.to_string(),
+            module: "Test".to_string(),
+            permissions: vec![PermissionRule {
+                role: role.to_string(),
+                read: true,
+                ..Default::default()
+            }],
+            hidden: true,
+            ..Default::default()
+        });
+
+        let pool = ferris_db::memory_db().await.unwrap();
+        pool.ensure_table(
+            "tabCustomDocPerm",
+            &[
+                Column::new("name", "VARCHAR(255)").not_null().primary_key(),
+                Column::new("parent", "VARCHAR(255)"),
+                Column::new("role", "VARCHAR(255)"),
+                Column::new("permlevel", "INTEGER"),
+                Column::new("read", "BOOLEAN"),
+                Column::new("select", "BOOLEAN"),
+                Column::new("replace_standard", "BOOLEAN"),
+            ],
+        )
+        .await
+        .unwrap();
+        pool.execute(&ferris_db::Stmt::new(
+            "INSERT INTO tabCustomDocPerm (name, parent, role, permlevel, read, \"select\", replace_standard) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                ferris_core::Value::from("row-select"),
+                ferris_core::Value::from(doctype),
+                ferris_core::Value::from(role),
+                ferris_core::Value::from(0_i64),
+                ferris_core::Value::from(true),
+                ferris_core::Value::from(true),
+                ferris_core::Value::from(false),
+            ],
+        ))
+        .await
+        .unwrap();
+
+        install_policies_with_role_permissions(&pool, None)
+            .await
+            .unwrap();
+
+        let mut user =
+            ferris_core::User::system_user("sam@example.com".to_string(), "Sam".to_string());
+        user.id = "sam@example.com".to_string();
+        user.roles = vec![role.to_string()];
+        let resource = Resource::new(doctype, "DOC-1").with_owner("ada@example.com");
+        assert!(
+            check_permission(&user, &resource, Permission::Read),
+            "a select Custom DocPerm must not revoke the compiled read"
+        );
+        assert!(
+            check_permission(&user, &resource, Permission::Select),
+            "select is a real permission granted by the row"
         );
     }
 }

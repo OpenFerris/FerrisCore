@@ -20,10 +20,16 @@ pub fn error_response(e: Error) -> Response {
         | Error::Workflow(ferris_core::WorkflowError::NotFound(_))
         | Error::Email(ferris_core::EmailError::NotFound(_))
         | Error::Tenant(ferris_core::error::TenantError::NotFound(_)) => StatusCode::NOT_FOUND,
+        Error::Validation(ferris_core::ValidationError::LinkNotFound { .. }) => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
         Error::Validation(_) | Error::Authz(ferris_core::AuthzError::InvalidPolicy(_)) => {
             StatusCode::BAD_REQUEST
         }
-        Error::Document(ferris_core::DocumentError::AlreadyExists { .. })
+        Error::Document(
+            ferris_core::DocumentError::AlreadyExists { .. }
+            | ferris_core::DocumentError::InvalidTransition { .. },
+        )
         | Error::Workflow(ferris_core::WorkflowError::AlreadyExists(_))
         | Error::Tenant(ferris_core::error::TenantError::AlreadyExists(_))
         | Error::Schema(ferris_core::SchemaError::DuplicateField { .. }) => StatusCode::CONFLICT,
@@ -94,4 +100,30 @@ pub fn error_response(e: Error) -> Response {
     }
 
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferris_core::ValidationError;
+
+    /// A body that names a document which does not exist is syntactically fine
+    /// but unprocessable: it maps to 422, while the generic validation family
+    /// stays 400.
+    #[test]
+    fn a_missing_link_is_unprocessable_entity() {
+        let response = error_response(Error::Validation(ValidationError::LinkNotFound {
+            doctype: "Order".into(),
+            field: "customer".into(),
+            target: "Customer".into(),
+            value: "MISSING".into(),
+        }));
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let response = error_response(Error::Validation(ValidationError::Field {
+            field: "qty".into(),
+            message: "bad".into(),
+        }));
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
 }

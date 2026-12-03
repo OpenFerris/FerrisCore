@@ -46,7 +46,7 @@ mod test_support;
 pub use dialect::Dialect;
 pub use driver::DbPool;
 pub use error::map as map_error;
-pub use exec::{Affected, Db, Stmt, Tx};
+pub use exec::{Affected, Db, Stmt, Tx, doctype_of, is_slow};
 pub use migration::{
     ChecksumMismatch, Migration, MigrationResult, MigrationRunner, calculate_checksum,
 };

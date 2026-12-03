@@ -26,31 +26,17 @@ use ferris_db::Db;
 use ferris_document::{DoctypeStore, DocumentEngine};
 use ferris_schema::DoctypeMeta;
 
-/// Names owned by the framework. A runtime `DocType` may not shadow one.
-const RESERVED: &[&str] = &[
-    "DocType",
-    "DocField",
-    "DocPerm",
-    "Custom DocPerm",
-    "User",
-    "Role",
-    "Has Role",
-    "Session",
-    "File",
-    "Version",
-    "Error Log",
-    "System Settings",
-    "Singles",
-    "Module Def",
-    "Report",
-    "Print Format",
-    "Workspace",
-    "Custom Field",
-    "Property Setter",
-    "User Permission",
-    "API Key",
-    "Deleted Document",
-];
+/// Names that are not DocTypes but must not come back as one: `Session` lives
+/// in `tab_session_store`, and `Singles` is the engine's one-row table. The
+/// framework DocType names themselves come from
+/// [`ferris_schema::is_reserved_doctype_name`], so this builder and the app
+/// registration path cannot drift apart.
+const RESERVED_ENGINE_NAMES: &[&str] = &["Session", "Singles"];
+
+/// Whether a runtime `DocType` may not take `name`.
+fn is_reserved(name: &str) -> bool {
+    ferris_schema::is_reserved_doctype_name(name) || RESERVED_ENGINE_NAMES.contains(&name.trim())
+}
 
 fn require_admin(user: &User) -> Result<()> {
     if user.has_role(SYSTEM_MANAGER_ROLE) {
@@ -67,7 +53,7 @@ fn validate(meta: &DoctypeMeta, pool: &Db) -> Result<()> {
     // The table name is the DocType name without whitespace; this validates the
     // characters and rejects an empty name at the same time.
     ferris_schema::migration::document_table(&meta.name)?;
-    if meta.name.starts_with('_') || RESERVED.contains(&meta.name.as_str()) {
+    if meta.name.starts_with('_') || is_reserved(&meta.name) {
         return Err(Error::Validation(ValidationError::Invalid(format!(
             "`{}` is a framework-owned DocType name",
             meta.name
@@ -114,6 +100,7 @@ fn validate(meta: &DoctypeMeta, pool: &Db) -> Result<()> {
         }
         // Layout/virtual types return `None`; an unknown fieldtype is an error.
         ferris_schema::doctype_columns::field_column(field, pool.dialect())?;
+        validate_field_link_filters(meta, field)?;
     }
 
     if meta.is_child_table {
@@ -127,6 +114,38 @@ fn validate(meta: &DoctypeMeta, pool: &Db) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Validate a `Link` field's `link_filters` against the declaration being
+/// created and, when it is already registered, the target `DocType`.
+fn validate_field_link_filters(meta: &DoctypeMeta, field: &ferris_schema::FieldMeta) -> Result<()> {
+    let Some(raw) = field.link_filters.as_deref() else {
+        return Ok(());
+    };
+    if raw.trim().is_empty() {
+        return Ok(());
+    }
+    if !matches!(field.fieldtype.trim(), "Link" | "Dynamic Link") {
+        return Err(Error::Validation(ValidationError::Invalid(format!(
+            "field `{}` declares link_filters but is a `{}` field, not a Link",
+            field.fieldname, field.fieldtype
+        ))));
+    }
+    let options = field
+        .options
+        .as_deref()
+        .map(str::trim)
+        .filter(|options| !options.is_empty());
+    let registered;
+    let target: Option<&DoctypeMeta> = if field.fieldtype.trim() != "Link" {
+        None
+    } else if options == Some(meta.name.as_str()) {
+        Some(meta)
+    } else {
+        registered = options.and_then(ferris_schema::get_doctype);
+        registered.as_deref()
+    };
+    ferris_schema::validate_link_filters(raw, target)
 }
 
 /// Create a runtime `DocType`, materialize its table and register it.

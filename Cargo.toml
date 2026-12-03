@@ -105,6 +105,11 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+# Exact decimal arithmetic for `Currency`/`Percent`. `f64` silently loses
+# cents (`0.1 + 0.2 != 0.3`), which is unacceptable for money; this crate is
+# the one new dependency in the exact-decimal stage. `serde-str` makes the
+# canonical representation a plain decimal string, never a JSON float.
+rust_decimal = { version = "1.43", default-features = false, features = ["serde-str"] }
 
 # User-editable print formats. MiniJinja is a runtime, Jinja2-compatible
 # template engine in pure Rust: templates are rows, not compiled code, so a

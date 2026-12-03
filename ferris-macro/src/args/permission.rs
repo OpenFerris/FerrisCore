@@ -27,6 +27,7 @@ pub(crate) struct PermissionRule {
     pub report: bool,
     pub import: bool,
     pub export: bool,
+    pub select: bool,
     pub set_user_permissions: bool,
     pub permlevel: u8,
     pub if_owner: bool,
@@ -50,6 +51,7 @@ impl Parse for PermissionRule {
             report: false,
             import: false,
             export: false,
+            select: false,
             set_user_permissions: false,
             permlevel: 0,
             if_owner: false,
@@ -78,6 +80,7 @@ impl Parse for PermissionRule {
                 "report" => rule.report = content.parse::<syn::LitBool>()?.value(),
                 "import" => rule.import = content.parse::<syn::LitBool>()?.value(),
                 "export" => rule.export = content.parse::<syn::LitBool>()?.value(),
+                "select" => rule.select = content.parse::<syn::LitBool>()?.value(),
                 "set_user_permissions" => {
                     rule.set_user_permissions = content.parse::<syn::LitBool>()?.value();
                 }

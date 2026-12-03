@@ -2,7 +2,7 @@ use super::models::{
     AppsConfig, AuthConfig, Config, DatabaseConfig, DatabaseType, EmailConfig, FeatureFlags,
     FilesConfig, JobsConfig, LogFormat, LogOutput, LoggingConfig, OAuthConfig, QueueConfig,
     RealtimeConfig, RedisConfig, SchedulerConfig, SearchConfig, SecretsConfig, ServerConfig,
-    SslMode, StorageBackend, TelemetryConfig, default_roles,
+    SslMode, StorageBackend, TelemetryConfig, default_roles, default_slow_query_ms,
 };
 use crate::error::{ConfigError, Result};
 use figment::Figment;
@@ -103,6 +103,7 @@ impl Default for DatabaseConfig {
             connect_timeout_secs: 10,
             idle_timeout_secs: 600,
             max_lifetime_secs: 1800,
+            slow_query_ms: default_slow_query_ms(),
             ssl_mode: SslMode::Prefer,
             schema: Some("public".into()),
         }

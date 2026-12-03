@@ -76,7 +76,10 @@ async fn declared_fields_are_columns_and_children_are_rows() {
         .unwrap();
     assert_eq!(row.opt_str("title").as_deref(), Some("probe"));
     assert_eq!(row.opt_i64("qty"), Some(3));
-    assert_eq!(row.opt_decimal_f64("price"), Some(12.5));
+    assert_eq!(
+        row.opt_decimal("price"),
+        Some(rust_decimal::Decimal::new(125, 1))
+    );
     assert_eq!(row.opt_bool("active"), Some(true));
     assert_eq!(row.opt_date("due").as_deref(), Some("2026-01-02"));
     assert_eq!(
@@ -130,6 +133,198 @@ async fn declared_fields_are_columns_and_children_are_rows() {
     let lines = fetched.get("lines").and_then(Value::as_array).unwrap();
     assert_eq!(lines.len(), 1, "the child row comes from the child table");
     assert_eq!(lines[0].get("item").and_then(Value::as_str), Some("c"));
+}
+
+/// `Currency` round-trips as an exact decimal through the SQLite `TEXT`
+/// column, while `Float` stays an approximate JSON number. `0.1 + 0.2` is
+/// exactly `0.3` on the way in and on the way out.
+#[tokio::test]
+async fn currency_is_exact_and_float_stays_float() {
+    use std::str::FromStr;
+
+    let doctype = "TypedExactMoney";
+    ferris_schema::register_doctype(DoctypeMeta {
+        name: doctype.to_string(),
+        fields: vec![field("amount", "Currency"), field("rate", "Float")],
+        ..Default::default()
+    });
+
+    let db = ferris_db::memory_db().await.unwrap();
+    let engine = DocumentEngine::new(db.clone());
+    let ctx = EngineContext::new(doctype, "EXM-.#####").allow_anonymous(true);
+
+    let first = rust_decimal::Decimal::from_str("0.1").unwrap();
+    let second = rust_decimal::Decimal::from_str("0.2").unwrap();
+    let amount = first + second;
+    let created = engine
+        .create(
+            &ctx,
+            ferris_core::value!({
+                "amount": amount,
+                "rate": 0.1_f64,
+            }),
+        )
+        .await
+        .unwrap();
+    let name = created
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+
+    let row = db
+        .fetch_one(&Stmt::new(
+            "SELECT amount, rate FROM tabTypedExactMoney WHERE name = ?",
+            vec![Value::from(name.clone())],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        row.opt_decimal("amount"),
+        Some(rust_decimal::Decimal::from_str("0.3").unwrap())
+    );
+
+    let fetched = engine.get(&ctx, &name).await.unwrap();
+    assert_eq!(
+        fetched.get("amount").and_then(Value::as_decimal),
+        Some(rust_decimal::Decimal::from_str("0.3").unwrap())
+    );
+    assert!(
+        matches!(fetched.get("rate"), Some(Value::Number(_))),
+        "Float must not become a Decimal: {fetched:?}"
+    );
+    assert_eq!(
+        serde_json::to_value(fetched.get("amount").unwrap()).unwrap(),
+        serde_json::json!("0.3")
+    );
+}
+
+/// A new SQLite table stores the canonical spelling, so `100.00` and `100` are
+/// one value: the same bytes are written, read and compared. This is what makes
+/// a decimal equality predicate safe to push down on SQLite.
+#[tokio::test]
+async fn sqlite_stores_and_compares_the_canonical_decimal() {
+    use std::str::FromStr;
+
+    let doctype = "TypedCanonicalMoney";
+    ferris_schema::register_doctype(DoctypeMeta {
+        name: doctype.to_string(),
+        fields: vec![field("amount", "Currency")],
+        ..Default::default()
+    });
+
+    let db = ferris_db::memory_db().await.unwrap();
+    let engine = DocumentEngine::new(db.clone());
+    let ctx = EngineContext::new(doctype, "TCM-.#####").allow_anonymous(true);
+
+    // The Desk sends a decimal string with the declared scale.
+    let created = engine
+        .create(&ctx, ferris_core::value!({ "amount": "100.00" }))
+        .await
+        .unwrap();
+    let name = created
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+
+    let row = db
+        .fetch_one(&Stmt::new(
+            "SELECT amount FROM tabTypedCanonicalMoney WHERE name = ?",
+            vec![Value::from(name.clone())],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        row.opt_str("amount").as_deref(),
+        Some("100"),
+        "SQLite stores the canonical decimal text, not the padded scale"
+    );
+
+    let fetched = engine.get(&ctx, &name).await.unwrap();
+    let amount = fetched.get("amount").cloned().unwrap();
+    assert_eq!(
+        amount.as_decimal(),
+        Some(rust_decimal::Decimal::from_str("100.00").unwrap())
+    );
+    assert_eq!(
+        serde_json::to_value(&amount).unwrap(),
+        serde_json::json!("100"),
+        "the wire spelling is canonical"
+    );
+
+    // `100.00` filters exactly the row that was stored as `100`.
+    let query = crate::ListQuery {
+        filter_ops: crate::filters::parse_list_filters(r#"[["amount","equals","100.00"]]"#),
+        ..Default::default()
+    };
+    let (documents, total) = engine.list(&ctx, &query).await.unwrap();
+    assert_eq!(
+        total, 1,
+        "the canonical text must match its padded spelling"
+    );
+    assert_eq!(documents.len(), 1);
+
+    // A range stays exact in Rust on SQLite: lexical order would put `9`
+    // after `10` and return the wrong row set.
+    engine
+        .create(&ctx, ferris_core::value!({ "amount": "9.00" }))
+        .await
+        .unwrap();
+    let query = crate::ListQuery {
+        filter_ops: crate::filters::parse_list_filters(r#"[["amount","lt","10"]]"#),
+        ..Default::default()
+    };
+    let (documents, total) = engine.list(&ctx, &query).await.unwrap();
+    assert_eq!(total, 1, "9 < 10 numerically");
+    assert_eq!(documents.len(), 1);
+}
+
+/// A row written by the old `REAL` schema is still read, tolerantly, as a
+/// decimal: `0.1` does not come back as a binary fraction.
+#[tokio::test]
+async fn an_old_real_currency_column_reads_as_decimal() {
+    use std::str::FromStr;
+
+    let doctype = "TypedLegacyMoney";
+    ferris_schema::register_doctype(DoctypeMeta {
+        name: doctype.to_string(),
+        fields: vec![field("price", "Currency")],
+        ..Default::default()
+    });
+
+    let db = ferris_db::memory_db().await.unwrap();
+    db.execute_script(
+        "CREATE TABLE tabTypedLegacyMoney (\
+         name TEXT PRIMARY KEY, owner TEXT, docstatus SMALLINT, creation BIGINT, \
+         modified BIGINT, modified_by TEXT, amended_from TEXT, workflow_state TEXT, \
+         price REAL)",
+    )
+    .await
+    .unwrap();
+    db.execute(&Stmt::new(
+        "INSERT INTO tabTypedLegacyMoney \
+         (name, owner, docstatus, creation, modified, price) VALUES (?, ?, ?, ?, ?, ?)",
+        vec![
+            Value::from("LEG-1"),
+            Value::from("tester"),
+            Value::from(0_i64),
+            Value::from(1_i64),
+            Value::from(1_i64),
+            Value::from(0.1_f64),
+        ],
+    ))
+    .await
+    .unwrap();
+
+    let engine = DocumentEngine::new(db);
+    let ctx = EngineContext::new(doctype, "LEM-.#####").allow_anonymous(true);
+    let fetched = engine.get(&ctx, "LEG-1").await.unwrap();
+    assert_eq!(
+        fetched.get("price").and_then(Value::as_decimal),
+        Some(rust_decimal::Decimal::from_str("0.1").unwrap()),
+        "{fetched:?}"
+    );
 }
 
 /// The four link columns are engine-owned only on a child table.

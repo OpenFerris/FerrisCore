@@ -54,7 +54,7 @@ const FIELD_DOCTYPE: &str = "doc_type";
 /// reads as its enabled-by-default false.
 ///
 /// `struct_excessive_bools` is allowed deliberately: the row must mirror
-/// Frappe's `DocPerm` model field-for-field, and all 14 rights are plain
+/// Frappe's `DocPerm` model field-for-field, and all 15 rights are plain
 /// switches there too, so collapsing them into enums would obscure the parity.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +76,7 @@ pub struct DocPermRow {
     pub report: bool,
     pub import: bool,
     pub export: bool,
+    pub select: bool,
     pub set_user_permissions: bool,
     pub if_owner: bool,
     pub apply_to_all_doctypes: bool,
@@ -103,6 +104,7 @@ impl DocPermRow {
             report: self.report,
             import: self.import,
             export: self.export,
+            select: self.select,
             set_user_permissions: self.set_user_permissions,
             permlevel: self.permlevel,
             if_owner: self.if_owner,
@@ -148,6 +150,7 @@ impl DocPermRow {
             ("report", self.report),
             ("import", self.import),
             ("export", self.export),
+            ("select", self.select),
             ("set_user_permissions", self.set_user_permissions),
             ("if_owner", self.if_owner),
             ("apply_to_all_doctypes", self.apply_to_all_doctypes),
@@ -189,6 +192,7 @@ impl DocPermRow {
             report: right("report"),
             import: right("import"),
             export: right("export"),
+            select: right("select"),
             set_user_permissions: right("set_user_permissions"),
             if_owner: right("if_owner"),
             apply_to_all_doctypes: right("apply_to_all_doctypes"),

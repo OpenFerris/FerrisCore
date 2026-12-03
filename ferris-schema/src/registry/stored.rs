@@ -111,6 +111,7 @@ fn toggle(value: &Value, field: &str) -> bool {
     value.get(field).is_some_and(|value| match value {
         Value::Bool(flag) => *flag,
         Value::Number(number) => number.as_i64().is_some_and(|n| n != 0),
+        Value::Decimal(number) => !number.is_zero(),
         Value::String(text) => text == "1" || text.eq_ignore_ascii_case("true"),
         Value::Null | Value::Array(_) | Value::Object(_) => false,
     })
@@ -249,6 +250,7 @@ async fn runtime_docperms(pool: &Db, doctype: &str) -> Result<Vec<PermissionRule
             report: flag("report"),
             import: flag("import"),
             export: flag("export"),
+            select: flag("select"),
             set_user_permissions: flag("set_user_permissions"),
             permlevel,
             if_owner: flag("if_owner"),

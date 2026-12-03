@@ -17,6 +17,7 @@ ferris-db = { path = "../ferris-db" }
 ferris-auth = { path = "../ferris-auth" }
 ferris-schema = { path = "../ferris-schema" }
 ferris-document = { path = "../ferris-document" }
+rust_decimal = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }

@@ -1,5 +1,4 @@
-//! The Desk-feed helper DocTypes: personal tasks, tags, bulk edits and the
-//! notification log.
+//! The Desk-feed helper DocTypes: personal tasks and tags.
 //!
 //! Visible Desk items like the Data family, but they back desk widgets rather
 //! than the import/export tooling.
@@ -78,37 +77,5 @@ pub fn tag_meta() -> DoctypeMeta {
                 .unique()
                 .in_list_view(),
         )
-        .permission(system_manager())
-}
-
-/// One notification as it was delivered to a user.
-#[must_use]
-pub fn notification_log_meta() -> DoctypeMeta {
-    DoctypeMeta::new("Notification Log", DESK_MODULE)
-        .description("A notification as it was delivered to one user.")
-        .title_field("subject")
-        .sort("creation", "desc")
-        .allow_delete()
-        .field(FieldMeta::section_break("section_details").label("Details"))
-        .field(
-            FieldMeta::data("subject")
-                .label("Subject")
-                .required()
-                .in_list_view(),
-        )
-        .field(
-            FieldMeta::link("for_user", "User")
-                .label("For User")
-                .in_list_view(),
-        )
-        .field(
-            FieldMeta::select("type", "Mention\nAssignment\nShare\nAlert\nSystem")
-                .label("Type")
-                .default_value("Alert")
-                .in_list_view(),
-        )
-        .field(FieldMeta::link("document_type", "DocType").label("Document Type"))
-        .field(FieldMeta::dynamic_link("document_name", "document_type").label("Document Name"))
-        .field(FieldMeta::check("read").label("Read").default_value("0"))
         .permission(system_manager())
 }

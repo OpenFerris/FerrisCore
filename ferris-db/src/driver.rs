@@ -150,6 +150,11 @@ macro_rules! bind_value {
                     query.bind(number.to_string())
                 }
             }
+            // Exact decimals bind as plain decimal text on every backend. The
+            // write path wraps the placeholder in `CAST(? AS NUMERIC/ DECIMAL)`
+            // for Postgres/MySQL; SQLite stores the text as-is. Binding an
+            // `f64` here is what used to lose cents.
+            Value::Decimal(value) => query.bind(value.to_string()),
             Value::String(value) => query.bind(value.clone()),
             // The JSON column is text on every backend this framework targets.
             Value::Array(_) | Value::Object(_) => query.bind($value.to_json().to_string()),

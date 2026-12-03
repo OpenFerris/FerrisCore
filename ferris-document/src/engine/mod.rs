@@ -49,6 +49,26 @@ pub struct ListQuery {
     /// engine: the caller resolves it against its own side tables (see
     /// `only_liked` in the API layer) and the engine keeps doing the filtering.
     pub only_names: Option<HashSet<String>>,
+    /// Page after this keyset boundary instead of after `offset` rows.
+    ///
+    /// Cursor paging is what a migration uses: the boundary is a key, not a
+    /// position, so a row written while the walk runs cannot shift a page and
+    /// skip or repeat another. `offset` is ignored when a cursor is set.
+    pub cursor: Option<crate::ListCursor>,
+}
+
+/// One page of a list: its rows, the filtered total, and the token that asks
+/// for the next page.
+///
+/// `next_cursor` is `None` exactly when there is no following row. A short page
+/// is already the end; a full page asks the engine for one row after its last
+/// key (a keyset `LIMIT 1` probe) before handing out a token, so a caller never
+/// has to make one extra request to discover the end.
+#[derive(Debug, Clone)]
+pub struct ListPage {
+    pub documents: Vec<Value>,
+    pub total: u64,
+    pub next_cursor: Option<String>,
 }
 
 impl ListQuery {
@@ -181,32 +201,6 @@ fn to_fields(data: &Value) -> Result<HashMap<String, Value>> {
     }
 }
 
-/// Seed a Single's field defaults into `fields` for keys the caller left unset.
-///
-/// Frappe materialises a Single's one document during `migrate`, applying each
-/// field's `default`, so the row exists with usable values before anyone opens
-/// it. This engine materialises it lazily instead, and this is the other half of
-/// that: without the defaults, a Single with a required field could never be
-/// auto-created. Only absent keys are filled — a value the caller supplied is
-/// never overwritten.
-fn apply_single_defaults(meta: Option<&DoctypeMeta>, fields: &mut HashMap<String, Value>) {
-    let Some(meta) = meta else {
-        return;
-    };
-    for field in &meta.fields {
-        let Some(default) = field.default.as_deref() else {
-            continue;
-        };
-        if default.is_empty() || fields.contains_key(&field.fieldname) {
-            continue;
-        }
-        fields.insert(
-            field.fieldname.clone(),
-            coerce_default(&field.fieldtype, default),
-        );
-    }
-}
-
 /// Parse a `FieldMeta::default` string into the value its `fieldtype` implies.
 ///
 /// Defaults are declared as strings in the registry, so a `Check` default of
@@ -226,6 +220,16 @@ fn coerce_default(fieldtype: &str, default: &str) -> Value {
         "Float" | "Currency" | "Percent" => default
             .parse::<f64>()
             .map_or_else(|_| Value::from(default), Value::from),
+        // A `JSON` default is declared as JSON text (`"[]"`, `"{}"`), and the
+        // validator requires an object or array. Parsing it here is what makes
+        // the declaration mean the value it spells instead of a string that the
+        // write is then right to reject.
+        "JSON" => match serde_json::from_str::<serde_json::Value>(default) {
+            Ok(json @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+                Value::from_json(json)
+            }
+            _ => Value::from(default),
+        },
         _ => Value::from(default),
     }
 }
@@ -282,6 +286,11 @@ pub struct EngineContext<'a> {
     /// Reads still mask `Secret` values either way; only this flag makes the
     /// plaintext reachable at all.
     pub reveal_secrets: bool,
+    /// The clock, zone and `:Token` values dynamic defaults resolve against.
+    ///
+    /// See [`DefaultContext`]. `Today`, `Now`, `__user` and `:Token` defaults
+    /// read it; a literal default never does.
+    pub defaults: DefaultContext,
 }
 
 impl<'a> EngineContext<'a> {
@@ -300,6 +309,7 @@ impl<'a> EngineContext<'a> {
             suppress_events: false,
             reveal_password_hash: false,
             reveal_secrets: false,
+            defaults: DefaultContext::default(),
         }
     }
 
@@ -378,10 +388,28 @@ pub struct ApplyOp<'a> {
     pub ctx: EngineContext<'a>,
     /// The write to perform.
     pub op: ApplyKind,
+    /// Optional batch-local handle for this op's row.
+    ///
+    /// A `create`/`upsert` registers the resulting name (including one minted
+    /// by a naming series) under this handle; a later `update`/`delete`/
+    /// `submit`/`cancel` in the same batch names the row through it — or
+    /// through `$ref` inside another document's body — instead of knowing the
+    /// name in advance. Handles are unique inside one batch and only resolve to
+    /// rows written **earlier** in the same call. An op that addresses an
+    /// existing row takes exactly one of `name` (the [`ApplyKind`] field) and
+    /// `reference`.
+    pub reference: Option<String>,
 }
 
 /// The body of an [`ApplyOp`].
 pub enum ApplyKind {
+    /// Insert a new row.
+    ///
+    /// Unlike [`Self::Upsert`] this never updates: a name that already exists
+    /// is [`DocumentError::AlreadyExists`]. It exists so a batch can create a
+    /// row without turning a duplicate into a silent overwrite; a series-backed
+    /// DocType still mints its name inside the transaction.
+    Create(Value),
     /// Create-or-update by the body's `name`, like `docstore::upsert`.
     Upsert(Value),
     /// Update the named row with the body.
@@ -393,6 +421,27 @@ pub enum ApplyKind {
     },
     /// Delete the named row.
     Delete {
+        /// Row name.
+        name: String,
+    },
+    /// Submit the named draft row: `Draft -> Submitted`.
+    ///
+    /// The transition runs inside the batch transaction (before-hooks,
+    /// validation, the row write and its version row), and its after-points are
+    /// delivered with the rest of the batch once it commits. Submitting a row
+    /// that is already submitted is [`DocumentError::InvalidTransition`]
+    /// (`409 conflict`): the request is well formed but disagrees with the
+    /// stored state, so the caller must re-read the document.
+    Submit {
+        /// Row name.
+        name: String,
+    },
+    /// Cancel the named submitted row: `Submitted -> Cancelled`.
+    ///
+    /// Same transactional and after-point contract as [`Self::Submit`]. A
+    /// draft cannot be cancelled: that is [`DocumentError::InvalidTransition`]
+    /// too, not a silent no-op.
+    Cancel {
         /// Row name.
         name: String,
     },
@@ -420,12 +469,15 @@ fn ensured_for(db_id: u64) -> Arc<OnceLock<RwLock<HashSet<String>>>> {
     map.entry(db_id).or_default().clone()
 }
 
+pub(crate) mod defaults;
 mod read;
 mod search;
 mod secret;
 mod shares;
 pub(crate) mod support;
 mod write;
+
+pub use defaults::DefaultContext;
 
 pub use support::SYSTEM_FIELDS;
 pub(crate) use support::is_engine_field;

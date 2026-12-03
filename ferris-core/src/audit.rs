@@ -11,10 +11,14 @@
 //! the database write and returns immediately, so an audit failure can never
 //! turn a successful login into an error.
 
+use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+use serde::{Deserialize, Serialize};
+
 /// One auditable operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
 pub enum AuditEvent {
     /// A session was opened (`Activity Log`, operation `login`).
     Login { user: String, ip: String },
@@ -31,6 +35,45 @@ pub enum AuditEvent {
         file_type: String,
         reference: String,
     },
+    /// An app moved through its lifecycle (`Activity Log`, operation
+    /// `app_<action>`).
+    ///
+    /// Emitted by the CLI after `app install`/`enable`/`disable`/`uninstall`
+    /// commits, so the record names who did it even though the command runs
+    /// outside an HTTP request. `action` is the lifecycle verb (`install`,
+    /// `enable`, `disable`, `uninstall`); `principal` is the operating user —
+    /// `Administrator` for a local run with no session.
+    AppLifecycle {
+        app: String,
+        action: String,
+        principal: String,
+    },
+}
+
+impl fmt::Display for AuditEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Login { user, ip } => write!(f, "login user={user} ip={ip}"),
+            Self::Logout { user, ip } => write!(f, "logout user={user} ip={ip}"),
+            Self::LoginFailed { user, ip } => write!(f, "login_failed user={user} ip={ip}"),
+            Self::FileAccess {
+                user,
+                file_type,
+                reference,
+            } => write!(
+                f,
+                "file_access user={user} file_type={file_type} reference={reference}"
+            ),
+            Self::AppLifecycle {
+                app,
+                action,
+                principal,
+            } => write!(
+                f,
+                "app_lifecycle app={app} action={action} principal={principal}"
+            ),
+        }
+    }
 }
 
 type Sink = dyn Fn(&AuditEvent) + Send + Sync;
@@ -64,5 +107,30 @@ mod tests {
             user: "ada@example.com".into(),
             ip: "127.0.0.1".into(),
         });
+    }
+
+    /// The CLI writes the audit line and a log consumer may persist the event
+    /// as JSON, so both representations must carry the app, the action and the
+    /// principal.
+    #[test]
+    fn an_app_lifecycle_event_renders_and_serialises_its_principal() {
+        let event = AuditEvent::AppLifecycle {
+            app: "crm".into(),
+            action: "enable".into(),
+            principal: "Administrator".into(),
+        };
+
+        assert_eq!(
+            event.to_string(),
+            "app_lifecycle app=crm action=enable principal=Administrator"
+        );
+
+        let json = serde_json::to_value(&event).expect("event encodes");
+        assert_eq!(json["event"], "app_lifecycle");
+        assert_eq!(json["app"], "crm");
+        assert_eq!(json["action"], "enable");
+        assert_eq!(json["principal"], "Administrator");
+        let decoded: AuditEvent = serde_json::from_value(json).expect("event decodes");
+        assert_eq!(decoded, event);
     }
 }

@@ -115,6 +115,13 @@ impl RolePermission {
         self
     }
 
+    /// Grant select (see the DocType in a list or picker).
+    #[must_use]
+    pub fn select(mut self) -> Self {
+        self.0.select = true;
+        self
+    }
+
     /// Limit the rule to documents the caller owns.
     #[must_use]
     pub fn if_owner(mut self) -> Self {

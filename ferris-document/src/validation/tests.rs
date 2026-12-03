@@ -72,6 +72,25 @@ fn test_currency_precision_is_enforced() {
     validate_field("amount", &Value::from(1.24), &m).unwrap();
 }
 
+/// `Currency`/`Percent` validation uses exact decimals: `0.1 + 0.2` is `0.3`,
+/// and an object is not a number even if it has numeric fields.
+#[test]
+fn test_currency_validation_is_decimal_exact() {
+    use std::str::FromStr;
+
+    let mut m = meta("Currency");
+    m.precision = Some(2);
+    let a = rust_decimal::Decimal::from_str("0.1").unwrap();
+    let b = rust_decimal::Decimal::from_str("0.2").unwrap();
+    validate_field("amount", &Value::from(a), &m).unwrap();
+    validate_field("amount", &Value::from(b), &m).unwrap();
+    validate_field("amount", &Value::from(a + b), &m).unwrap();
+
+    let object = ferris_core::value!({ "a": 1 });
+    let err = validate_field("amount", &object, &m).unwrap_err();
+    assert!(err.to_string().contains("exact decimal"), "{err}");
+}
+
 /// A7: Float/Currency values that parse as no number at all are refused.
 #[test]
 fn test_non_numeric_values_are_rejected_for_numbers() {
@@ -132,7 +151,7 @@ fn test_int_field_rejects_non_integers() {
         Value::from("abc"),
         Value::from(true),
         Value::from(1.5),
-        Value::from(Vec::<Value>::new()),
+        Value::from((Vec::<Value>::new())),
         ferris_core::value!({ "a": 1 }),
     ] {
         let err = validate_field("amount", &bad, &m).unwrap_err();
@@ -398,6 +417,84 @@ fn an_unparsable_condition_fails_closed() {
     let err = validate_mandatory_conditions(&meta, &ferris_core::value!({ "kind": "invoice" }))
         .unwrap_err();
     assert!(err.to_string().contains("invalid condition"), "{err}");
+}
+
+/// The JavaScript habits an author brings to metadata: `===` and `.length` used
+/// to be a parse error (fail-closed here, silently false in the Desk). Both are
+/// part of the language now and the server evaluates them.
+#[test]
+fn mandatory_conditions_accept_strict_equality_and_member_access() {
+    let meta = conditional_meta(
+        Some("doc.kind === 'invoice' && doc.items.length == 0"),
+        None,
+    );
+
+    // Active condition, empty required field.
+    let err = validate_mandatory_conditions(
+        &meta,
+        &ferris_core::value!({ "kind": "invoice", "items": (Vec::<Value>::new()) }),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("required"), "{err}");
+
+    // One child row makes the condition false.
+    validate_mandatory_conditions(
+        &meta,
+        &ferris_core::value!({ "kind": "invoice", "items": [{ "item": "a" }] }),
+    )
+    .unwrap();
+    // Another kind makes it false too.
+    validate_mandatory_conditions(
+        &meta,
+        &ferris_core::value!({ "kind": "quote", "items": (Vec::<Value>::new()) }),
+    )
+    .unwrap();
+}
+
+/// `.includes(...)` is the other member a real ERP expression uses; it reads the
+/// same list and text shapes the rule language already supports.
+#[test]
+fn mandatory_conditions_accept_includes_on_lists_and_text() {
+    let meta = conditional_meta(Some("doc.tags.includes('urgent')"), None);
+
+    // List membership.
+    let err = validate_mandatory_conditions(&meta, &ferris_core::value!({ "tags": ["urgent"] }))
+        .unwrap_err();
+    assert!(err.to_string().contains("required"), "{err}");
+    validate_mandatory_conditions(&meta, &ferris_core::value!({ "tags": ["normal"] })).unwrap();
+
+    // A text field works the same way (substring).
+    let err =
+        validate_mandatory_conditions(&meta, &ferris_core::value!({ "tags": "urgent,draft" }))
+            .unwrap_err();
+    assert!(err.to_string().contains("required"), "{err}");
+    validate_mandatory_conditions(&meta, &ferris_core::value!({ "tags": "normal" })).unwrap();
+}
+
+/// The engine has no parent document and no unsaved flag, so those constructs
+/// are refused as an invalid condition instead of silently switching the rule
+/// off. An unknown member and an unknown dotted root behave the same way.
+#[test]
+fn context_only_or_unknown_constructs_fail_closed() {
+    for expression in [
+        "__islocal",
+        "doc.__islocal",
+        "__unsaved",
+        "parent.status == 'Open'",
+        "doc.items.size == 0",
+        "items.length == 0",
+    ] {
+        let meta = conditional_meta(Some(expression), None);
+        let err = validate_mandatory_conditions(
+            &meta,
+            &ferris_core::value!({ "kind": "invoice", "items": (Vec::<Value>::new()) }),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid condition"),
+            "{expression}: {err}"
+        );
+    }
 }
 
 /// A15: `set_only_once` and `read_only_depends_on` compare against the stored

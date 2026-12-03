@@ -390,3 +390,44 @@ async fn fetch_scalar_decodes_the_first_column() {
         .unwrap();
     assert_eq!(absent, None);
 }
+
+/// A statement is recorded only when it crosses the configured threshold; the
+/// label is the document table, never a bound value.
+#[tokio::test]
+async fn slow_queries_are_counted_above_the_threshold_only() {
+    let mut db = open_unmanaged(&memory_db()).await.unwrap();
+    // A recursive count reliably takes more than a millisecond in the test
+    // profile, and it names no document table.
+    let heavy = Stmt::raw(
+        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 200000) \
+         SELECT COUNT(*) FROM cnt",
+    );
+
+    db.set_slow_query_ms(u64::MAX);
+    db.fetch_scalar::<i64>(&heavy).await.unwrap();
+    assert_eq!(db.slow_queries(), 0, "below the threshold is silent");
+
+    db.set_slow_query_ms(1);
+    db.fetch_scalar::<i64>(&heavy).await.unwrap();
+    assert_eq!(db.slow_queries(), 1, "above the threshold is recorded");
+
+    db.set_slow_query_ms(0);
+    db.fetch_scalar::<i64>(&heavy).await.unwrap();
+    assert_eq!(db.slow_queries(), 1, "0 disables the check");
+}
+
+#[test]
+fn the_slow_query_label_is_the_document_table() {
+    assert_eq!(
+        doctype_of("SELECT name FROM tabPathLog WHERE status_code = ?"),
+        Some("PathLog")
+    );
+    assert_eq!(
+        doctype_of("SELECT * FROM \"tabAPIRequestLog\" WHERE duration_ms > ?"),
+        Some("APIRequestLog")
+    );
+    assert_eq!(doctype_of("SELECT 1"), None);
+    assert!(is_slow(Duration::from_millis(5), 1));
+    assert!(!is_slow(Duration::from_millis(1), 5));
+    assert!(!is_slow(Duration::from_secs(1), 0), "0 disables");
+}

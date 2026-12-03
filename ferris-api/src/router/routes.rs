@@ -30,7 +30,10 @@ use super::user_permissions::{
     delete_user_permission, list_user_permissions, upsert_user_permission,
 };
 use super::widget_assets::{widget_script, widget_style};
-use crate::data::{bulk_delete, bulk_update, export, import};
+use crate::data::{
+    bulk_delete, bulk_update, cancel_job, download_job, export, export_job, import, job_progress,
+    retry_job,
+};
 use crate::module::{Module, ModuleState};
 
 // One route table. A second, smaller table used to live here
@@ -154,7 +157,13 @@ where
         // new. Kept next to the resource routes on purpose: this is the generic
         // store's own surface, not a vertical.
         .route("/api/data/import/{doctype}", post(import))
-        .route("/api/data/export/{doctype}", get(export))
+        // `POST` queues the same export as a resumable background job; the
+        // `GET` stays for a small, immediate download.
+        .route("/api/data/export/{doctype}", get(export).post(export_job))
+        .route("/api/data/jobs/{job_id}", get(job_progress))
+        .route("/api/data/jobs/{job_id}/download", get(download_job))
+        .route("/api/data/jobs/{job_id}/cancel", post(cancel_job))
+        .route("/api/data/jobs/{job_id}/retry", post(retry_job))
         .route("/api/data/bulk-update/{doctype}", post(bulk_update))
         .route("/api/data/bulk-delete/{doctype}", post(bulk_delete))
         // One number over a filtered list for the Desk's cards and charts. The

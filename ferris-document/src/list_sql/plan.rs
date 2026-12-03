@@ -1,7 +1,7 @@
 use super::render::*;
 use super::types::*;
 use crate::filters::ListFilter;
-use ferris_core::{Result, Value};
+use ferris_core::{Result, ValidationError, Value};
 use ferris_db::sql::Ident;
 use ferris_db::{Dialect, Stmt};
 use ferris_schema::FieldMeta;
@@ -15,9 +15,15 @@ impl Plan {
     /// becomes a plain `ORDER BY` the column index can serve. Every other field
     /// stays in Rust and is returned as a [`Residual`].
     ///
+    /// `dialect` is load-bearing for exact decimals: PostgreSQL/MySQL store
+    /// `NUMERIC`/`DECIMAL` and can answer a range or `ORDER BY` exactly, while a
+    /// new SQLite table stores canonical `TEXT` and must keep both in Rust
+    /// ([`ResidualReason::DecimalNotOrderedInSqlite`]).
+    ///
     /// Returns the plan plus every filter it could not represent, so the caller
     /// can keep evaluating those in Rust and log them.
     pub fn build(
+        dialect: Dialect,
         filters: &std::collections::HashMap<String, Value>,
         filter_ops: &[ListFilter],
         search: Option<&str>,
@@ -90,7 +96,7 @@ impl Plan {
                 // push typed equality/in/range and text `LIKE`; a field with
                 // no column stays in Rust.
                 if let Some(declared) = declared_column(columns, &f.field) {
-                    match declared_filter_predicate(declared, f) {
+                    match declared_filter_predicate(declared, f, dialect) {
                         Ok(Some(predicate)) => plan.predicates.push(predicate),
                         Ok(None) => residual.push(Residual {
                             field: f.field.clone(),
@@ -141,7 +147,20 @@ impl Plan {
                     .next()
                     .map(|t| t.eq_ignore_ascii_case("desc"))
                     .unwrap_or(false);
-                if is_column_field(field) || declared_column(columns, field).is_some() {
+                if let Some(declared) = declared_column(columns, field)
+                    && is_decimal_column(declared)
+                    && dialect == Dialect::SQLite
+                {
+                    // A decimal stored as SQLite TEXT sorts lexicographically.
+                    // PostgreSQL/MySQL answer it numerically from the native
+                    // `NUMERIC`/`DECIMAL` column, so only SQLite keeps the
+                    // order in Rust.
+                    plan.order_in_rust = true;
+                    residual.push(Residual {
+                        field: field.to_string(),
+                        reason: ResidualReason::DecimalNotOrderedInSqlite,
+                    });
+                } else if is_column_field(field) || declared_column(columns, field).is_some() {
                     plan.order_by = Some((OrderKey::Column(field.to_string()), desc));
                 } else {
                     plan.order_in_rust = true;
@@ -210,6 +229,51 @@ impl Plan {
         Ok(self)
     }
 
+    /// Record the keyset boundary of a cursor page.
+    ///
+    /// `value` is the ordering field's value on the last row of the previous
+    /// page, in the **document's** representation (RFC 3339 for a timestamp, a
+    /// word for `docstatus`); [`order_column_value`] converts it to the column's
+    /// domain here, so the SQL predicate binds a comparable value.
+    ///
+    /// A plan whose ordering still happens in Rust (the field has no column)
+    /// keeps no SQL boundary: the engine applies the cursor after sorting the
+    /// reconstructed documents, where the document representation is correct.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `cursor` validation error when the value cannot be
+    /// represented in the order column, instead of binding a value from another
+    /// domain that would page the wrong rows.
+    #[allow(clippy::result_large_err)]
+    pub fn with_keyset(
+        mut self,
+        value: &Value,
+        name: String,
+        columns: &[FieldMeta],
+    ) -> Result<Self> {
+        if self.order_in_rust {
+            return Ok(self);
+        }
+        let Some((OrderKey::Column(field), desc)) = &self.order_by else {
+            return Ok(self);
+        };
+        if matches!(value, Value::Null) {
+            return Err(invalid_cursor(
+                "cursor row has no value for the ordering field",
+            ));
+        }
+        let converted = order_column_value(field, value, columns)
+            .ok_or_else(|| invalid_cursor("cursor value cannot be bound to the ordering column"))?;
+        self.keyset = Some(KeyCursor {
+            column: field.clone(),
+            value: converted,
+            name,
+            desc: *desc,
+        });
+        Ok(self)
+    }
+
     /// Add `column IN (values)`, for a predicate the caller resolved elsewhere.
     ///
     /// [`crate::ListQuery::only_names`] is the case that exists for: an API
@@ -235,6 +299,104 @@ impl Plan {
             terms.push(render_predicate(predicate, dialect, params)?);
         }
         Ok(Some(format!(" WHERE {}", terms.join(" AND "))))
+    }
+
+    /// The keyset boundary as a `WHERE` term, or `None` on the first page.
+    ///
+    /// The total order is `(column, name)` with `name` ascending even when the
+    /// primary key is descending, so the term is
+    /// `(column {<|>} ? OR (column = ? AND name > ?))`. It is written as an
+    /// explicit disjunction rather than a row comparison because MySQL has no
+    /// row constructors and SQLite's support is newer than the minimum the
+    /// project targets.
+    #[allow(clippy::result_large_err)]
+    fn keyset_term(&self, dialect: Dialect) -> Result<Option<String>> {
+        let Some(cursor) = &self.keyset else {
+            return Ok(None);
+        };
+        let column = Ident::new(&cursor.column)?.quote(dialect);
+        let name = Ident::new("name")?.quote(dialect);
+        if cursor.column == "name" {
+            // The ordering key already *is* the tiebreaker; a second pair would
+            // only restate the same comparison.
+            let operator = if cursor.desc { "<" } else { ">" };
+            return Ok(Some(format!("{name} {operator} ?")));
+        }
+        let operator = if cursor.desc { "<" } else { ">" };
+        Ok(Some(format!(
+            "({column} {operator} ? OR ({column} = ? AND {name} > ?))"
+        )))
+    }
+
+    /// Bind the keyset parameters in the order [`Self::keyset_term`] emits
+    /// them.
+    fn bind_keyset(&self, params: &mut Vec<Value>) {
+        let Some(cursor) = &self.keyset else {
+            return;
+        };
+        if cursor.column == "name" {
+            params.push(Value::string(&cursor.name));
+            return;
+        }
+        params.push(cursor.value.clone());
+        params.push(cursor.value.clone());
+        params.push(Value::string(&cursor.name));
+    }
+
+    /// Page with a keyset boundary instead of `LIMIT`/`OFFSET`.
+    ///
+    /// Used for migration-style paging (exports and any caller that supplies a
+    /// cursor): a row inserted or removed while the walk runs cannot shift the
+    /// page, because the next page starts *after a key*, not after N rows.
+    /// `count` still ignores the boundary, so `total` stays the size of the
+    /// filtered set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the plan has no keyset boundary or the SQL cannot
+    /// be rendered.
+    #[allow(clippy::result_large_err)]
+    pub fn select_keyset(&self, table: &str, dialect: Dialect, limit: u32) -> Result<Stmt> {
+        if self.keyset.is_none() {
+            return Err(invalid_cursor("no keyset boundary was set"));
+        }
+        let mut params = Vec::new();
+        let quoted = Ident::new(table)?.quote(dialect);
+        let mut terms = Vec::with_capacity(self.predicates.len() + 1);
+        for predicate in &self.predicates {
+            terms.push(render_predicate(predicate, dialect, &mut params)?);
+        }
+        if let Some(term) = self.keyset_term(dialect)? {
+            self.bind_keyset(&mut params);
+            terms.push(term);
+        }
+        let where_sql = if terms.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", terms.join(" AND "))
+        };
+        let order = self.paging_order_clause(dialect)?;
+        let sql = format!(
+            "SELECT {} FROM {quoted}{where_sql}{order} LIMIT ?",
+            self.projection_sql(dialect)?,
+        );
+        params.push(Value::from(i64::from(limit)));
+        Ok(Stmt::new(sql, params))
+    }
+
+    /// The ordering field and direction SQL will apply, or `None` when ordering
+    /// happens in Rust.
+    ///
+    /// The engine uses this to build the response cursor from the last row and
+    /// to reject a cursor issued for another ordering.
+    #[must_use]
+    pub const fn sql_order(&self) -> Option<(&str, bool)> {
+        match &self.order_by {
+            Some((OrderKey::Column(field), desc)) if !self.order_in_rust => {
+                Some((field.as_str(), *desc))
+            }
+            _ => None,
+        }
     }
 
     /// Render the `ORDER BY` body, or `None` to leave the database's order.
@@ -353,10 +515,27 @@ impl Plan {
     }
 }
 
+/// The typed failure a bad or stale cursor produces.
+fn invalid_cursor(message: &str) -> ferris_core::Error {
+    ferris_core::Error::Validation(ValidationError::InvalidValue {
+        field: "cursor".to_string(),
+        message: message.to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::filters::FilterOp;
+
+    /// A `qty` `Int` column, the declared field the keyset tests order by.
+    fn qty_columns() -> Vec<FieldMeta> {
+        vec![FieldMeta {
+            fieldname: "qty".to_string(),
+            fieldtype: "Int".to_string(),
+            ..Default::default()
+        }]
+    }
 
     fn filter(field: &str, op: FilterOp, value: &str) -> ListFilter {
         ListFilter {
@@ -372,6 +551,7 @@ mod tests {
     #[test]
     fn a_docstatus_filter_is_bound_as_the_smallint() {
         let (plan, residual) = Plan::build(
+            Dialect::SQLite,
             &std::collections::HashMap::new(),
             &[filter("docstatus", FilterOp::Equals, "submitted")],
             None,
@@ -389,6 +569,7 @@ mod tests {
     #[test]
     fn a_docstatus_filter_with_other_case_stays_in_rust() {
         let (plan, residual) = Plan::build(
+            Dialect::SQLite,
             &std::collections::HashMap::new(),
             &[filter("docstatus", FilterOp::Equals, "Draft")],
             None,
@@ -404,6 +585,7 @@ mod tests {
     #[test]
     fn a_docstatus_range_is_not_pushed_as_a_number() {
         let (plan, residual) = Plan::build(
+            Dialect::SQLite,
             &std::collections::HashMap::new(),
             &[filter("docstatus", FilterOp::Gt, "draft")],
             None,
@@ -414,11 +596,112 @@ mod tests {
         assert!(!plan.is_complete());
     }
 
+    /// A keyset page is `WHERE` + the boundary and `LIMIT`, never `OFFSET`:
+    /// that is the whole point of the cursor, and every dialect must render the
+    /// same shape (only identifier quoting changes).
+    #[test]
+    fn a_keyset_page_binds_the_boundary_and_never_offsets() {
+        let (plan, _) = Plan::build(
+            Dialect::SQLite,
+            &std::collections::HashMap::new(),
+            &[],
+            None,
+            Some("qty asc"),
+            &qty_columns(),
+        );
+        let plan = plan
+            .with_keyset(&Value::from(42i64), "TODO-9".to_string(), &qty_columns())
+            .expect("keyset");
+        for dialect in [Dialect::SQLite, Dialect::Postgres, Dialect::MySQL] {
+            let stmt = plan.select_keyset("tabToDo", dialect, 10).unwrap();
+            assert!(stmt.sql().contains("qty"), "{}", stmt.sql());
+            assert!(stmt.sql().contains("name"), "{}", stmt.sql());
+            assert!(!stmt.sql().contains("OFFSET"), "{}", stmt.sql());
+            // three boundary values plus the page length
+            assert_eq!(stmt.params().len(), 4, "{}", stmt.sql());
+            assert_eq!(stmt.params()[0], Value::from(42i64));
+            assert_eq!(stmt.params()[2], Value::string("TODO-9"));
+            assert_eq!(stmt.params()[3], Value::from(10i64));
+        }
+    }
+
+    /// Descending is the mirror image: the row after the cursor is the one with
+    /// a *smaller* key, while `name` still ascends as the tiebreaker.
+    #[test]
+    fn a_descending_keyset_pages_toward_smaller_keys() {
+        let (plan, _) = Plan::build(
+            Dialect::SQLite,
+            &std::collections::HashMap::new(),
+            &[],
+            None,
+            Some("qty desc"),
+            &qty_columns(),
+        );
+        let plan = plan
+            .with_keyset(&Value::from(42i64), "TODO-9".to_string(), &qty_columns())
+            .expect("keyset");
+        let stmt = plan.select_keyset("tabToDo", Dialect::SQLite, 10).unwrap();
+        assert!(stmt.sql().contains("qty\" < ?"), "{}", stmt.sql());
+        assert!(stmt.sql().contains("name\" > ?"), "{}", stmt.sql());
+    }
+
+    /// A cursor row with no ordering value cannot be keyed; that is a typed
+    /// error instead of a page that silently restarts or stops.
+    #[test]
+    fn a_null_keyset_value_is_refused() {
+        let (plan, _) = Plan::build(
+            Dialect::SQLite,
+            &std::collections::HashMap::new(),
+            &[],
+            None,
+            Some("qty asc"),
+            &qty_columns(),
+        );
+        let error = plan
+            .with_keyset(&Value::Null, "TODO-9".to_string(), &qty_columns())
+            .expect_err("null cannot key a page");
+        assert!(matches!(
+            error,
+            ferris_core::Error::Validation(ferris_core::ValidationError::InvalidValue {
+                ref field,
+                ..
+            }) if field == "cursor"
+        ));
+    }
+
+    /// The default order is `modified desc`, whose column stores epoch seconds;
+    /// the cursor carries RFC 3339 from the document and must be converted, or
+    /// PostgreSQL binds text against `BIGINT`.
+    #[test]
+    fn a_timestamp_order_key_is_converted_to_epoch_seconds() {
+        let (plan, _) = Plan::build(
+            Dialect::SQLite,
+            &std::collections::HashMap::new(),
+            &[],
+            None,
+            None,
+            &[],
+        );
+        let plan = plan
+            .with_keyset(
+                &Value::string("2026-01-02T03:04:05+00:00"),
+                "TODO-9".to_string(),
+                &[],
+            )
+            .expect("keyset");
+        let stmt = plan.select_keyset("tabToDo", Dialect::SQLite, 10).unwrap();
+        let expected = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05+00:00")
+            .unwrap()
+            .timestamp();
+        assert_eq!(stmt.params()[0], Value::from(expected));
+    }
+
     /// A date filter names the whole day; the half-open range is the exact SQL
     /// equivalent of the Rust precision-aware comparison.
     #[test]
     fn a_day_filter_becomes_the_exact_bucket_range() {
         let (plan, residual) = Plan::build(
+            Dialect::SQLite,
             &std::collections::HashMap::new(),
             &[filter("creation", FilterOp::Equals, "2026-01-01")],
             None,
@@ -438,6 +721,7 @@ mod tests {
     #[test]
     fn a_timestamp_like_stays_in_rust() {
         let (plan, residual) = Plan::build(
+            Dialect::SQLite,
             &std::collections::HashMap::new(),
             &[filter("modified", FilterOp::Like, "2026-01")],
             None,

@@ -3,7 +3,7 @@ use super::super::*;
 use super::enforce_workflow;
 use ferris_core::hooks::{DocStatus, HookPoint};
 use ferris_core::permissions::Permission;
-use ferris_core::{Error, Result, ValidationError, Value};
+use ferris_core::{DocumentError, Error, Result, ValidationError, Value};
 use ferris_db::Tx;
 
 impl DocumentEngine {
@@ -34,9 +34,16 @@ impl DocumentEngine {
             .set_docstatus_in_tx(&mut tx, ctx, &table, name, target, &shape)
             .await
         {
-            Ok(document) => {
+            Ok(mut document) => {
                 tx.commit().await?;
-                Ok(document)
+                // The after-points of a transition observe the committed row: a
+                // handler that re-reads the document sees the new `docstatus`,
+                // and a rolled-back transition announces nothing. The sequence
+                // itself is unchanged (see `after_docstatus_points`).
+                for point in after_docstatus_points(target) {
+                    run_hooks(ctx, name, &mut document, false, *point).await?;
+                }
+                Ok(redact_read(ctx, document))
             }
             Err(e) => {
                 tx.rollback().await.ok();
@@ -47,7 +54,13 @@ impl DocumentEngine {
 
     /// The body of [`Self::set_docstatus`], inside `tx`. Split out so the single
     /// transaction is either committed or unwound exactly once.
-    async fn set_docstatus_in_tx(
+    ///
+    /// [`DocumentEngine::apply`](crate::engine::DocumentEngine::apply) calls
+    /// this from its own transaction, so a batch can create the document and
+    /// submit it atomically. The caller owns the commit **and** the
+    /// after-points: this function runs only the before-hooks and the persisted
+    /// write, and returns the row as written.
+    pub(in crate::engine) async fn set_docstatus_in_tx(
         &self,
         tx: &mut Tx,
         ctx: &EngineContext<'_>,
@@ -97,9 +110,16 @@ impl DocumentEngine {
             ))));
         }
         if !current_status.can_transition_to(target) {
-            return Err(Error::Validation(ValidationError::Invalid(format!(
-                "invalid transition {current_status:?} -> {target:?}"
-            ))));
+            // A well-formed lifecycle request that disagrees with the stored
+            // state is a conflict, not a malformed payload: submitting an
+            // already-submitted row or cancelling a draft must surface as a
+            // `409` so a caller knows to re-read before acting.
+            return Err(Error::Document(DocumentError::InvalidTransition {
+                doctype: ctx.doctype.clone(),
+                name: name.to_string(),
+                from: status_name(current_status).to_string(),
+                to: status_name(target).to_string(),
+            }));
         }
         let workflow_state =
             enforce_workflow(ctx, &current, current_status, target)?.map(|outcome| outcome.state);
@@ -127,6 +147,9 @@ impl DocumentEngine {
             validate(ctx.meta, &document)?;
             run_hooks(ctx, name, &mut document, false, HookPoint::Validate).await?;
             run_hooks(ctx, name, &mut document, false, HookPoint::BeforeSubmit).await?;
+            // A submit is a save: the same Link existence rule the create and
+            // update paths apply runs on the transaction's connection.
+            validate_links(&mut WriteSink::Tx(&mut *tx), &ctx.doctype, shape, &document).await?;
         } else {
             let point = match target {
                 DocStatus::Cancelled => HookPoint::BeforeCancel,
@@ -171,22 +194,37 @@ impl DocumentEngine {
         )
         .await?;
 
-        let after = match target {
-            // A submit is a save, so the update and change listeners see it too.
-            // This is what makes a listener registered for `OnUpdate`/`OnChange`
-            // observe the transition instead of only the edits around it.
-            DocStatus::Submitted => &[
-                HookPoint::OnSubmit,
-                HookPoint::OnUpdate,
-                HookPoint::OnChange,
-            ][..],
-            // Cancel changes `docstatus`, so `OnChange` observes it as well.
-            DocStatus::Cancelled => &[HookPoint::OnCancel, HookPoint::OnChange][..],
-            DocStatus::Draft => &[HookPoint::AfterSave][..],
-        };
-        for point in after {
-            run_hooks(ctx, name, &mut document, false, *point).await?;
-        }
-        Ok(redact_read(ctx, document))
+        // The points themselves belong to the committed row: `set_docstatus`
+        // runs them after `COMMIT`, so a handler re-reading the document sees
+        // the transition instead of the stale in-memory copy.
+        Ok(document)
+    }
+}
+
+/// The wire spelling of a [`DocStatus`], for error messages. The stored value
+/// is the lowercase word (`draft`, `submitted`, `cancelled`).
+fn status_name(status: DocStatus) -> &'static str {
+    match status {
+        DocStatus::Draft => "draft",
+        DocStatus::Submitted => "submitted",
+        DocStatus::Cancelled => "cancelled",
+    }
+}
+
+/// The after-points a committed transition emits, in order.
+///
+/// A submit is a save, so the update and change listeners see it too; this is
+/// what makes a listener registered for `OnUpdate`/`OnChange` observe the
+/// transition instead of only the edits around it. Cancel changes `docstatus`,
+/// so `OnChange` observes it as well. `Draft` is a plain save.
+pub(super) fn after_docstatus_points(target: DocStatus) -> &'static [HookPoint] {
+    match target {
+        DocStatus::Submitted => &[
+            HookPoint::OnSubmit,
+            HookPoint::OnUpdate,
+            HookPoint::OnChange,
+        ],
+        DocStatus::Cancelled => &[HookPoint::OnCancel, HookPoint::OnChange],
+        DocStatus::Draft => &[HookPoint::AfterSave],
     }
 }

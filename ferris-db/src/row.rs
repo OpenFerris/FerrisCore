@@ -12,6 +12,8 @@
 //! answered the query.
 
 use ferris_core::{Error, Result, ValidationError, Value};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::FromPrimitive;
 use sqlx::{
     Column, Decode, MySql, Postgres, Row as SqlxRow, Sqlite, Type, ValueRef, mysql::MySqlRow,
     postgres::PgRow, sqlite::SqliteRow,
@@ -173,6 +175,15 @@ impl Row {
         self.inner.has(name)
     }
 
+    /// Whether the column is absent or SQL `NULL`.
+    ///
+    /// A malformed cell (text that is not a decimal, for example) is *not*
+    /// null: callers use this to tell "the field was never set" from "the
+    /// stored value cannot be read as its declared type".
+    pub fn is_null(&self, name: &str) -> bool {
+        self.inner.is_null(name).unwrap_or(true)
+    }
+
     /// A string column, or `None` when the column is absent or `NULL`.
     ///
     /// MySQL maps `TEXT` to a blob-shaped value, so a value that does not
@@ -279,17 +290,29 @@ impl Row {
         Some(text)
     }
 
-    /// A `NUMERIC`/`DECIMAL` column as `f64`.
+    /// An exact `NUMERIC`/`DECIMAL`/decimal-text column.
     ///
-    /// Postgres/MySQL decode to `BigDecimal`; SQLite's `NUMERIC` affinity hands
-    /// back a real or an integer, so `opt_f64` is the fallback. The document
-    /// model represents money as a JSON number; exact decimals would need a
-    /// dedicated `Value` variant.
-    pub fn opt_decimal_f64(&self, name: &str) -> Option<f64> {
+    /// Postgres/MySQL decode to `BigDecimal`; a new SQLite table stores the
+    /// canonical decimal as `TEXT`. Both are parsed into [`Decimal`] instead of
+    /// passing through `f64`. A row written by an older schema may still hold a
+    /// SQLite `REAL`/`INTEGER`, so the fallback accepts a finite number and
+    /// converts it with the shortest float spelling (`0.1` stays `0.1`) — the
+    /// tolerant read required for an existing database. A value that parses as
+    /// none of those is `None`, which keeps `NULL` and malformed cells distinct;
+    /// the document layer turns the latter into a typed error.
+    pub fn opt_decimal(&self, name: &str) -> Option<Decimal> {
         if let Some(value) = self.inner.try_get_decimal(name) {
             return value.to_string().parse().ok();
         }
+        if let Some(text) = self.opt_str(name) {
+            return text.trim().parse().ok();
+        }
+        if let Some(integer) = self.opt_i64(name) {
+            return Some(Decimal::from(integer));
+        }
         self.opt_f64(name)
+            .filter(|number| number.is_finite())
+            .and_then(Decimal::from_f64)
     }
 
     /// A boolean column, accepting the shapes the three backends produce.

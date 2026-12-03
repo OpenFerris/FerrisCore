@@ -10,5 +10,5 @@ pub use models::{
     EmailConfig, FeatureFlags, FilesConfig, GcsConfig, JobsConfig, LogFileConfig, LogFormat,
     LogOutput, LoggingConfig, OAuthConfig, OAuthProvider, PkiConfig, QueueConfig, RealtimeConfig,
     Redacted, RedisConfig, S3Config, SchedulerConfig, SearchConfig, SecretsConfig, ServerConfig,
-    SslMode, StorageBackend, TelemetryConfig, TlsConfig, TlsMinVersion,
+    SslMode, StorageBackend, TelemetryConfig, TlsConfig, TlsMinVersion, default_slow_query_ms,
 };

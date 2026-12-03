@@ -408,6 +408,20 @@ impl DocumentEngine {
         ctx: &EngineContext<'_>,
         params: &crate::ListQuery,
     ) -> Result<(Vec<Value>, u64)> {
+        let page = self.list_page(ctx, params).await?;
+        Ok((page.documents, page.total))
+    }
+
+    /// [`Self::list`] plus the cursor that asks for the following page.
+    ///
+    /// The rows and `total` are exactly what [`Self::list`] returns; the extra
+    /// token is built from the last row's ordering value and its `name`, so a
+    /// caller can page without `OFFSET`.
+    pub async fn list_page(
+        &self,
+        ctx: &EngineContext<'_>,
+        params: &crate::ListQuery,
+    ) -> Result<crate::ListPage> {
         if is_virtual(ctx) {
             // The provider owns filtering, ordering and pagination (see
             // `VirtualDoctypeProvider::list`); the engine still enforces the
@@ -415,6 +429,16 @@ impl DocumentEngine {
             // is the provider's `count`, never the page length: a paginating
             // provider would otherwise report 2 rows for `limit=2` on a
             // 10-row source (audit A9).
+            //
+            // A cursor is a statement about *this* table's columns; a virtual
+            // provider has none. Refusing it is the typed answer, not a page
+            // that quietly ignores the boundary.
+            if params.cursor.is_some() {
+                return Err(Error::Validation(ValidationError::InvalidValue {
+                    field: "cursor".to_string(),
+                    message: "cursor paging is not available for a virtual DocType".to_string(),
+                }));
+            }
             self.authorize(ctx, ctx.doctype.as_str(), None, Permission::Read)
                 .await?;
             let provider = virtual_doctype_provider(&ctx.doctype).ok_or_else(|| {
@@ -428,7 +452,11 @@ impl DocumentEngine {
                 .into_iter()
                 .map(|value| virtual_read(ctx, value))
                 .collect::<Result<Vec<_>>>()?;
-            return Ok((documents, total));
+            return Ok(crate::ListPage {
+                documents,
+                total,
+                next_cursor: None,
+            });
         }
         let doctype = ctx.doctype.as_str();
         let table = self.ensure_table_with(doctype, ctx.meta).await?;
@@ -473,7 +501,11 @@ impl DocumentEngine {
             scope
         };
         if scope == ReadScope::None {
-            return Ok((Vec::new(), 0));
+            return Ok(crate::ListPage {
+                documents: Vec::new(),
+                total: 0,
+                next_cursor: None,
+            });
         }
 
         // The declared fields that own a real column in this dialect, read from
@@ -520,6 +552,7 @@ impl DocumentEngine {
         let params = &params;
 
         let (mut plan, residual) = list_sql::Plan::build(
+            dialect,
             &params.filters,
             &params.filter_ops,
             params.search.as_deref(),
@@ -534,7 +567,11 @@ impl DocumentEngine {
             if only.is_empty() {
                 // An empty allow-list matches nothing. Short-circuit rather than
                 // emitting `IN ()`, which is a syntax error on every dialect.
-                return Ok((Vec::new(), 0));
+                return Ok(crate::ListPage {
+                    documents: Vec::new(),
+                    total: 0,
+                    next_cursor: None,
+                });
             }
             // A broad FTS hit or an "only liked" set can exceed SQLite's
             // variable ceiling. Keep the set for the Rust evaluator instead of
@@ -571,7 +608,19 @@ impl DocumentEngine {
             );
         }
 
-        let offset = params.offset.unwrap_or(0);
+        // Cursor paging: the cursor names the last row of the previous page, and
+        // the plan turns it into a keyset `WHERE`. A cursor issued for another
+        // ordering is refused instead of paging a different set.
+        let (order_field, order_desc) = effective_order(params);
+        if let Some(cursor) = &params.cursor {
+            cursor.identify(doctype, &order_field, order_desc)?;
+            plan = plan.with_keyset(&cursor.value, cursor.name.clone(), columns)?;
+        }
+        let offset = if params.cursor.is_some() {
+            0
+        } else {
+            params.offset.unwrap_or(0)
+        };
         let limit = params.limit.unwrap_or(20);
         // SQL may own the page only when it also owns the count.
         let page_is_exhaustive = plan.is_complete()
@@ -580,11 +629,15 @@ impl DocumentEngine {
             && !value_restricted
             && !only_names_in_rust;
 
-        let (documents, total) = if page_is_exhaustive {
-            let rows = self
-                .db
-                .fetch_all(&plan.select_page(&table, dialect, limit, offset)?)
-                .await?;
+        let (documents, total, has_more) = if page_is_exhaustive {
+            // A cursor page is a keyset page: `LIMIT` with no `OFFSET`, so a
+            // row written during the walk cannot shift the boundary.
+            let page = if params.cursor.is_some() {
+                plan.select_keyset(&table, dialect, limit)?
+            } else {
+                plan.select_page(&table, dialect, limit, offset)?
+            };
+            let rows = self.db.fetch_all(&page).await?;
             let total = self
                 .db
                 .fetch_one(&plan.count(&table, dialect)?)
@@ -601,7 +654,28 @@ impl DocumentEngine {
                 &mut documents,
             )
             .await?;
-            (documents, total)
+            // A cursor page has no position to compare with `total`, so a full
+            // page asks whether one row exists after its last key. The probe
+            // is what makes `next_cursor` `None` on the *last* page instead of
+            // handing out a token whose follow-up is an empty page.
+            let has_more = if params.cursor.is_some() {
+                if documents.len() as u64 >= u64::from(limit) {
+                    self.has_row_after(
+                        &plan,
+                        &table,
+                        dialect,
+                        documents.last(),
+                        &order_field,
+                        columns,
+                    )
+                    .await?
+                } else {
+                    false
+                }
+            } else {
+                (u64::from(offset) + documents.len() as u64) < total
+            };
+            (documents, total, has_more)
         } else {
             let rows = self
                 .db
@@ -655,13 +729,33 @@ impl DocumentEngine {
                 documents = filters::order_documents(documents, order_by);
             }
 
+            // The SQL path can express a keyset only over a column; when the
+            // ordering stays in Rust the boundary is applied here, after the
+            // sort, with the document representation the sort used.
+            if let Some(cursor) = &params.cursor {
+                documents.retain(|value| after_cursor(value, cursor, order_desc));
+            }
             let total = documents.len() as u64;
-            let documents = documents
-                .into_iter()
-                .skip(offset as usize)
-                .take(limit as usize)
-                .collect();
-            (documents, total)
+            let skip = offset as usize;
+            let take = limit as usize;
+            let has_more = documents.len() > skip.saturating_add(take);
+            let documents = documents.into_iter().skip(skip).take(take).collect();
+            (documents, total, has_more)
+        };
+
+        // The cursor is built from the rows *before* field projection, because
+        // a projection may drop the ordering field the cursor needs.
+        let next_cursor = if has_more {
+            next_cursor(
+                &documents,
+                doctype,
+                &order_field,
+                order_desc,
+                columns,
+                params,
+            )?
+        } else {
+            None
         };
 
         // Field-level read permissions and `Password` masking happen last, on
@@ -677,8 +771,148 @@ impl DocumentEngine {
                 .map(|value| project(value, fields))
                 .collect();
         }
-        Ok((documents, total))
+        Ok(crate::ListPage {
+            documents,
+            total,
+            next_cursor,
+        })
     }
+
+    /// Whether one row sorts after the last row of a keyset page.
+    ///
+    /// The probe is a keyset `LIMIT 1` with the same filters, so it answers for
+    /// exactly the page boundary the next request would use. It runs only when
+    /// a page is full, which is the only case where the answer is unknown.
+    // The shared `Error` taxonomy is intentionally not boxed.
+    #[allow(clippy::result_large_err)]
+    async fn has_row_after(
+        &self,
+        plan: &list_sql::Plan,
+        table: &str,
+        dialect: ferris_db::Dialect,
+        last: Option<&Value>,
+        order_field: &str,
+        columns: &[ferris_schema::FieldMeta],
+    ) -> Result<bool> {
+        let Some(last) = last else {
+            return Ok(false);
+        };
+        let Some(name) = last.get("name").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        let value = last.get(order_field).cloned().unwrap_or(Value::Null);
+        let plan = plan
+            .clone()
+            .with_keyset(&value, name.to_string(), columns)?;
+        Ok(self
+            .db
+            .fetch_optional(&plan.select_keyset(table, dialect, 1)?)
+            .await?
+            .is_some())
+    }
+}
+
+/// The ordering field and direction a list request applies.
+///
+/// Mirrors the planner: no `order_by` means the engine default `modified desc`,
+/// and a blank expression means the same. Used to identify a cursor and to read
+/// the ordering value of the last row.
+#[allow(clippy::option_if_let_else)]
+fn effective_order(params: &crate::ListQuery) -> (String, bool) {
+    match params
+        .order_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|expr| !expr.is_empty())
+    {
+        Some(expr) => {
+            let mut tokens = expr.split_whitespace();
+            let field = tokens.next().unwrap_or("name").to_string();
+            let desc = tokens
+                .next()
+                .is_some_and(|direction| direction.eq_ignore_ascii_case("desc"));
+            (field, desc)
+        }
+        None => ("modified".to_string(), true),
+    }
+}
+
+/// Whether `value` sorts after the cursor row in the requested direction.
+///
+/// Empty/missing order values sort last in both directions (`order_documents`
+/// documents that rule); a cursor sitting on one has nothing after it.
+fn after_cursor(value: &Value, cursor: &crate::ListCursor, desc: bool) -> bool {
+    let cell = value.get(&cursor.field);
+    let cell_empty = cell.is_none_or(|value| match value {
+        Value::Null => true,
+        Value::String(text) => text.is_empty(),
+        _ => false,
+    });
+    let cursor_empty = matches!(&cursor.value, Value::Null)
+        || matches!(&cursor.value, Value::String(text) if text.is_empty());
+    if cursor_empty {
+        return false;
+    }
+    if cell_empty {
+        return true;
+    }
+    let ordering = if desc {
+        filters::compare_cells(cell, Some(&cursor.value)).reverse()
+    } else {
+        filters::compare_cells(cell, Some(&cursor.value))
+    };
+    ordering.is_gt()
+        || (ordering.is_eq()
+            && value
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name > cursor.name.as_str()))
+}
+
+/// Build the token that asks for the page after `documents`.
+///
+/// `None` when the last row has no ordering value (there is nothing to key the
+/// next page on). On an explicit cursor request that is a typed error: silently
+/// stopping would drop the rest of a migration.
+#[allow(clippy::result_large_err)]
+fn next_cursor(
+    documents: &[Value],
+    doctype: &str,
+    order_field: &str,
+    order_desc: bool,
+    columns: &[ferris_schema::FieldMeta],
+    params: &crate::ListQuery,
+) -> Result<Option<String>> {
+    let Some(last) = documents.last() else {
+        return Ok(None);
+    };
+    let Some(name) = last.get("name").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let value = last.get(order_field).cloned().unwrap_or(Value::Null);
+    if matches!(value, Value::Null)
+        || !list_sql::cursor_value_is_bindable(order_field, &value, columns)
+    {
+        if params.cursor.is_some() {
+            return Err(Error::Validation(ValidationError::InvalidValue {
+                field: "cursor".to_string(),
+                message:
+                    "cannot continue: the ordering field is empty on the next row; order by a non-null field"
+                        .to_string(),
+            }));
+        }
+        return Ok(None);
+    }
+    Ok(Some(
+        crate::ListCursor {
+            doctype: doctype.to_string(),
+            field: order_field.to_string(),
+            desc: order_desc,
+            value,
+            name: name.to_string(),
+        }
+        .encode(),
+    ))
 }
 
 /// Refuse an operation whose context has no acting user.

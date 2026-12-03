@@ -7,9 +7,9 @@
 //!   They are `hidden` so they never show up as workspace links; the desk
 //!   reaches them through the notification panel and the desk grid, not the
 //!   sidebar.
-//! - The **Data** section — import/export, document naming, import logs,
-//!   prepared reports and the Desk-feed helpers (ToDo, Tag, Bulk Update,
-//!   Notification Log).
+//! - The **Data** section — document naming and the Desk-feed helpers (`ToDo`,
+//!   `Tag`). The live notification feed is `Notification` in [`system`]; the
+//!   old `Notification Log` DocType was never written or read and is gone.
 //!
 //! `File` is *not* declared here even though the Data workspace links to it:
 //! the single declaration of that DocType belongs to `ferris-files` (plan
@@ -45,7 +45,7 @@ pub use dashboards::{dashboard_layout_meta, dashboard_settings_meta};
 pub use data::{
     document_naming_rule_condition_meta, document_naming_rule_meta, document_naming_settings_meta,
 };
-pub use desk::{notification_log_meta, tag_meta, todo_meta};
+pub use desk::{tag_meta, todo_meta};
 pub use registry::{data_doctype_metas, doctype_metas, framework_doctype_metas, register_doctypes};
 pub(crate) use support::system_manager;
 pub use system::{

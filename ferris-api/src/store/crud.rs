@@ -1,6 +1,6 @@
 use ferris_core::{Result, Value};
 use ferris_db::Db;
-use ferris_document::{DocumentEngine, LikeStore, ListQuery, parse_list_filters};
+use ferris_document::{DocumentEngine, LikeStore, ListCursor, ListQuery, parse_list_filters};
 use ferris_schema::contract::Neighbors;
 
 use crate::types::{ListParams, ListRequest, ListResponse};
@@ -107,6 +107,20 @@ impl DocStore {
         if let Some(filters) = &params.filters {
             query.filters = filters.clone();
         }
+        if let Some(raw) = params.link_filters.as_deref() {
+            // The picker sends the filter the field declares; the target
+            // `DocType` is the one in the path, so validating against its
+            // metadata is what keeps a filter from naming another table's
+            // column. An unknown `DocType` is the engine's error, not a
+            // silently unfiltered page, so it cannot reach here as a filter.
+            let Some(meta) = meta.as_ref() else {
+                return Err(ferris_core::Error::Schema(
+                    ferris_core::SchemaError::DocTypeNotFound(doctype.to_string()),
+                ));
+            };
+            let canonical = ferris_schema::normalize_link_filters(raw, Some(meta))?;
+            query.filter_ops = parse_list_filters(&canonical);
+        }
 
         // The engine now filters by `Permission::Read` against the caller's
         // identity and reports `total` over what survived, so this route no
@@ -122,6 +136,7 @@ impl DocStore {
             offset,
             page: (offset as u64) / (limit.max(1) as u64) + 1,
             page_size: limit,
+            next_cursor: None,
         })
     }
 
@@ -160,6 +175,17 @@ impl DocStore {
             _ => None,
         };
 
+        // The cursor is opaque to the client; a token this server did not issue
+        // (or one from another ordering) is a typed error, not an empty page.
+        let cursor = match req.cursor.as_deref() {
+            Some(raw) => Some(ListCursor::decode(raw)?),
+            None => None,
+        };
+        // A cursor page is a keyset page: it replaces the numeric offset. The
+        // response still reports `offset`/`page` for clients that paint a pager,
+        // and reports `offset = 0` for the cursor walk.
+        let offset = if cursor.is_some() { 0 } else { offset };
+
         let query = ListQuery {
             filter_ops: req
                 .filters
@@ -172,20 +198,22 @@ impl DocStore {
             order_by: req.order_by.clone(),
             search: req.search.clone(),
             only_names,
+            cursor,
             ..Default::default()
         };
 
-        let (data, total) = DocumentEngine::new(pool.clone())
-            .list(&context(doctype, "", meta.as_ref()), &query)
+        let page = DocumentEngine::new(pool.clone())
+            .list_page(&context(doctype, "", meta.as_ref()), &query)
             .await?;
 
         Ok(ListResponse {
-            data,
-            total,
+            data: page.documents,
+            total: page.total,
             limit: limit as u32,
             offset,
             page: u64::from(offset) / limit.max(1) + 1,
             page_size: limit as u32,
+            next_cursor: page.next_cursor,
         })
     }
 
