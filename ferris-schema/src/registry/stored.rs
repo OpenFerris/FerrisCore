@@ -16,12 +16,15 @@
 // caller match on a Box it never inspects.
 #![allow(clippy::result_large_err)]
 
+use std::collections::HashMap;
+
 use ferris_core::permissions::PermissionRule;
 use ferris_core::{Error, Result, SerializationError, ValidationError, Value};
 use ferris_db::sql::Ident;
 use ferris_db::{Db, Stmt};
 
 use crate::contract::meta::{DynCustomPermission, DynDocAction, DynDocLink, DynMeta};
+use crate::contract::ui::WidgetParam;
 
 use super::DoctypeMeta;
 use crate::CustomizationStore;
@@ -29,6 +32,7 @@ use crate::CustomizationStore;
 const ACTION_TABLE: &str = "tabDocTypeAction";
 const LINK_TABLE: &str = "tabDocTypeLink";
 const PERMISSION_TYPE_TABLE: &str = "tabPermissionType";
+const ACTION_PARAM_DOCTYPE: &str = "Widget Param";
 
 /// The columns each stored-metadata table is read from.
 ///
@@ -42,8 +46,27 @@ const ACTION_COLUMNS: &[&str] = &[
     "label",
     "action_type",
     "action",
+    "context",
+    "target",
+    "placement",
     "group",
+    "order",
+    "icon",
+    "variant",
+    "description",
+    "requires",
+    "visible_if",
+    "enabled_if",
+    "show_disabled",
+    "confirm",
+    "confirm_message",
+    "success_message",
+    "refresh",
+    "result_view",
+    "row_action",
     "hidden",
+    "app",
+    "managed",
 ];
 const LINK_COLUMNS: &[&str] = &[
     "name",
@@ -56,8 +79,8 @@ const LINK_COLUMNS: &[&str] = &[
 ];
 const PERMISSION_TYPE_COLUMNS: &[&str] = &["name", "document_type", "perm_type"];
 
-/// Every stored row of `table` as a document built from `columns`.
-async fn rows_for(pool: &Db, table: &str, doctype: &str, columns: &[&str]) -> Result<Vec<Value>> {
+/// Every row of `table` as a document built from `columns`.
+async fn table_rows(pool: &Db, table: &str, columns: &[&str]) -> Result<Vec<Value>> {
     if !pool.table_exists(table).await? {
         return Ok(Vec::new());
     }
@@ -79,16 +102,24 @@ async fn rows_for(pool: &Db, table: &str, doctype: &str, columns: &[&str]) -> Re
         for column in columns {
             if let Some(text) = row.opt_str(column) {
                 document.insert((*column).to_string(), Value::from(text));
+            } else if let Some(number) = row.opt_i64(column) {
+                document.insert((*column).to_string(), Value::from(number));
             } else if let Some(flag) = row.opt_bool(column) {
                 document.insert((*column).to_string(), Value::Bool(flag));
             }
         }
-        let value = Value::Object(document);
-        if value.get("document_type").and_then(Value::as_str) == Some(doctype) {
-            documents.push(value);
-        }
+        documents.push(Value::Object(document));
     }
     Ok(documents)
+}
+
+/// Every stored row of `table` whose `document_type` is `doctype`.
+async fn rows_for(pool: &Db, table: &str, doctype: &str, columns: &[&str]) -> Result<Vec<Value>> {
+    Ok(table_rows(pool, table, columns)
+        .await?
+        .into_iter()
+        .filter(|value| value.get("document_type").and_then(Value::as_str) == Some(doctype))
+        .collect())
 }
 
 fn text(value: &Value, field: &str) -> String {
@@ -117,30 +148,178 @@ fn toggle(value: &Value, field: &str) -> bool {
     })
 }
 
+fn integer(value: &Value, field: &str) -> i64 {
+    value
+        .get(field)
+        .and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|raw| raw.trim().parse().ok()))
+        })
+        .unwrap_or(0)
+}
+
+/// `group` (empty first), then `order` ascending, then `label`.
+fn sort_actions(actions: &mut [DynDocAction]) {
+    actions.sort_by(|left, right| {
+        left.group
+            .as_deref()
+            .unwrap_or("")
+            .cmp(right.group.as_deref().unwrap_or(""))
+            .then_with(|| left.order.cmp(&right.order))
+            .then_with(|| left.label.cmp(&right.label))
+    });
+}
+
+/// Load every `Widget Param` row declared by an action, grouped by parent.
+///
+/// The child table is shared with `Dashboard Widget`, so `parenttype` keeps the
+/// two apart. `idx` preserves the authored order; a row without a parameter
+/// name is dropped because it cannot be addressed as an argument.
+async fn action_params(pool: &Db) -> Result<HashMap<String, Vec<WidgetParam>>> {
+    const COLUMNS: &[&str] = &[
+        "parent",
+        "param_name",
+        "label",
+        "value_type",
+        "default",
+        "options",
+        "required",
+        "description",
+        "group",
+        "placeholder",
+        "depends_on",
+        "read_only",
+        "hidden",
+    ];
+    let table = crate::migration::document_table(ACTION_PARAM_DOCTYPE)?;
+    if !pool.table_exists(&table).await? {
+        return Ok(HashMap::new());
+    }
+    let select = COLUMNS
+        .iter()
+        .map(|column| Ident::new(column).map(|ident| ident.quote(pool.dialect())))
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .join(", ");
+    let quoted = Ident::new(&table)?.quote(pool.dialect());
+    let rows = pool
+        .fetch_all(&Stmt::new(
+            format!("SELECT {select} FROM {quoted} WHERE parenttype = ? ORDER BY parent, idx"),
+            vec![Value::from("DocType Action")],
+        ))
+        .await?;
+    let mut grouped: HashMap<String, Vec<WidgetParam>> = HashMap::new();
+    for row in rows {
+        let Some(parent) = row.opt_str("parent").filter(|parent| !parent.is_empty()) else {
+            continue;
+        };
+        let name = row
+            .opt_str("param_name")
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty());
+        let Some(name) = name else {
+            continue;
+        };
+
+        grouped.entry(parent).or_default().push(WidgetParam {
+            name,
+            label: clean(row.opt_str("label")),
+            value_type: clean(row.opt_str("value_type")).unwrap_or_else(|| "string".to_string()),
+            default: clean(row.opt_str("default")),
+            options: json_strings(row.opt_str("options")),
+            required: row.opt_bool("required").unwrap_or(false),
+            description: clean(row.opt_str("description")),
+            group: clean(row.opt_str("group")),
+            placeholder: clean(row.opt_str("placeholder")),
+            depends_on: clean(row.opt_str("depends_on")),
+            read_only: row.opt_bool("read_only").unwrap_or(false),
+            hidden: row.opt_bool("hidden").unwrap_or(false),
+        });
+    }
+    Ok(grouped)
+}
+
+fn action_from_row(row: &Value, params: &mut HashMap<String, Vec<WidgetParam>>) -> DynDocAction {
+    let name = text(row, "name");
+    let params = params.remove(&name).unwrap_or_default();
+    DynDocAction {
+        name,
+        document_type: text(row, "document_type"),
+        label: text(row, "label"),
+        action_type: text(row, "action_type"),
+        action: text(row, "action"),
+        context: text(row, "context"),
+        target: text(row, "target"),
+        placement: text(row, "placement"),
+        group: optional_text(row, "group"),
+        order: integer(row, "order"),
+        icon: optional_text(row, "icon"),
+        variant: text(row, "variant"),
+        description: optional_text(row, "description"),
+        requires: optional_text(row, "requires"),
+        visible_if: optional_text(row, "visible_if"),
+        enabled_if: optional_text(row, "enabled_if"),
+        show_disabled: toggle(row, "show_disabled"),
+        confirm: toggle(row, "confirm"),
+        confirm_message: optional_text(row, "confirm_message"),
+        params,
+        success_message: optional_text(row, "success_message"),
+        refresh: text(row, "refresh"),
+        result_view: text(row, "result_view"),
+        row_action: toggle(row, "row_action"),
+        hidden: toggle(row, "hidden"),
+        app: optional_text(row, "app"),
+        managed: toggle(row, "managed"),
+    }
+}
+
+/// Trim a stored string and treat empty as absent.
+fn clean(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// A JSON array of strings; a malformed value yields no options.
+fn json_strings(raw: Option<String>) -> Vec<String> {
+    raw.and_then(|raw| serde_json::from_str::<Vec<String>>(raw.trim()).ok())
+        .unwrap_or_default()
+}
+
+async fn load_actions(pool: &Db, keep: impl Fn(&Value) -> bool) -> Result<Vec<DynDocAction>> {
+    let rows = table_rows(pool, ACTION_TABLE, ACTION_COLUMNS).await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut params = action_params(pool).await?;
+    let mut actions: Vec<DynDocAction> = rows
+        .iter()
+        .filter(|row| keep(row))
+        .map(|row| action_from_row(row, &mut params))
+        .collect();
+    sort_actions(&mut actions);
+    Ok(actions)
+}
+
 /// The actions declared for `doctype`, in stable display order.
 ///
 /// # Errors
 ///
 /// A malformed stored row, or a database failure while reading the table.
 pub async fn doc_actions(pool: &Db, doctype: &str) -> Result<Vec<DynDocAction>> {
-    let mut actions: Vec<DynDocAction> = rows_for(pool, ACTION_TABLE, doctype, ACTION_COLUMNS)
-        .await?
-        .into_iter()
-        .map(|row| DynDocAction {
-            name: text(&row, "name"),
-            label: text(&row, "label"),
-            action_type: text(&row, "action_type"),
-            action: text(&row, "action"),
-            group: optional_text(&row, "group"),
-            hidden: toggle(&row, "hidden"),
-        })
-        .collect();
-    actions.sort_by(|left, right| {
-        left.group
-            .cmp(&right.group)
-            .then_with(|| left.label.cmp(&right.label))
-    });
-    Ok(actions)
+    load_actions(pool, |row| text(row, "document_type") == doctype).await
+}
+
+/// The global actions (`document_type` empty, `context = Global`).
+///
+/// A global action is not attached to a `DocType`, so it answers outside any
+/// document metadata payload. The order is the same as [`doc_actions`].
+///
+/// # Errors
+///
+/// A malformed stored row, or a database failure while reading the table.
+pub async fn global_actions(pool: &Db) -> Result<Vec<DynDocAction>> {
+    load_actions(pool, |row| text(row, "document_type").is_empty()).await
 }
 
 /// The connections declared for `doctype`, in stable display order.
@@ -402,6 +581,189 @@ mod tests {
             has_permlevel_access(&meta.permissions, &auditor, Permission::Read, 1),
             "the manager-written row must grant the level"
         );
+    }
+
+    #[test]
+    fn action_fields_default_when_the_stored_row_omits_them() {
+        let action: DynDocAction =
+            serde_json::from_str(r#"{"name":"alerta.ack"}"#).expect("a partial row parses");
+        assert_eq!(action.name, "alerta.ack");
+        assert!(action.document_type.is_empty());
+        assert!(action.label.is_empty());
+        assert_eq!(action.order, 0);
+        assert!(action.params.is_empty());
+        assert!(!action.show_disabled);
+        assert!(!action.confirm);
+        assert!(!action.row_action);
+        assert!(!action.hidden);
+        assert!(!action.managed);
+    }
+
+    async fn action_tables(pool: &Db) {
+        pool.execute(&Stmt::new(
+            "CREATE TABLE tabDocTypeAction (\
+                 name TEXT PRIMARY KEY, document_type TEXT, label TEXT, action_type TEXT, \
+                 action TEXT, context TEXT, target TEXT, placement TEXT, \"group\" TEXT, \
+                 \"order\" INTEGER, icon TEXT, variant TEXT, description TEXT, requires TEXT, \
+                 visible_if TEXT, enabled_if TEXT, show_disabled BOOLEAN, confirm BOOLEAN, \
+                 confirm_message TEXT, success_message TEXT, refresh TEXT, result_view TEXT, \
+                 row_action BOOLEAN, hidden BOOLEAN, app TEXT, managed BOOLEAN)",
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+        pool.execute(&Stmt::new(
+            "CREATE TABLE tabWidgetParam (\
+                 name TEXT PRIMARY KEY, parent TEXT, parenttype TEXT, idx INTEGER, \
+                 param_name TEXT, label TEXT, value_type TEXT, \"default\" TEXT, \
+                 options TEXT, required BOOLEAN, description TEXT, \"group\" TEXT, \
+                 placeholder TEXT, depends_on TEXT, read_only BOOLEAN, hidden BOOLEAN)",
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    }
+
+    async fn insert_action(
+        pool: &Db,
+        name: &str,
+        document_type: &str,
+        label: &str,
+        group: &str,
+        order: i64,
+    ) {
+        pool.execute(&Stmt::new(
+            "INSERT INTO tabDocTypeAction (\
+                 name, document_type, label, action_type, action, context, target, \
+                 placement, \"group\", \"order\", variant, refresh, result_view, hidden, managed) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                Value::from(name),
+                Value::from(document_type),
+                Value::from(label),
+                Value::from("Server Action"),
+                Value::from("alerta.ack"),
+                Value::from("Document"),
+                Value::from("Document"),
+                Value::from("Menu"),
+                Value::from(group),
+                Value::from(order),
+                Value::from("Default"),
+                Value::from("Auto"),
+                Value::from("Toast"),
+                Value::Bool(false),
+                Value::Bool(false),
+            ],
+        ))
+        .await
+        .unwrap();
+    }
+
+    async fn insert_param(
+        pool: &Db,
+        row: &str,
+        parent: &str,
+        parenttype: &str,
+        idx: i64,
+        param_name: &str,
+        options: &str,
+    ) {
+        pool.execute(&Stmt::new(
+            "INSERT INTO tabWidgetParam (\
+                 name, parent, parenttype, idx, param_name, label, value_type, \"default\", \
+                 options, required, description, \"group\", placeholder, depends_on, \
+                 read_only, hidden) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                Value::from(row),
+                Value::from(parent),
+                Value::from(parenttype),
+                Value::from(idx),
+                Value::from(param_name),
+                Value::from(param_name),
+                Value::from("string"),
+                Value::from(""),
+                Value::from(options),
+                Value::Bool(true),
+                Value::from("Description"),
+                Value::from("Group"),
+                Value::from("Placeholder"),
+                Value::from("doc.status == 'open'"),
+                Value::Bool(false),
+                Value::Bool(false),
+            ],
+        ))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn doc_actions_sort_by_group_then_order_and_carry_params() {
+        let pool = ferris_db::memory_db().await.unwrap();
+        action_tables(&pool).await;
+        insert_action(&pool, "a-late", "Alerta", "Zeta", "Group A", 2).await;
+        insert_action(&pool, "a-first", "Alerta", "Alfa", "", 5).await;
+        insert_action(&pool, "a-early", "Alerta", "Beta", "Group A", 1).await;
+        insert_action(&pool, "other", "Otra", "Otra", "", 0).await;
+        insert_param(&pool, "p2", "a-late", "DocType Action", 2, "motivo", "").await;
+        insert_param(
+            &pool,
+            "p1",
+            "a-late",
+            "DocType Action",
+            1,
+            "nota",
+            r#"["uno","dos"]"#,
+        )
+        .await;
+        // Same parent name but a different parenttype: it must not be attached.
+        insert_param(&pool, "p3", "a-late", "Dashboard Widget", 1, "foreign", "").await;
+
+        let actions = doc_actions(&pool, "Alerta").await.unwrap();
+        let names: Vec<&str> = actions.iter().map(|action| action.name.as_str()).collect();
+        assert_eq!(names, ["a-first", "a-early", "a-late"]);
+
+        let late = &actions[2];
+        assert_eq!(late.document_type, "Alerta");
+        assert_eq!(late.group.as_deref(), Some("Group A"));
+        assert_eq!(late.order, 2);
+        assert_eq!(late.params.len(), 2, "only DocType Action params attach");
+        assert_eq!(late.params[0].name, "nota");
+        assert_eq!(late.params[0].options, ["uno", "dos"]);
+        assert!(late.params[0].required);
+        assert_eq!(late.params[0].description.as_deref(), Some("Description"));
+        assert_eq!(late.params[0].group.as_deref(), Some("Group"));
+        assert_eq!(late.params[0].placeholder.as_deref(), Some("Placeholder"));
+        assert_eq!(
+            late.params[0].depends_on.as_deref(),
+            Some("doc.status == 'open'")
+        );
+        assert_eq!(late.params[1].name, "motivo");
+
+        let other = doc_actions(&pool, "Otra").await.unwrap();
+        assert_eq!(other.len(), 1);
+        assert!(other[0].params.is_empty());
+    }
+
+    #[tokio::test]
+    async fn global_actions_are_the_rows_without_document_type() {
+        let pool = ferris_db::memory_db().await.unwrap();
+        action_tables(&pool).await;
+        insert_action(&pool, "global-second", "", "Second", "", 1).await;
+        insert_action(&pool, "global-first", "", "First", "", 0).await;
+        insert_action(&pool, "scoped", "Alerta", "Scoped", "", 0).await;
+
+        let actions = global_actions(&pool).await.unwrap();
+        let names: Vec<&str> = actions.iter().map(|action| action.name.as_str()).collect();
+        assert_eq!(names, ["global-first", "global-second"]);
+        assert!(actions.iter().all(|action| action.document_type.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn actions_read_as_empty_when_the_tables_do_not_exist() {
+        let pool = ferris_db::memory_db().await.unwrap();
+        assert!(doc_actions(&pool, "Alerta").await.unwrap().is_empty());
+        assert!(global_actions(&pool).await.unwrap().is_empty());
     }
 
     #[test]

@@ -106,12 +106,28 @@ pub fn localize_dyn_meta(payload: &mut DynMeta, i18n: &I18n, locale: &Locale) {
         }
     }
 
-    // Action labels live in site data (`tabDocTypeAction`): an operator can put
-    // a key there, so they are translated only when the catalogue knows the
-    // string. Nothing about the action's route or type changes.
+    // Action display strings live in site data (`tabDocTypeAction`): an
+    // operator can put a key there, so they are translated only when the
+    // catalogue knows the string. Nothing about the action's route, type or
+    // parameters' identifiers changes.
     for action in &mut payload.actions {
-        let translated = t.literal(&action.label).into_owned();
-        action.label = translated;
+        action.label = t.literal(&action.label).into_owned();
+        localize_optional_literal(&t, &mut action.description);
+        localize_optional_literal(&t, &mut action.confirm_message);
+        localize_optional_literal(&t, &mut action.success_message);
+        for param in &mut action.params {
+            localize_optional_literal(&t, &mut param.label);
+            localize_optional_literal(&t, &mut param.description);
+            localize_optional_literal(&t, &mut param.placeholder);
+        }
+    }
+}
+
+/// Translate a stored display string in place, keeping it when the catalogue
+/// has no entry.
+fn localize_optional_literal(t: &MetaTranslate<'_>, value: &mut Option<String>) {
+    if let Some(text) = value.take() {
+        *value = Some(t.literal(&text).into_owned());
     }
 }
 
@@ -320,6 +336,66 @@ mod tests {
         assert_eq!(payload.name, "User");
         assert_eq!(payload.fields[0].fieldname, "full_name");
         assert_eq!(payload.fields[0].label.as_deref(), Some("Nombre completo"));
+    }
+
+    /// Action copy and parameter labels translate when the catalogue knows
+    /// them; the row name, the action target and the value type stay verbatim.
+    #[test]
+    fn action_display_strings_are_localized_without_touching_identifiers() {
+        let spanish = Locale::parse("es").expect("es parses");
+        let catalog = ferris_core::i18n::Catalog::from_toml(
+            spanish.clone(),
+            "\"Aprobar alerta\" = \"Acknowledge alert\"\n\
+             \"¿Seguro?\" = \"Are you sure?\"\n\
+             \"Alerta reconocida\" = \"Alert acknowledged\"\n\
+             \"Nota\" = \"Note\"\n\
+             \"Texto libre\" = \"Free text\"\n\
+             \"Escribe aquí\" = \"Write here\"\n",
+        )
+        .expect("the catalogue parses");
+        let i18n = I18n::new(spanish.clone(), Vec::new()).with_catalog(catalog);
+        let mut payload = DynMeta {
+            actions: vec![ferris_schema::contract::DynDocAction {
+                name: "alerta.ack".to_string(),
+                document_type: "Alerta".to_string(),
+                label: "Aprobar alerta".to_string(),
+                action_type: "Server Action".to_string(),
+                action: "alerta.ack".to_string(),
+                description: Some("Aprobar alerta".to_string()),
+                confirm_message: Some("¿Seguro?".to_string()),
+                success_message: Some("Alerta reconocida".to_string()),
+                params: vec![ferris_schema::contract::WidgetParam {
+                    name: "nota".to_string(),
+                    label: Some("Nota".to_string()),
+                    value_type: "string".to_string(),
+                    description: Some("Texto libre".to_string()),
+                    placeholder: Some("Escribe aquí".to_string()),
+                    ..ferris_schema::contract::WidgetParam::default()
+                }],
+                ..ferris_schema::contract::DynDocAction::default()
+            }],
+            ..DynMeta::default()
+        };
+
+        localize_dyn_meta(&mut payload, &i18n, &spanish);
+
+        let action = &payload.actions[0];
+        assert_eq!(action.label, "Acknowledge alert");
+        assert_eq!(action.description.as_deref(), Some("Acknowledge alert"));
+        assert_eq!(action.confirm_message.as_deref(), Some("Are you sure?"));
+        assert_eq!(
+            action.success_message.as_deref(),
+            Some("Alert acknowledged")
+        );
+        assert_eq!(action.name, "alerta.ack");
+        assert_eq!(action.action, "alerta.ack");
+        assert_eq!(action.action_type, "Server Action");
+        let param = &action.params[0];
+        assert_eq!(param.label.as_deref(), Some("Note"));
+        assert_eq!(param.description.as_deref(), Some("Free text"));
+        assert_eq!(param.placeholder.as_deref(), Some("Write here"));
+        assert_eq!(param.name, "nota");
+        assert_eq!(param.value_type, "string");
     }
 
     fn admin() -> ferris_core::User {

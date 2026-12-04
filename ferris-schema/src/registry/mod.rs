@@ -23,7 +23,8 @@ pub use store::{
     register_doctype, unregister_doctype,
 };
 pub use stored::{
-    doc_actions, doc_links, dyn_meta, dyn_meta_json, effective_meta, permission_types,
+    doc_actions, doc_links, dyn_meta, dyn_meta_json, effective_meta, global_actions,
+    permission_types,
 };
 pub use types::{DoctypeMeta, FieldMeta, IndexMeta, PermissionRule};
 pub use validate::{try_register_app_doctype, validate_app_doctype};

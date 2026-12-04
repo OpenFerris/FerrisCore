@@ -331,11 +331,16 @@ pub fn widget_meta() -> DoctypeMeta {
         .permission(system_manager())
 }
 
-/// The `Widget Param` child table: one parameter a widget exposes.
+/// The shared child table for parameters of widgets and actions.
+///
+/// `Dashboard Widget.params` and `DocType Action.params` both point here; the
+/// `parenttype` column keeps their rows apart. One schema means the Desk and
+/// the server validate widget configuration and action arguments with the
+/// same field set.
 #[must_use]
 pub fn widget_param_meta() -> DoctypeMeta {
     DoctypeMeta::new("Widget Param", BUILD_MODULE)
-        .description("One parameter of a widget definition.")
+        .description("One parameter of a widget or action definition.")
         .child_table()
         .field(FieldMeta::section_break("section_details").label("Details"))
         .field(
