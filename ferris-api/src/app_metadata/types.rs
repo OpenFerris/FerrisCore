@@ -2,9 +2,9 @@
 //!
 //! One [`MetadataBundle`] is the parsed form of a plugin world
 //! (`plugins/<app>/`): its `doctypes/`, `fixtures/`, `hooks.json`, `reports/`,
-//! `print_formats/`, `server_scripts/` and `client_scripts/` trees. The bundle
-//! keeps the source path of every entry so an error can name the file the
-//! operator has to fix.
+//! `print_formats/`, `server_scripts/`, `client_scripts/` and `actions/` trees.
+//! The bundle keeps the source path of every entry so an error can name the file
+//! the operator has to fix.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -28,6 +28,8 @@ pub const PRINT_FORMATS_DIR: &str = "print_formats";
 pub const SERVER_SCRIPTS_DIR: &str = "server_scripts";
 /// The metadata directory of `Client Script` rows.
 pub const CLIENT_SCRIPTS_DIR: &str = "client_scripts";
+/// The metadata directory of managed `DocType Action` rows.
+pub const ACTIONS_DIR: &str = "actions";
 
 /// The framework `DocType` a `reports/*.json` file writes.
 pub const REPORT_DOCTYPE: &str = "Report";
@@ -37,6 +39,8 @@ pub const PRINT_FORMAT_DOCTYPE: &str = "Print Format";
 pub const SERVER_SCRIPT_DOCTYPE: &str = "Server Script";
 /// The framework `DocType` a `client_scripts/*.json` file writes.
 pub const CLIENT_SCRIPT_DOCTYPE: &str = "Client Script";
+/// The framework `DocType` an `actions/*.json` file writes.
+pub const ACTION_DOCTYPE: &str = "DocType Action";
 
 /// Document fields a fixture may name but the engine owns.
 ///
@@ -162,6 +166,8 @@ pub struct MetadataBundle {
     pub server_scripts: Vec<MetadataRecord>,
     /// Parsed `client_scripts/*.json` rows.
     pub client_scripts: Vec<MetadataRecord>,
+    /// Parsed `actions/*.json` rows.
+    pub actions: Vec<MetadataRecord>,
 }
 
 impl MetadataBundle {
@@ -285,13 +291,15 @@ pub struct ApplyCounters {
     pub updated: usize,
     /// Rows that already matched the declaration.
     pub skipped: usize,
+    /// Managed rows that were removed because the file no longer declares them.
+    pub deleted: usize,
 }
 
 impl ApplyCounters {
-    /// Every row the step visited.
+    /// Every row the step visited, including the ones it removed.
     #[must_use]
     pub const fn total(self) -> usize {
-        self.created + self.updated + self.skipped
+        self.created + self.updated + self.skipped + self.deleted
     }
 }
 
@@ -312,6 +320,8 @@ pub struct ApplyReport {
     pub server_scripts: ApplyCounters,
     /// `client_scripts/*.json` results.
     pub client_scripts: ApplyCounters,
+    /// `actions/*.json` results, including the managed rows it reconciled away.
+    pub actions: ApplyCounters,
 }
 
 impl ApplyReport {

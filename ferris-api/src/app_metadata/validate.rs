@@ -12,14 +12,30 @@
 //! registry refuses an app declaration of it, so loading first would make every
 //! app bundle look reserved on the next boot.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use ferris_core::{Error, HookPoint, SchemaError, ValidationError};
+use ferris_core::{Error, HookPoint, SchemaError, ValidationError, Value};
 
 use super::types::{
-    CLIENT_SCRIPT_DOCTYPE, DocEvents, MetadataBundle, MetadataError, MetadataErrorKind,
-    PRINT_FORMAT_DOCTYPE, PatchHooks, REPORT_DOCTYPE, SERVER_SCRIPT_DOCTYPE, SchedulerHooks,
+    ACTION_DOCTYPE, CLIENT_SCRIPT_DOCTYPE, DocEvents, MetadataBundle, MetadataError,
+    MetadataErrorKind, PRINT_FORMAT_DOCTYPE, PatchHooks, REPORT_DOCTYPE, SERVER_SCRIPT_DOCTYPE,
+    SchedulerHooks,
 };
+
+/// The values `DocType Action.action_type` accepts.
+const ACTION_TYPES: [&str; 3] = ["Server Action", "Route", "Widget"];
+/// The values `DocType Action.context` accepts.
+const ACTION_CONTEXTS: [&str; 4] = ["Document", "Collection", "Document + Collection", "Global"];
+/// The values `DocType Action.target` accepts.
+const ACTION_TARGETS: [&str; 4] = ["Document", "Selection", "Query", "None"];
+/// The values `DocType Action.placement` accepts.
+const ACTION_PLACEMENTS: [&str; 4] = ["Menu", "Toolbar", "Primary", "Button"];
+/// The values `DocType Action.variant` accepts.
+const ACTION_VARIANTS: [&str; 3] = ["Default", "Primary", "Danger"];
+/// The values `DocType Action.refresh` accepts.
+const ACTION_REFRESH: [&str; 4] = ["Auto", "Document", "List", "None"];
+/// The values `DocType Action.result_view` accepts.
+const ACTION_RESULT_VIEWS: [&str; 3] = ["Toast", "Dialog", "None"];
 
 /// Validate `bundle` against the contract and the live registry.
 ///
@@ -55,6 +71,7 @@ pub fn validate(bundle: &MetadataBundle) -> Result<(), Vec<MetadataError>> {
         "client_scripts",
         &mut errors,
     );
+    validate_actions(bundle, &mut errors);
     if errors.is_empty() {
         Ok(())
     } else {
@@ -316,6 +333,330 @@ fn validate_rows(
             ));
         }
     }
+}
+
+/// Validate every `actions/*.json` row.
+///
+/// The file is the source of truth for the app's managed `DocType Action` rows,
+/// so a typo here is not a seed the operator can fix later: it is metadata the
+/// next apply would write. The checks mirror the wire contract (`context`,
+/// `action_type`, `target`, `placement`, `variant`, `refresh`, `result_view`)
+/// and the rule grammar (`ferris_schema::rules`); the expression is parsed but
+/// never evaluated, because its facts (roles, permissions, document fields) only
+/// exist on the request that runs the action.
+fn validate_actions(bundle: &MetadataBundle, errors: &mut Vec<MetadataError>) {
+    let mut seen: HashMap<String, std::path::PathBuf> = HashMap::new();
+    for row in &bundle.actions {
+        let name = row.name.trim();
+        if row.doctype != ACTION_DOCTYPE {
+            errors.push(MetadataError::new(
+                &row.path,
+                MetadataErrorKind::InvalidFormat,
+                format!(
+                    "`actions` writes `{ACTION_DOCTYPE}` rows, but this record claims `{}`",
+                    row.doctype
+                ),
+            ));
+        }
+        if name.is_empty() {
+            errors.push(MetadataError::new(
+                &row.path,
+                MetadataErrorKind::MissingName,
+                format!("a `{ACTION_DOCTYPE}` record needs a non-empty `name`"),
+            ));
+            continue;
+        }
+        if let Some(first) = seen.insert(name.to_string(), row.path.clone()) {
+            errors.push(MetadataError::new(
+                &row.path,
+                MetadataErrorKind::Duplicate,
+                format!(
+                    "action `{name}` is declared twice; the first declaration is in {}",
+                    first.display()
+                ),
+            ));
+        }
+        let Some(object) = row.value.as_object() else {
+            errors.push(MetadataError::new(
+                &row.path,
+                MetadataErrorKind::InvalidFormat,
+                format!("action `{name}` must be a JSON object"),
+            ));
+            continue;
+        };
+        validate_action(bundle, &row.path, name, object, errors);
+    }
+}
+
+fn validate_action(
+    bundle: &MetadataBundle,
+    path: &std::path::Path,
+    name: &str,
+    object: &ferris_core::Map,
+    errors: &mut Vec<MetadataError>,
+) {
+    let context = action_enum(
+        object,
+        "context",
+        &ACTION_CONTEXTS,
+        "Document",
+        path,
+        name,
+        errors,
+    );
+    let global = context.as_deref() == Some("Global");
+    validate_action_target(bundle, path, name, object, global, errors);
+
+    if action_string(object, "label")
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        errors.push(MetadataError::new(
+            path,
+            MetadataErrorKind::MissingField,
+            format!("action `{name}` needs a non-empty `label`"),
+        ));
+    }
+
+    action_enum(
+        object,
+        "action_type",
+        &ACTION_TYPES,
+        "Server Action",
+        path,
+        name,
+        errors,
+    );
+    if action_string(object, "action")
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        errors.push(MetadataError::new(
+            path,
+            MetadataErrorKind::MissingField,
+            format!("action `{name}` needs a non-empty `action`"),
+        ));
+    }
+
+    action_enum(
+        object,
+        "target",
+        &ACTION_TARGETS,
+        derived_target(context.as_deref().unwrap_or("Document")),
+        path,
+        name,
+        errors,
+    );
+    action_enum(
+        object,
+        "placement",
+        &ACTION_PLACEMENTS,
+        "Menu",
+        path,
+        name,
+        errors,
+    );
+    action_enum(
+        object,
+        "variant",
+        &ACTION_VARIANTS,
+        "Default",
+        path,
+        name,
+        errors,
+    );
+    action_enum(
+        object,
+        "refresh",
+        &ACTION_REFRESH,
+        "Auto",
+        path,
+        name,
+        errors,
+    );
+    action_enum(
+        object,
+        "result_view",
+        &ACTION_RESULT_VIEWS,
+        "Toast",
+        path,
+        name,
+        errors,
+    );
+
+    for field in ["requires", "visible_if", "enabled_if"] {
+        validate_action_rule(object, field, path, name, errors);
+    }
+
+    validate_action_params(object, path, name, errors);
+}
+
+/// Parse one rule expression, refusing only a grammar error.
+///
+/// `Unsupported` means the expression uses a fact this metadata pass cannot
+/// supply — a synthetic `roles`/`can_write`/`selection_count` or `__islocal` —
+/// which the request that runs the action does provide.
+fn validate_action_rule(
+    object: &ferris_core::Map,
+    field: &str,
+    path: &std::path::Path,
+    name: &str,
+    errors: &mut Vec<MetadataError>,
+) {
+    let Some(expression) = action_string(object, field) else {
+        return;
+    };
+    if expression.trim().is_empty() {
+        return;
+    }
+    if let Err(error) = ferris_schema::rules::evaluate(&expression, &|_: &str| None)
+        && error.kind == ferris_schema::rules::RuleErrorKind::Syntax
+    {
+        errors.push(MetadataError::new(
+            path,
+            MetadataErrorKind::InvalidFormat,
+            format!("action `{name}` has an invalid `{field}`: {error}"),
+        ));
+    }
+}
+
+/// The `document_type` link: required unless the action is global, and it must
+/// name a `DocType` this bundle declares or the registry already holds.
+fn validate_action_target(
+    bundle: &MetadataBundle,
+    path: &std::path::Path,
+    name: &str,
+    object: &ferris_core::Map,
+    global: bool,
+    errors: &mut Vec<MetadataError>,
+) {
+    let document_type = action_string(object, "document_type");
+    match document_type.as_deref().map(str::trim) {
+        None | Some("") if !global => errors.push(MetadataError::new(
+            path,
+            MetadataErrorKind::MissingField,
+            format!("action `{name}` needs a `document_type` unless its `context` is `Global`"),
+        )),
+        Some(doctype) if !doctype.is_empty() && !known_doctype(doctype, bundle) => {
+            errors.push(MetadataError::new(
+                path,
+                MetadataErrorKind::UnknownDoctype,
+                format!(
+                    "action `{name}` targets `{doctype}`, which is neither declared by this app nor registered"
+                ),
+            ));
+        }
+        _ => {}
+    }
+}
+
+/// The `target` an action with this `context` uses unless the file says more.
+fn derived_target(context: &str) -> &'static str {
+    match context {
+        "Collection" => "Selection",
+        "Global" => "None",
+        _ => "Document",
+    }
+}
+
+fn validate_action_params(
+    object: &ferris_core::Map,
+    path: &std::path::Path,
+    name: &str,
+    errors: &mut Vec<MetadataError>,
+) {
+    let Some(params) = object.get("params") else {
+        return;
+    };
+    let Some(items) = params.as_array() else {
+        errors.push(MetadataError::new(
+            path,
+            MetadataErrorKind::InvalidFormat,
+            format!("action `{name}` has `params` that must be an array of objects"),
+        ));
+        return;
+    };
+    let mut seen = HashSet::new();
+    for (index, item) in items.iter().enumerate() {
+        let Some(param) = item.as_object() else {
+            errors.push(MetadataError::new(
+                path,
+                MetadataErrorKind::InvalidFormat,
+                format!("action `{name}` has `params[{index}]` that is not a JSON object"),
+            ));
+            continue;
+        };
+        let param_name = param
+            .get("param_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let Some(param_name) = param_name else {
+            errors.push(MetadataError::new(
+                path,
+                MetadataErrorKind::MissingField,
+                format!("action `{name}` has a parameter without a non-empty `param_name`"),
+            ));
+            continue;
+        };
+        if !seen.insert(param_name.to_string()) {
+            errors.push(MetadataError::new(
+                path,
+                MetadataErrorKind::Duplicate,
+                format!("action `{name}` declares the parameter `{param_name}` twice"),
+            ));
+        }
+    }
+}
+
+/// Read an optional text field: absent, `null` and non-text all read as `None`.
+fn action_string(object: &ferris_core::Map, key: &str) -> Option<String> {
+    match object.get(key) {
+        Some(Value::String(value)) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// Read a `Select` field, defaulting a missing one and refusing an unknown
+/// value with the file and action name.
+fn action_enum(
+    object: &ferris_core::Map,
+    key: &str,
+    allowed: &[&str],
+    default: &str,
+    path: &std::path::Path,
+    name: &str,
+    errors: &mut Vec<MetadataError>,
+) -> Option<String> {
+    let Some(value) = object.get(key) else {
+        return Some(default.to_string());
+    };
+    let Some(text) = value.as_str() else {
+        errors.push(MetadataError::new(
+            path,
+            MetadataErrorKind::InvalidFormat,
+            format!("action `{name}` has a non-text `{key}`"),
+        ));
+        return None;
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Some(default.to_string());
+    }
+    if !allowed.contains(&text) {
+        errors.push(MetadataError::new(
+            path,
+            MetadataErrorKind::InvalidFormat,
+            format!(
+                "action `{name}` has `{key} = {text}`, which is not one of {}",
+                allowed.join(", ")
+            ),
+        ));
+        return None;
+    }
+    Some(text.to_string())
 }
 
 /// Whether `name` is a `DocType` of this bundle or already registered.

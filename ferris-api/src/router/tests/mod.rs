@@ -1,3 +1,4 @@
+mod action;
 mod aggregate;
 mod auth_sessions;
 mod conditional_rules;

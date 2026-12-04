@@ -468,3 +468,294 @@ async fn a_missing_root_is_an_error() {
     assert_eq!(error.kind, MetadataErrorKind::Io);
     assert_eq!(error.path, missing);
 }
+
+/// `actions/*.json` writes managed `DocType Action` rows: the app and the
+/// managed flag are injected, `params` lands in the shared child table, and a
+/// second pass converges instead of duplicating.
+#[tokio::test]
+async fn actions_are_managed_rows_with_params_and_reapply_idempotently() {
+    let _lock = crate::test_support::process_lock();
+    register_framework_doctypes();
+
+    let world = TempWorld::new("actions-apply");
+    let widget = unique("Meta Probe Action Target");
+    let action = unique("Meta Probe Approve");
+    let global = unique("Meta Probe Global");
+    world.write("doctypes/widget.json", &doctype_json(&widget, ""));
+    world.write(
+        "actions/probe.json",
+        &format!(
+            r#"[
+                {{
+                    "name": "{action}",
+                    "document_type": "{widget}",
+                    "label": "Approve",
+                    "action": "meta_probe.review.approve",
+                    "context": "Document",
+                    "target": "Document",
+                    "placement": "Primary",
+                    "variant": "Primary",
+                    "requires": "doc.status == 'open'",
+                    "visible_if": "can_write && doc.status != 'resolved'",
+                    "enabled_if": "roles.includes('System Manager')",
+                    "params": [
+                        {{"param_name": "note", "label": "Note", "value_type": "string", "required": 1}},
+                        {{"param_name": "notify", "label": "Notify", "value_type": "bool"}}
+                    ]
+                }},
+                {{
+                    "name": "{global}",
+                    "label": "Open console",
+                    "action_type": "Route",
+                    "action": "/desk/console",
+                    "context": "Global",
+                    "placement": "Primary"
+                }}
+            ]"#
+        ),
+    );
+
+    let bundle = load(&world.root).expect("the tree loads");
+    assert_eq!(bundle.actions.len(), 2);
+    validate(&bundle).expect("a global action needs no document_type");
+
+    let db = ferris_db::memory_db().await.expect("open the database");
+    let app = world.app();
+    let first = apply(&db, &bundle).await.expect("the actions apply");
+    assert_eq!(first.actions.created, 2, "{first:?}");
+
+    let stored = read_row(&db, "DocType Action", &action).await;
+    assert_eq!(
+        stored.get("app").and_then(Value::as_str),
+        Some(app.as_str())
+    );
+    assert_eq!(stored.get("managed").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        stored.get("placement").and_then(Value::as_str),
+        Some("Primary")
+    );
+    let params = stored
+        .get("params")
+        .and_then(Value::as_array)
+        .expect("the params were written");
+    assert_eq!(params.len(), 2);
+    assert_eq!(
+        params[0].get("param_name").and_then(Value::as_str),
+        Some("note")
+    );
+    assert_eq!(action_param_count(&db, &action).await, 2);
+
+    let global = read_row(&db, "DocType Action", &global).await;
+    assert_eq!(
+        global.get("document_type").and_then(Value::as_str),
+        None,
+        "a global action has no target DocType"
+    );
+
+    let second = apply(&db, &bundle).await.expect("a second apply converges");
+    assert_eq!(second.actions.created, 0, "{second:?}");
+    assert_eq!(second.actions.updated, 0, "{second:?}");
+    assert_eq!(second.actions.skipped, 2, "{second:?}");
+    assert_eq!(row_count(&db, "DocType Action").await, 2);
+    assert_eq!(
+        action_param_count(&db, &action).await,
+        2,
+        "the params are replaced, not duplicated"
+    );
+}
+
+/// The file is the source of truth: dropping an action deletes its managed row
+/// and its `Widget Param` children, while a site-owned row with the same
+/// `DocType` is left alone.
+#[tokio::test]
+async fn dropping_an_action_deletes_it_but_never_a_site_owned_row() {
+    let _lock = crate::test_support::process_lock();
+    register_framework_doctypes();
+
+    let world = TempWorld::new("actions-reconcile");
+    let widget = unique("Meta Probe Reconcile Target");
+    let keep = unique("Meta Probe Keep");
+    let drop = unique("Meta Probe Drop");
+    let site = unique("Meta Probe Site");
+    world.write("doctypes/widget.json", &doctype_json(&widget, ""));
+    world.write(
+        "actions/probe.json",
+        &format!(
+            r#"[
+                {{"name": "{keep}", "document_type": "{widget}", "label": "Keep",
+                  "action": "meta_probe.review.keep"}},
+                {{"name": "{drop}", "document_type": "{widget}", "label": "Drop",
+                  "action": "meta_probe.review.drop",
+                  "params": [{{"param_name": "reason", "label": "Reason"}}]}}
+            ]"#
+        ),
+    );
+
+    let db = ferris_db::memory_db().await.expect("open the database");
+    apply(&db, &load(&world.root).expect("the tree loads"))
+        .await
+        .expect("the first apply");
+    assert_eq!(action_param_count(&db, &drop).await, 1);
+
+    create_site_action(&db, &site, &widget).await;
+
+    // The file no longer declares `drop`.
+    world.write(
+        "actions/probe.json",
+        &format!(
+            r#"[{{"name": "{keep}", "document_type": "{widget}", "label": "Keep",
+                  "action": "meta_probe.review.keep"}}]"#
+        ),
+    );
+    let report = apply(&db, &load(&world.root).expect("the tree loads"))
+        .await
+        .expect("the reconciled apply");
+    assert_eq!(report.actions.deleted, 1, "{report:?}");
+    assert_eq!(report.actions.skipped, 1, "{report:?}");
+    assert_eq!(action_param_count(&db, &drop).await, 0);
+    assert_eq!(row_count(&db, "DocType Action").await, 2, "keep + site");
+
+    // The site-owned row still answers, and a second pass leaves it alone.
+    let persisted = read_row(&db, "DocType Action", &site).await;
+    assert_eq!(persisted.get("app").and_then(Value::as_str), Some(""));
+    assert_eq!(
+        persisted.get("managed").and_then(Value::as_bool),
+        Some(false)
+    );
+    let changed = apply(&db, &load(&world.root).expect("the tree loads"))
+        .await
+        .expect("a second reconciled apply");
+    assert_eq!(changed.actions.deleted, 0, "{changed:?}");
+    assert_eq!(row_count(&db, "DocType Action").await, 2);
+}
+
+/// An invalid enum, a duplicated name and a malformed rule each fail with the
+/// file that carries them, before anything is written.
+#[tokio::test]
+async fn invalid_action_fields_name_their_file() {
+    let _lock = crate::test_support::process_lock();
+    register_framework_doctypes();
+
+    let world = TempWorld::new("actions-invalid");
+    let widget = unique("Meta Probe Invalid Target");
+    let duplicated = unique("Meta Probe Duplicated");
+    world.write("doctypes/widget.json", &doctype_json(&widget, ""));
+    world.write(
+        "actions/bad.json",
+        &format!(
+            r#"[
+                {{"name": "bad-enum", "document_type": "{widget}", "label": "Bad",
+                  "action": "meta_probe.review.bad", "action_type": "URL"}},
+                {{"name": "bad-context", "document_type": "{widget}", "label": "Bad",
+                  "action": "meta_probe.review.bad", "context": "Everywhere"}},
+                {{"name": "bad-rule", "document_type": "{widget}", "label": "Bad",
+                  "action": "meta_probe.review.bad", "requires": "doc.status =="}},
+                {{"name": "missing-doctype", "label": "Bad",
+                  "action": "meta_probe.review.bad"}},
+                {{"name": "{duplicated}", "document_type": "{widget}", "label": "One",
+                  "action": "meta_probe.review.one"}},
+                {{"name": "{duplicated}", "document_type": "{widget}", "label": "Two",
+                  "action": "meta_probe.review.two",
+                  "params": [{{"param_name": "x"}}, {{"param_name": "x"}}]}}
+            ]"#
+        ),
+    );
+
+    let bundle = load(&world.root).expect("the tree loads");
+    let errors = validate(&bundle).expect_err("the rows are refused");
+    let bad = world.path("actions/bad.json");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.kind == MetadataErrorKind::InvalidFormat
+                && error.path == bad
+                && error.message.contains("URL")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.kind == MetadataErrorKind::InvalidFormat
+                && error.path == bad
+                && error.message.contains("Everywhere")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.kind == MetadataErrorKind::InvalidFormat
+                && error.path == bad
+                && error.message.contains("requires")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.kind == MetadataErrorKind::MissingField
+                && error.path == bad
+                && error.message.contains("document_type")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.kind == MetadataErrorKind::Duplicate
+                && error.path == bad
+                && error.message.contains(&duplicated)),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.kind == MetadataErrorKind::Duplicate
+                && error.path == bad
+                && error.message.contains("`x`")),
+        "{errors:?}"
+    );
+
+    let db = ferris_db::memory_db().await.expect("open the database");
+    let error = apply(&db, &bundle).await.expect_err("nothing is written");
+    assert_eq!(error.path, bad);
+}
+
+/// The number of `Widget Param` child rows an action owns.
+async fn action_param_count(db: &Db, action: &str) -> i64 {
+    let table =
+        ferris_schema::migration::document_table("Widget Param").expect("a valid child table");
+    db.fetch_scalar::<i64>(&Stmt::new(
+        format!(r#"SELECT COUNT(*) FROM "{table}" WHERE parent = ? AND parenttype = ?"#),
+        vec![Value::from(action), Value::from("DocType Action")],
+    ))
+    .await
+    .expect("count the child rows")
+    .expect("one row with one value")
+}
+
+/// Insert an operator-owned (`app = ""`, `managed = false`) action row.
+async fn create_site_action(db: &Db, name: &str, doctype: &str) {
+    let meta = crate::effective_meta(db, "DocType Action")
+        .await
+        .expect("read the effective metadata")
+        .expect("the DocType is registered");
+    let mut user = ferris_core::User::system_user("site@local".to_string(), "Site".to_string());
+    user.roles = vec![ferris_core::permissions::SYSTEM_MANAGER_ROLE.to_string()];
+    let mut context = EngineContext::new("DocType Action", "");
+    context.meta = Some(&meta);
+    context.user = Some(user);
+    context.allow_explicit_name = true;
+    DocumentEngine::new(db.clone())
+        .create(
+            &context,
+            ferris_core::value!({
+                "name": name,
+                "document_type": doctype,
+                "label": "Site action",
+                "action_type": "Route",
+                "action": "/desk/site",
+                "app": "",
+                "managed": false
+            }),
+        )
+        .await
+        .expect("the site action is inserted");
+}

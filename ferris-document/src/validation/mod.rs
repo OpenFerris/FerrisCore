@@ -11,8 +11,7 @@ use std::collections::HashMap;
 
 use ferris_core::{Error, Result, ValidationError, Value};
 use ferris_schema::DoctypeMeta;
-use ferris_schema::rules::{RuleContext, RuleValue, evaluate_with as evaluate_rule_with};
-use rust_decimal::prelude::ToPrimitive;
+use ferris_schema::rules::{RuleContext, evaluate_with as evaluate_rule_with, rule_value};
 
 /// Validate a single field
 pub fn validate_field(
@@ -117,24 +116,6 @@ fn is_empty_value(value: &Value) -> bool {
         Value::String(text) => text.trim().is_empty(),
         Value::Array(items) => items.is_empty(),
         Value::Bool(_) | Value::Number(_) | Value::Decimal(_) | Value::Object(_) => false,
-    }
-}
-
-/// Project a stored document value onto the rule language.
-///
-/// `Check` columns arrive as `Bool` from a reconstructed document and as `"1"`/
-/// `"0"` from a raw body; both are truthy exactly the way the Desk evaluates
-/// them. A missing field already arrives as [`Value::Null`].
-fn rule_value(value: &Value) -> RuleValue {
-    match value {
-        Value::Bool(flag) => RuleValue::Bool(*flag),
-        Value::Number(number) => RuleValue::Number(number.as_f64().unwrap_or(0.0)),
-        // The rule language is `f64`-based; this is a comparison projection for
-        // `depends_on`, never the storage path.
-        Value::Decimal(number) => RuleValue::Number(number.to_f64().unwrap_or(0.0)),
-        Value::String(text) => RuleValue::Text(text.clone()),
-        Value::Array(items) => RuleValue::List(items.iter().map(rule_value).collect()),
-        Value::Object(_) | Value::Null => RuleValue::Text(String::new()),
     }
 }
 

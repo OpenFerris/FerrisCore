@@ -33,8 +33,9 @@
 //!   not silently switch a required/read-only rule off) — see
 //!   `ferris-document`'s validation.
 //!
-//! Pure `std`, no database and no `ferris-core`: this module is compiled by both
-//! the native server and the wasm32 Desk build.
+//! Pure `std`, no database: the grammar is compiled by both the native server
+//! and the wasm32 Desk build. The one projection from a document value lives
+//! behind `native`, because `ferris-core` is optional in that build.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -90,6 +91,31 @@ impl RuleValue {
             Self::Bool(value) => Some(if *value { 1.0 } else { 0.0 }),
             Self::Number(number) => Some(*number),
             Self::List(_) => None,
+        }
+    }
+}
+
+/// Project a stored document value onto the rule language.
+///
+/// `Check` columns arrive as [`RuleValue::Bool`] from a reconstructed document
+/// and as `"1"`/`"0"` from a raw body; both are truthy exactly the way the Desk
+/// evaluates them. A missing field already arrives as `Value::Null`.
+///
+/// This is the one projection: the document engine and the server-side action
+/// runner call it instead of each keeping a copy that can drift. It lives behind
+/// `native` because that is the only build with `ferris-core`.
+#[cfg(feature = "native")]
+#[must_use]
+pub fn rule_value(value: &ferris_core::Value) -> RuleValue {
+    match value {
+        ferris_core::Value::Bool(flag) => RuleValue::Bool(*flag),
+        ferris_core::Value::String(text) => RuleValue::Text(text.clone()),
+        ferris_core::Value::Array(items) => RuleValue::List(items.iter().map(rule_value).collect()),
+        ferris_core::Value::Object(_) | ferris_core::Value::Null => RuleValue::Text(String::new()),
+        // The rule language is `f64`-based; this is a comparison projection,
+        // never the storage path.
+        ferris_core::Value::Number(_) | ferris_core::Value::Decimal(_) => {
+            RuleValue::Number(value.as_f64().unwrap_or(0.0))
         }
     }
 }

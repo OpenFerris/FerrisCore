@@ -1,5 +1,6 @@
 //! REST router: `/api/resource/{doctype}[/{name}]` and `/api/method/{method}`.
 
+mod action;
 mod doctype;
 mod doctype_admin;
 mod error;

@@ -1,9 +1,9 @@
 //! Applying a validated bundle to the database.
 //!
 //! Order is fixed by the contract: `doctypes/` (register and create tables),
-//! then `fixtures/`, then `reports/`, `print_formats/`, `server_scripts/` and
-//! `client_scripts/`. Hooks are parsed and validated but not registered: the
-//! host owns the runtime `HookRegistry` and the scheduler.
+//! then `fixtures/`, then `reports/`, `print_formats/`, `server_scripts/`,
+//! `client_scripts/` and `actions/`. Hooks are parsed and validated but not
+//! registered: the host owns the runtime `HookRegistry` and the scheduler.
 //!
 //! The whole bundle is validated again before the first write, so a malformed
 //! file cannot leave half the metadata applied. The document engine does not
@@ -15,16 +15,16 @@ use std::path::Path;
 
 use ferris_core::permissions::SYSTEM_MANAGER_ROLE;
 use ferris_core::{DocumentError, Error, User, Value};
-use ferris_db::Db;
+use ferris_db::{Db, Stmt};
 use ferris_document::{DoctypeStore, DocumentEngine, EngineContext};
 use ferris_schema::DoctypeMeta;
 use rust_decimal::Decimal;
 use std::str::FromStr;
 
 use super::types::{
-    ApplyCounters, ApplyReport, CLIENT_SCRIPT_DOCTYPE, FixtureMode, MetadataBundle, MetadataError,
-    MetadataErrorKind, MetadataRecord, PRINT_FORMAT_DOCTYPE, REPORT_DOCTYPE, SERVER_SCRIPT_DOCTYPE,
-    SYSTEM_FIELDS,
+    ACTION_DOCTYPE, ACTIONS_DIR, ApplyCounters, ApplyReport, CLIENT_SCRIPT_DOCTYPE, FixtureMode,
+    MetadataBundle, MetadataError, MetadataErrorKind, MetadataRecord, PRINT_FORMAT_DOCTYPE,
+    REPORT_DOCTYPE, SERVER_SCRIPT_DOCTYPE, SYSTEM_FIELDS,
 };
 use super::validate::validate;
 
@@ -96,6 +96,7 @@ pub async fn apply(db: &Db, bundle: &MetadataBundle) -> Result<ApplyReport, Meta
             &mut report.client_scripts,
         )
         .await?;
+        apply_actions(db, &engine, bundle, &system, &mut report.actions).await?;
         Ok(report)
     }))
     .await
@@ -273,6 +274,102 @@ async fn apply_records(
             report,
         )
         .await?;
+    }
+    Ok(())
+}
+
+/// Write the app's `actions/*.json` rows and reconcile the ones it dropped.
+///
+/// An action row is **managed** by its app (`app = <bundle app>`,
+/// `managed = true`), so the file is the source of truth: an existing row is
+/// always rewritten to match it (unlike a fixture's safe `create` default), and
+/// a managed row the bundle no longer declares is deleted together with its
+/// `Widget Param` children. Rows an operator created in the Desk (`app = ""`)
+/// and rows another app manages are never selected, so they survive the pass.
+async fn apply_actions(
+    db: &Db,
+    engine: &DocumentEngine,
+    bundle: &MetadataBundle,
+    system: &User,
+    report: &mut ApplyCounters,
+) -> Result<(), MetadataError> {
+    let table = ferris_schema::migration::document_table(ACTION_DOCTYPE)
+        .map_err(|error| core_error(&bundle.root, &error))?;
+    let table_exists = db
+        .table_exists(&table)
+        .await
+        .map_err(|error| storage_error(&bundle.root, "check the action table", &error))?;
+    if bundle.actions.is_empty() && !table_exists {
+        // A world that never declared an action must not create the table, and
+        // there is nothing to reconcile.
+        return Ok(());
+    }
+
+    let path = bundle.root.join(ACTIONS_DIR);
+    let Some(meta) = effective_meta(db, ACTION_DOCTYPE, &path).await? else {
+        return Err(unknown_doctype(ACTION_DOCTYPE, &path));
+    };
+    let context = engine_context(ACTION_DOCTYPE, Some(&meta), system);
+
+    for record in &bundle.actions {
+        let mut body = record.value.clone();
+        let Value::Object(object) = &mut body else {
+            return Err(MetadataError::new(
+                &record.path,
+                MetadataErrorKind::InvalidFormat,
+                format!("action `{}` must be a JSON object", record.name),
+            ));
+        };
+        object.insert("app".to_string(), Value::from(bundle.app.clone()));
+        object.insert("managed".to_string(), Value::Bool(true));
+        upsert(
+            engine,
+            &context,
+            &record.path,
+            &record.name,
+            FixtureMode::Upsert,
+            &body,
+            report,
+        )
+        .await?;
+    }
+
+    // The first upsert creates the table, so recheck instead of trusting the
+    // pre-write answer.
+    let table_exists = db
+        .table_exists(&table)
+        .await
+        .map_err(|error| storage_error(&path, "check the action table", &error))?;
+    if !table_exists {
+        return Ok(());
+    }
+    let declared: std::collections::HashSet<&str> = bundle
+        .actions
+        .iter()
+        .map(|record| record.name.trim())
+        .collect();
+    let stored = db
+        .fetch_all(&Stmt::new(
+            format!("SELECT \"name\" FROM \"{table}\" WHERE \"app\" = ? AND \"managed\" = ?"),
+            vec![Value::from(bundle.app.clone()), Value::Bool(true)],
+        ))
+        .await
+        .map_err(|error| storage_error(&path, "read the managed action rows", &error))?;
+    for row in stored {
+        let Some(name) = row.opt_str("name") else {
+            continue;
+        };
+        if declared.contains(name.as_str()) {
+            continue;
+        }
+        // `DocumentEngine::delete` removes the parent and every child row of
+        // its `Table` fields in the same transaction, so the action's
+        // `Widget Param` rows cannot outlive it.
+        engine
+            .delete(&context, &name)
+            .await
+            .map_err(|error| storage_error(&path, "delete a managed action", &error))?;
+        report.deleted += 1;
     }
     Ok(())
 }
