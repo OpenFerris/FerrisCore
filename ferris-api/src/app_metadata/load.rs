@@ -11,10 +11,11 @@ use ferris_core::Value;
 use ferris_schema::DoctypeMeta;
 
 use super::types::{
-    CLIENT_SCRIPT_DOCTYPE, CLIENT_SCRIPTS_DIR, DOCTYPES_DIR, DoctypeFile, FIXTURES_DIR,
-    FixtureMode, FixtureRecord, HOOKS_FILE, HooksFile, MetadataBundle, MetadataError,
-    MetadataErrorKind, MetadataRecord, PRINT_FORMAT_DOCTYPE, PRINT_FORMATS_DIR, REPORT_DOCTYPE,
-    REPORTS_DIR, SERVER_SCRIPT_DOCTYPE, SERVER_SCRIPTS_DIR, SYSTEM_FIELDS, file_label,
+    ACTION_DOCTYPE, ACTIONS_DIR, CLIENT_SCRIPT_DOCTYPE, CLIENT_SCRIPTS_DIR, DOCTYPES_DIR,
+    DoctypeFile, FIXTURES_DIR, FixtureMode, FixtureRecord, HOOKS_FILE, HooksFile, MetadataBundle,
+    MetadataError, MetadataErrorKind, MetadataRecord, PRINT_FORMAT_DOCTYPE, PRINT_FORMATS_DIR,
+    REPORT_DOCTYPE, REPORTS_DIR, SERVER_SCRIPT_DOCTYPE, SERVER_SCRIPTS_DIR, SYSTEM_FIELDS,
+    file_label,
 };
 
 /// Read every metadata file of the world at `dir`.
@@ -59,6 +60,7 @@ pub fn load(dir: &Path) -> Result<MetadataBundle, MetadataError> {
     bundle.print_formats = load_rows(&dir.join(PRINT_FORMATS_DIR), PRINT_FORMAT_DOCTYPE)?;
     bundle.server_scripts = load_rows(&dir.join(SERVER_SCRIPTS_DIR), SERVER_SCRIPT_DOCTYPE)?;
     bundle.client_scripts = load_rows(&dir.join(CLIENT_SCRIPTS_DIR), CLIENT_SCRIPT_DOCTYPE)?;
+    bundle.actions = load_rows(&dir.join(ACTIONS_DIR), ACTION_DOCTYPE)?;
     Ok(bundle)
 }
 
