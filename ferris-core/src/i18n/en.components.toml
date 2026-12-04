@@ -158,6 +158,7 @@
 "components.form.action.failed" = "Could not run “{label}”: {message}"
 "components.form.action.failed_detail" = "Action “{label}”: {message}"
 "components.form.action.ran" = "Action “{label}” ran."
+"components.actions.confirm_default" = "Run “{label}”?"
 "components.form.action.submit" = "Submit"
 "components.form.action.update" = "Update"
 "components.form.activity.amend" = "amended"

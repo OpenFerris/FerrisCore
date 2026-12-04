@@ -60,7 +60,7 @@ pub fn doctype_action_meta() -> DoctypeMeta {
         .field(
             FieldMeta::select("target", "Document\nSelection\nQuery\nNone")
                 .label("Target")
-                .default_value("Document"),
+                .description("What the action receives; blank derives it from the context."),
         )
         .field(
             FieldMeta::select("placement", "Menu\nToolbar\nPrimary\nButton")

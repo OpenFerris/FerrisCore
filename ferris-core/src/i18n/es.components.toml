@@ -158,6 +158,7 @@
 "components.form.action.failed" = "No se pudo ejecutar «{label}»: {message}"
 "components.form.action.failed_detail" = "Acción «{label}»: {message}"
 "components.form.action.ran" = "Acción «{label}» ejecutada."
+"components.actions.confirm_default" = "¿Ejecutar «{label}»?"
 "components.form.action.submit" = "Enviar"
 "components.form.action.update" = "Actualizar"
 "components.form.activity.amend" = "corrigió"
