@@ -106,29 +106,10 @@ pub fn localize_dyn_meta(payload: &mut DynMeta, i18n: &I18n, locale: &Locale) {
         }
     }
 
-    // Action display strings live in site data (`tabDocTypeAction`): an
-    // operator can put a key there, so they are translated only when the
-    // catalogue knows the string. Nothing about the action's route, type or
-    // parameters' identifiers changes.
-    for action in &mut payload.actions {
-        action.label = t.literal(&action.label).into_owned();
-        localize_optional_literal(&t, &mut action.description);
-        localize_optional_literal(&t, &mut action.confirm_message);
-        localize_optional_literal(&t, &mut action.success_message);
-        for param in &mut action.params {
-            localize_optional_literal(&t, &mut param.label);
-            localize_optional_literal(&t, &mut param.description);
-            localize_optional_literal(&t, &mut param.placeholder);
-        }
-    }
-}
-
-/// Translate a stored display string in place, keeping it when the catalogue
-/// has no entry.
-fn localize_optional_literal(t: &MetaTranslate<'_>, value: &mut Option<String>) {
-    if let Some(text) = value.take() {
-        *value = Some(t.literal(&text).into_owned());
-    }
+    // Action display strings live in site data (`tabDocTypeAction`): the same
+    // projection the bare-list endpoints use translates them when the catalogue
+    // knows the text and keeps the identifiers verbatim.
+    crate::action::localize_actions(&mut payload.actions, i18n, locale);
 }
 
 /// Resolve every `DocType Link` of `doctype` against the document `name`.

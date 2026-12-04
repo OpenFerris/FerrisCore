@@ -1,5 +1,6 @@
 //! Ferris API - generic REST layer over the JSON document store.
 
+pub mod action;
 pub mod activity;
 pub mod aggregate;
 pub mod api_keys;

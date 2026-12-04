@@ -82,13 +82,10 @@ pub(super) async fn doc_actions(
 ) -> Response {
     match crate::doc_meta::doc_actions(&state.pool, &doctype).await {
         Ok(mut actions) => {
-            // Stored labels may be catalogue keys (`app.<app>.<key>`); translate
-            // them when the catalogue knows them and keep the text otherwise.
-            let translator = ferris_core::i18n::MetaTranslate::new(&state.i18n, &locale);
-            for action in &mut actions {
-                let translated = translator.literal(&action.label).into_owned();
-                action.label = translated;
-            }
+            // Stored labels may be catalogue keys (`app.<app>.<key>`); the same
+            // projection the global list uses translates them and keeps the
+            // text the catalogue does not know.
+            crate::action::localize_actions(&mut actions, &state.i18n, &locale);
             Json(serde_json::json!({ "actions": actions })).into_response()
         }
         Err(e) => error_response(e),

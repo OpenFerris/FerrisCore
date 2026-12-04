@@ -11,6 +11,7 @@ use ferris_auth::middleware::require_csrf;
 use ferris_core::FeatureFlags;
 
 use super::ApiState;
+use super::action::{list_global, run_document, run_global};
 use super::doctype::{
     connections, doc_actions, meta, permission_matrix, permission_types, set_custom_permission,
 };
@@ -186,6 +187,13 @@ where
         .route("/api/doctype/modules", get(modules))
         .route("/api/doctype/meta/{doctype}", get(meta))
         .route("/api/doctype/actions/{doctype}", get(doc_actions))
+        // Stored actions: one endpoint per scope, so the client posts the row
+        // name and never a method name. `global` is a static segment, which
+        // axum matches before `{doctype}`; the document handler also refuses it
+        // (see `crate::action::RESERVED_DOCTYPE`).
+        .route("/api/actions", get(list_global))
+        .route("/api/action/global/{action}", post(run_global))
+        .route("/api/action/{doctype}/{action}", post(run_document))
         .route(
             "/api/doctype/form-tours/{doctype}",
             get(crate::form_tours::list),
