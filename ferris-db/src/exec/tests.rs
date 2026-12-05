@@ -391,6 +391,52 @@ async fn fetch_scalar_decodes_the_first_column() {
     assert_eq!(absent, None);
 }
 
+/// `table_exists` caches its catalogue answer, but every framework DDL helper
+/// invalidates it for that database. A table created by `ensure_table` must be
+/// visible immediately, not after the cache expires.
+#[tokio::test]
+async fn table_exists_sees_a_table_created_by_ensure_table() {
+    let db = open_unmanaged(&memory_db()).await.unwrap();
+
+    assert!(
+        !db.table_exists("t1").await.unwrap(),
+        "absent before the create is cached"
+    );
+    db.ensure_table("t1", &[col("name", "VARCHAR(255)")])
+        .await
+        .unwrap();
+    assert!(
+        db.table_exists("t1").await.unwrap(),
+        "present immediately after ensure_table"
+    );
+
+    // A script is a schema change too, even though it does not go through
+    // `ensure_table`; the answer must not stay stale.
+    db.execute_script("CREATE TABLE t2 (id INTEGER)")
+        .await
+        .unwrap();
+    assert!(db.table_exists("t2").await.unwrap());
+
+    // And so is a drop.
+    db.drop_table("t2").await.unwrap();
+    assert!(!db.table_exists("t2").await.unwrap());
+}
+
+/// A value of the wrong type is a query fault, not an absent row: swallowing
+/// the decode error used to turn it into `None`.
+#[tokio::test]
+async fn fetch_scalar_propagates_a_decode_error() {
+    let db = open_unmanaged(&memory_db()).await.unwrap();
+    let error = db
+        .fetch_scalar::<i64>(&Stmt::raw("SELECT 'not-a-number' AS value"))
+        .await
+        .expect_err("text is not an i64");
+    assert!(
+        matches!(error, Error::Database(_)),
+        "expected a database error, got {error:?}"
+    );
+}
+
 /// A statement is recorded only when it crosses the configured threshold; the
 /// label is the document table, never a bound value.
 #[tokio::test]

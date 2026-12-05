@@ -15,9 +15,11 @@
 // intentionally unchanged, so the two derived lints are noise, not signal.
 #![allow(clippy::redundant_pub_crate, clippy::result_large_err)]
 
+use crate::dialect::Dialect;
 use crate::error;
 use crate::exec::{Affected, Stmt};
 use crate::row::{DbRow, Row};
+use crate::sql::Ident;
 use ferris_core::{DatabaseConfig, DatabaseType, Error, Result, Value};
 use sqlx::pool::PoolConnection;
 use sqlx::query::Query;
@@ -298,7 +300,12 @@ where
         .fetch_optional(executor)
         .await
         .map_err(error::map)?;
-    Ok(row.and_then(|row| DB::scalar::<T>(&row, 0).ok().flatten()))
+    // A value of the wrong type is a query fault, not "no row": swallowing the
+    // decode error made a mismatched column look like SQL NULL.
+    row.map_or_else(
+        || Ok(None),
+        |row| DB::scalar::<T>(&row, 0).map_err(error::map),
+    )
 }
 
 /// Open the concrete pool for `config`.
@@ -332,13 +339,12 @@ pub(crate) async fn open_pool(config: &DatabaseConfig) -> Result<DbPool> {
                 .pragma("temp_store", "MEMORY")
                 .pragma("wal_autocheckpoint", "1000")
                 .pragma("query_only", "OFF");
-            // SQLite has a single writer, and a second connection that tries to
-            // write while the first holds the lock is exactly what produced the
-            // five-second "database is locked" stalls. A SQLite install is a
-            // single-writer install: the pool is capped at one connection, so
-            // every caller (API, worker and scheduler, which share this pool)
-            // queues behind the same session instead of racing for the file
-            // lock. PostgreSQL and MySQL keep their configured pool size.
+            // SQLite serializes writers at the file level, but WAL lets any
+            // number of readers run alongside the writer and `busy_timeout`
+            // makes a second writer wait instead of failing with "database is
+            // locked". The pool therefore keeps the configured size; the API,
+            // worker and scheduler can share it without queueing every read
+            // behind the single writer.
             let max_connections = crate::pool::effective_max_connections(config);
             let min_connections = config.min_connections.min(max_connections);
             Ok(DbPool::Sqlite(
@@ -350,27 +356,147 @@ pub(crate) async fn open_pool(config: &DatabaseConfig) -> Result<DbPool> {
                     .map_err(connection_error)?,
             ))
         }
-        DatabaseType::Postgres => Ok(DbPool::Postgres(
-            options::<Postgres>(config)
-                .connect(&url)
-                .await
-                .map_err(connection_error)?,
-        )),
-        DatabaseType::MySQL => Ok(DbPool::MySql(
-            options::<MySql>(config)
-                .connect(&url)
-                .await
-                .map_err(connection_error)?,
-        )),
+        DatabaseType::Postgres => {
+            let statement_timeout = env_u64("FERRIS_DB_STATEMENT_TIMEOUT_MS", 30_000);
+            let idle_in_transaction = env_u64("FERRIS_DB_IDLE_TX_TIMEOUT_MS", 60_000);
+            // `search_path` is an identifier, not a value: validate it before
+            // it is interpolated into the session statement.
+            let schema = match config.schema.as_deref() {
+                Some(schema) => Some(Ident::new(schema)?.quote(Dialect::Postgres)),
+                None => None,
+            };
+            Ok(DbPool::Postgres(
+                options::<Postgres>(config)
+                    .after_connect(move |conn, _meta| {
+                        let schema = schema.clone();
+                        Box::pin(async move {
+                            apply_postgres_session(
+                                conn,
+                                statement_timeout,
+                                idle_in_transaction,
+                                schema,
+                            )
+                            .await
+                        })
+                    })
+                    .connect(&url)
+                    .await
+                    .map_err(connection_error)?,
+            ))
+        }
+        DatabaseType::MySQL => {
+            let statement_timeout = env_u64("FERRIS_DB_STATEMENT_TIMEOUT_MS", 30_000);
+            Ok(DbPool::MySql(
+                options::<MySql>(config)
+                    .after_connect(move |conn, _meta| {
+                        Box::pin(async move { apply_mysql_session(conn, statement_timeout).await })
+                    })
+                    .connect(&url)
+                    .await
+                    .map_err(connection_error)?,
+            ))
+        }
     }
 }
 
+/// Install the PostgreSQL session limits on one freshly opened connection.
+///
+/// A slow statement or a transaction left open keeps its locks (and, on a
+/// pooled server, its connection) until the server notices; the two timeouts
+/// bound both. `schema` is already validated and quoted.
+async fn apply_postgres_session(
+    conn: &mut sqlx::PgConnection,
+    statement_timeout: u64,
+    idle_in_transaction: u64,
+    schema: Option<String>,
+) -> std::result::Result<(), sqlx::Error> {
+    let sql = format!("SET statement_timeout = {statement_timeout}");
+    sqlx::query(&sql)
+        .execute(&mut *conn)
+        .await
+        .map_err(|error| protocol_error("statement_timeout", &error))?;
+    let sql = format!("SET idle_in_transaction_session_timeout = {idle_in_transaction}");
+    sqlx::query(&sql)
+        .execute(&mut *conn)
+        .await
+        .map_err(|error| protocol_error("idle_in_transaction_session_timeout", &error))?;
+    if let Some(schema) = schema {
+        let sql = format!("SET search_path TO {schema}");
+        sqlx::query(&sql)
+            .execute(&mut *conn)
+            .await
+            .map_err(|error| protocol_error("search_path", &error))?;
+    }
+    Ok(())
+}
+
+/// Install the server-appropriate statement timeout on one MySQL/MariaDB
+/// connection.
+///
+/// MariaDB and MySQL spell the setting differently and use different units.
+/// The version is read rather than assumed; an unreadable version is not fatal
+/// and simply skips the setting.
+async fn apply_mysql_session(
+    conn: &mut sqlx::MySqlConnection,
+    statement_timeout: u64,
+) -> std::result::Result<(), sqlx::Error> {
+    use sqlx::Row as _;
+    let Ok(row) = sqlx::query("SELECT VERSION() AS version")
+        .fetch_one(&mut *conn)
+        .await
+    else {
+        return Ok(());
+    };
+    let Ok(version) = row.try_get::<String, _>("version") else {
+        return Ok(());
+    };
+    let sql = if version.to_ascii_lowercase().contains("mariadb") {
+        // MariaDB takes seconds, rounded up so a sub-second timeout does not
+        // disable the limit.
+        let seconds = statement_timeout.div_ceil(1000);
+        format!("SET SESSION max_statement_time = {seconds}")
+    } else {
+        // MySQL takes milliseconds.
+        format!("SET SESSION max_execution_time = {statement_timeout}")
+    };
+    sqlx::query(&sql)
+        .execute(&mut *conn)
+        .await
+        .map_err(|error| protocol_error("statement timeout", &error))?;
+    Ok(())
+}
+
+/// Read an unsigned integer from the environment, or `default`.
+///
+/// A malformed value falls back to the default rather than making every pool
+/// construction fail: these are operational knobs, not configuration that
+/// changes the meaning of the data.
+fn env_u64(key: &str, default: u64) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+/// Turn a failed session `SET` into a pool-level protocol error.
+fn protocol_error(setting: &str, error: &sqlx::Error) -> sqlx::Error {
+    sqlx::Error::Protocol(format!("failed to set {setting}: {error}"))
+}
+
 /// The pool settings shared by the three drivers.
+///
+/// `acquire_timeout` is deliberately separate from `connect_timeout_secs`: a
+/// pool can be busy while every socket is healthy, and a report that waits for
+/// a connection is not a failed connect. `FERRIS_DB_ACQUIRE_TIMEOUT_SECS`
+/// overrides the 30 s default, and the result never drops below the configured
+/// connect timeout.
 fn options<DB: Database>(config: &DatabaseConfig) -> sqlx::pool::PoolOptions<DB> {
+    let acquire_timeout =
+        env_u64("FERRIS_DB_ACQUIRE_TIMEOUT_SECS", 30).max(config.connect_timeout_secs);
     sqlx::pool::PoolOptions::<DB>::new()
         .max_connections(config.max_connections)
         .min_connections(config.min_connections)
-        .acquire_timeout(std::time::Duration::from_secs(config.connect_timeout_secs))
+        .acquire_timeout(std::time::Duration::from_secs(acquire_timeout))
         .idle_timeout(std::time::Duration::from_secs(config.idle_timeout_secs))
         .max_lifetime(std::time::Duration::from_secs(config.max_lifetime_secs))
 }

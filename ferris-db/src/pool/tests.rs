@@ -132,30 +132,59 @@ async fn sqlite_connection_pragmas_are_applied() {
     assert_eq!(cache.opt_i64("cache_size"), Some(-16000));
 }
 
-/// A SQLite pool is a single-writer pool: one connection, whatever the config
-/// asks for. More than one connection is what made the API wait on the file
-/// lock while a worker wrote.
+/// A SQLite pool keeps the configured number of connections. WAL and the busy
+/// timeout let readers and the writer coexist; the old one-connection cap made
+/// every request, job and scheduler tick queue behind a single session.
 #[tokio::test]
-async fn sqlite_pool_is_capped_at_one_connection() {
+async fn sqlite_pool_keeps_its_configured_size() {
     let mut cfg = config(DatabaseType::SQLite);
     cfg.name = ":memory:".into();
-    cfg.max_connections = 20;
-    assert_eq!(effective_max_connections(&cfg), 1);
+    cfg.max_connections = 8;
+    assert_eq!(effective_max_connections(&cfg), 8);
 
     let db = open_unmanaged(&cfg).await.expect("the pool opens");
     let crate::DbPool::Sqlite(pool) = db.pool() else {
         panic!("a SQLite config opens a SQLite pool");
     };
-    assert_eq!(pool.options().get_max_connections(), 1);
+    assert_eq!(pool.options().get_max_connections(), 8);
 }
 
 #[test]
-fn postgres_and_mysql_keep_their_configured_pool_size() {
-    for r#type in [DatabaseType::Postgres, DatabaseType::MySQL] {
+fn every_backend_keeps_its_configured_pool_size() {
+    for r#type in [
+        DatabaseType::Postgres,
+        DatabaseType::MySQL,
+        DatabaseType::SQLite,
+    ] {
         let mut cfg = config(r#type);
         cfg.max_connections = 20;
         assert_eq!(effective_max_connections(&cfg), 20);
     }
+}
+
+/// A configured `name` may already be a URL. It must not be prefixed again:
+/// `sqlite://sqlite://…` names a relative directory that does not exist.
+#[test]
+fn sqlite_url_is_not_prefixed_twice() {
+    let mut cfg = config(DatabaseType::SQLite);
+
+    cfg.name = "sqlite:///tmp/ferris.db".into();
+    assert_eq!(database_url(&cfg), "sqlite:///tmp/ferris.db?mode=rwc");
+
+    cfg.name = "file:/tmp/ferris.db".into();
+    assert_eq!(database_url(&cfg), "file:/tmp/ferris.db?mode=rwc");
+
+    // An existing query keeps its separator.
+    cfg.name = "sqlite:///tmp/ferris.db?cache=shared".into();
+    assert_eq!(
+        database_url(&cfg),
+        "sqlite:///tmp/ferris.db?cache=shared&mode=rwc"
+    );
+
+    // A URL that already chose an open mode is left alone, so the two modes
+    // cannot fight each other.
+    cfg.name = "file:/tmp/ferris.db?mode=memory".into();
+    assert_eq!(database_url(&cfg), "file:/tmp/ferris.db?mode=memory");
 }
 
 /// A file-backed SQLite database opens in WAL mode, not the rollback journal

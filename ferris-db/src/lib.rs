@@ -51,8 +51,8 @@ pub use migration::{
     ChecksumMismatch, Migration, MigrationResult, MigrationRunner, calculate_checksum,
 };
 pub use pool::{
-    SQLITE_SINGLE_WRITER_CONNECTIONS, create_pool, database_url, effective_max_connections,
-    memory_db, open_unmanaged, validate as validate_pool,
+    create_pool, database_url, effective_max_connections, memory_db, open_unmanaged,
+    validate as validate_pool,
 };
 pub use row::{DbRow, Row};
 pub use sql::{Column, Ident, Upsert, UpsertBuilder, UpsertSet};

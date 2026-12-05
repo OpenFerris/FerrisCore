@@ -34,6 +34,41 @@ fn config() -> Option<DatabaseConfig> {
     })
 }
 
+/// Every pooled connection gets the server-appropriate statement timeout:
+/// MariaDB spells it `max_statement_time` (seconds) and MySQL
+/// `max_execution_time` (milliseconds).
+#[tokio::test]
+async fn a_mysql_connection_carries_a_statement_timeout() {
+    let Some(config) = config() else {
+        eprintln!("skipping: FERRIS_TEST_MYSQL_HOST is not set");
+        return;
+    };
+
+    let db = Db::connect(&config).await.expect("mysql connects");
+    let version: String = db
+        .fetch_scalar(&Stmt::raw("SELECT VERSION()"))
+        .await
+        .expect("read the server version")
+        .expect("the server reports a version");
+
+    if version.to_ascii_lowercase().contains("mariadb") {
+        let timeout: f64 = db
+            .fetch_scalar(&Stmt::raw("SELECT @@SESSION.max_statement_time"))
+            .await
+            .expect("read max_statement_time")
+            .expect("max_statement_time is set");
+        assert!(timeout > 0.0, "a statement timeout must be installed");
+    } else {
+        let timeout: i64 = db
+            .fetch_scalar(&Stmt::raw("SELECT @@SESSION.max_execution_time"))
+            .await
+            .expect("read max_execution_time")
+            .expect("max_execution_time is set");
+        assert!(timeout > 0, "a statement timeout must be installed");
+    }
+    db.close().await;
+}
+
 #[tokio::test]
 async fn a_mysql_statement_with_binds_round_trips() {
     let Some(config) = config() else {
