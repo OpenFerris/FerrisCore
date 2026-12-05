@@ -535,8 +535,10 @@
 # ── Formulario: aviso de tabla, tour y vistas ──────────────────────────────
 "components.form.table_notice.generic" = "La tabla hija se edita en la sección del formulario."
 "components.form.table_notice.named" = "«{label}» se edita en la sección del formulario."
+"components.form.tour.menu" = "Tours guiados"
 "components.form.tour.name_description" = "El identificador del documento."
 "components.form.tour.name_title" = "Nombre"
+"components.form.tour.standard" = "Tour estándar"
 "components.form.tour.start" = "Recorrido"
 "components.form.view.calendar" = "Calendario"
 "components.form.view.calendar_end_hint" = "Opcional. Un documento con inicio y fin ocupa todos los días intermedios."
