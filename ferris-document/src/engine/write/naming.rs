@@ -1,7 +1,7 @@
 use super::super::support::*;
 use super::super::*;
 use ferris_core::{DocumentError, Error, Result, ValidationError, Value};
-use ferris_db::Stmt;
+use ferris_db::{Dialect, Stmt};
 
 /// The optional metadata table Frappe consults before every other naming rule.
 /// The physical table of Frappe's `Document Naming Rule` DocType.
@@ -402,6 +402,12 @@ fn integer(value: Option<&Value>) -> Option<i64> {
 
 /// Mint from a matched rule and persist the bumped counter on its own row.
 ///
+/// The counter is incremented **by the database**, not in Rust: reading it in
+/// the caller and writing `counter + 1` back loses an update when two inserts
+/// read the same value. SQLite and PostgreSQL return the new value from the
+/// `UPDATE … RETURNING`; MySQL has no `RETURNING`, so it uses
+/// `LAST_INSERT_ID(expr)` and reads the per-connection value back.
+///
 /// The UPDATE runs on the caller's sink, inside the same transaction as the
 /// document INSERT: a rolled-back insert must not burn a rule number.
 async fn mint_from_rule(
@@ -416,19 +422,58 @@ async fn mint_from_rule(
         .filter(|digits| *digits > 0)
         .and_then(|digits| usize::try_from(digits).ok())
         .unwrap_or(5);
-    let counter = integer(rule.get("counter")).unwrap_or(0).saturating_add(1);
-    let name = format!("{prefix}{counter:0digits$}");
 
     let quoted = q(naming.dialect(), &rule_table()?)?;
-    naming
-        .execute(&Stmt::new(
-            format!("UPDATE {quoted} SET counter = ?, modified = ? WHERE name = ?"),
-            vec![
-                Value::from(counter),
-                Value::from(chrono::Utc::now().timestamp()),
-                Value::from(row_name),
-            ],
-        ))
+    let counter = match naming.dialect() {
+        Dialect::SQLite | Dialect::Postgres => {
+            let row = naming
+                .fetch_one(&Stmt::new(
+                    format!(
+                        "UPDATE {quoted} SET counter = COALESCE(counter, 0) + 1, \
+                         modified = ? WHERE name = ? RETURNING counter"
+                    ),
+                    vec![modified(), Value::from(row_name)],
+                ))
+                .await?;
+            row.i64("counter")?
+        }
+        // `LAST_INSERT_ID(expr)` is per **connection**, so the UPDATE and the
+        // SELECT must share one. A standalone create hands this function a pool
+        // sink; open a transaction so the two statements cannot land on
+        // different pooled connections. Batch callers already pass a `Tx`.
+        Dialect::MySQL => {
+            if let WriteSink::Db(db) = &*naming {
+                let db = (**db).clone();
+                let mut tx = db.begin().await?;
+                let counter =
+                    mysql_bump_counter(&mut WriteSink::Tx(&mut tx), &quoted, row_name).await?;
+                tx.commit().await?;
+                counter
+            } else {
+                mysql_bump_counter(naming, &quoted, row_name).await?
+            }
+        }
+    };
+    let counter = counter.max(1);
+    Ok(format!("{prefix}{counter:0digits$}"))
+}
+
+/// The two-statement MySQL counter bump, on one sink (one connection).
+async fn mysql_bump_counter(sink: &mut WriteSink<'_>, quoted: &str, row_name: &str) -> Result<i64> {
+    sink.execute(&Stmt::new(
+        format!(
+            "UPDATE {quoted} SET counter = LAST_INSERT_ID(COALESCE(counter, 0) + 1), \
+             modified = ? WHERE name = ?"
+        ),
+        vec![modified(), Value::from(row_name)],
+    ))
+    .await?;
+    let row = sink
+        .fetch_one(&Stmt::new("SELECT LAST_INSERT_ID() AS counter", Vec::new()))
         .await?;
-    Ok(name)
+    row.i64("counter")
+}
+
+fn modified() -> Value {
+    Value::from(chrono::Utc::now().timestamp())
 }

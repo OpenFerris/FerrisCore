@@ -24,9 +24,11 @@ use ferris_core::Value;
 use ferris_core::permissions::{
     Decision, OWNER_CONDITION, Permission, caller_principals, global_engine_ref,
 };
+use ferris_db::Stmt;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
+use super::support::WriteSink;
 use crate::EngineContext;
 use crate::engine::DocumentEngine;
 use crate::sharing::{ShareManager, SharePermission, TAB_SHARE, share_table};
@@ -75,7 +77,18 @@ impl DocumentEngine {
     /// statement on every read.
     pub(super) async fn ensure_runtime_tables(&self) -> Result<()> {
         let db = self.db();
+        // The common case after boot: all three tables are already ready. Check
+        // without touching the async lock, so every document operation does not
+        // serialise on a mutex only the first one needs.
+        if runtime_table_ready(db, "tab_version")
+            && runtime_table_ready(db, TAB_SHARE)
+            && runtime_table_ready(db, super::write::APP_COMMAND_TABLE)
+        {
+            return Ok(());
+        }
         let _guard = RUNTIME_TABLE_LOCK.lock().await;
+        // Re-check under the lock: another caller may have finished the DDL
+        // while this one waited for it.
         if !runtime_table_ready(db, "tab_version") {
             crate::runtime::ensure_version_table(db).await?;
             mark_runtime_table_ready(db, "tab_version");
@@ -139,6 +152,46 @@ impl DocumentEngine {
         }
     }
 
+    /// [`Self::authorize`] reading `tab_share` through the caller's sink.
+    ///
+    /// A write that already holds a transaction must authorize on that same
+    /// connection: a pool read while the transaction owns the only SQLite
+    /// connection deadlocks, and a second connection would see a different
+    /// snapshot. `sink` is therefore the transaction for `apply`/`rename`/
+    /// `set_docstatus`/`update` and the pool for a standalone call.
+    ///
+    /// A `Tx` caller must have ensured the runtime tables before opening the
+    /// transaction; this function never runs DDL on a transaction.
+    pub(super) async fn authorize_via(
+        &self,
+        sink: &mut WriteSink<'_>,
+        ctx: &EngineContext<'_>,
+        name: &str,
+        trusted_owner: Option<&str>,
+        action: Permission,
+    ) -> Result<()> {
+        match role_decision(ctx, name, trusted_owner, action) {
+            RoleDecision::Allow => Ok(()),
+            RoleDecision::Deny => {
+                super::support::check_permission(ctx, name, trusted_owner, action)
+            }
+            RoleDecision::NoOpinion => {
+                if let Some(permission) = share_permission_for(action) {
+                    // Only a pool sink may materialise a missing table. Every
+                    // transactional caller ensures these tables before its
+                    // `begin`, so the branch is unreachable there by contract.
+                    if let WriteSink::Db(_) = &*sink {
+                        self.ensure_runtime_tables().await?;
+                    }
+                    if share_allows_via(sink, ctx, name, permission).await? {
+                        return Ok(());
+                    }
+                }
+                super::support::check_permission(ctx, name, trusted_owner, action)
+            }
+        }
+    }
+
     /// Whether a stored share grants `permission` on `(ctx.doctype, name)` to the
     /// acting user.
     ///
@@ -196,6 +249,49 @@ impl DocumentEngine {
             })
             .collect())
     }
+}
+
+/// [`ShareManager::check_permission`] over an explicit sink.
+///
+/// The manager always reads the pool, which is wrong for a caller that already
+/// holds a transaction. The predicate is the manager's (`has_permission`): a row
+/// matches when it was granted to the user or to everyone and carries the
+/// requested bit. The permission is never `All` here (see
+/// [`share_permission_for`]), but the branch is kept so the two implementations
+/// cannot silently disagree.
+async fn share_allows_via(
+    sink: &mut WriteSink<'_>,
+    ctx: &EngineContext<'_>,
+    name: &str,
+    permission: SharePermission,
+) -> Result<bool> {
+    let Some(user) = ctx.user.as_ref() else {
+        return Ok(false);
+    };
+    let rows = sink
+        .fetch_all(&Stmt::new(
+            format!(
+                "SELECT can_read, can_write, can_share FROM {TAB_SHARE} \
+                 WHERE doctype = ? AND docname = ? AND (shared_with = ? OR everyone <> 0)"
+            ),
+            vec![
+                Value::from(ctx.doctype.as_str()),
+                Value::from(name),
+                Value::from(user.id.as_str()),
+            ],
+        ))
+        .await?;
+    Ok(rows.iter().any(|row| {
+        let read = row.opt_bool("can_read").unwrap_or(false);
+        let write = row.opt_bool("can_write").unwrap_or(false);
+        let share = row.opt_bool("can_share").unwrap_or(false);
+        match permission {
+            SharePermission::Read => read,
+            SharePermission::Write => write,
+            SharePermission::Share => share,
+            SharePermission::All => read && write && share,
+        }
+    }))
 }
 
 /// The share right that corresponds to a document action, if any.

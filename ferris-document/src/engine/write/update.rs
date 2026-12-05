@@ -136,18 +136,18 @@ impl DocumentEngine {
     /// projected and with no after-hook run: the caller owns both, so a batch
     /// can fire them once its transaction commits (a rolled-back batch must not
     /// announce a row it threw away).
-    pub(super) async fn update_via(
+    ///
+    /// `apply` resolves one shape per op before opening its transaction, so an
+    /// update inside the batch does not resolve the metadata again.
+    pub(super) async fn update_via_with_shape(
         &self,
         sink: &mut WriteSink<'_>,
         table: &str,
         ctx: &EngineContext<'_>,
         name: &str,
         data: Value,
+        shape: &DocShape,
     ) -> Result<UpdatedDocument> {
-        // A batch (`apply`) resolves the shape here, before it reads or writes
-        // the row; the metadata cache makes it the same value `ensure_table`
-        // just used.
-        let shape = DocShape::resolve(&self.db, &ctx.doctype, sink.dialect(), ctx.meta).await?;
         self.update_via_with(
             sink,
             table,
@@ -156,7 +156,7 @@ impl DocumentEngine {
             data,
             UpdateMode {
                 pre_authorized: None,
-                shape: &shape,
+                shape,
             },
         )
         .await
@@ -317,8 +317,14 @@ impl DocumentEngine {
         // whether their payload would have validated (400) or not been allowed
         // (403). `stored_owner` is the owner read from the row, never the body.
         // For an allowed caller the order below is the Frappe one.
-        self.authorize_update(ctx, name, stored_owner.as_deref(), pre_authorized.as_ref())
-            .await?;
+        self.authorize_update(
+            sink,
+            ctx,
+            name,
+            stored_owner.as_deref(),
+            pre_authorized.as_ref(),
+        )
+        .await?;
 
         // Frappe's `before_validate` runs before schema validation so a
         // controller can compute the fields validation then checks.
@@ -427,6 +433,7 @@ impl DocumentEngine {
     #[allow(clippy::result_large_err)] // crate-wide `Error`; boxing it would leak into every caller
     async fn authorize_update(
         &self,
+        sink: &mut WriteSink<'_>,
         ctx: &EngineContext<'_>,
         name: &str,
         stored_owner: Option<&str>,
@@ -435,8 +442,18 @@ impl DocumentEngine {
         if pre_authorized.is_some_and(|decision| decision.owner.as_deref() == stored_owner) {
             return Ok(());
         }
-        self.authorize(ctx, name, authz_owner(ctx, stored_owner), Permission::Write)
-            .await
+        // The re-check runs on the transaction's connection: a share lookup on
+        // the pool while this sink holds a one-connection SQLite pool would
+        // deadlock, and it would also read a different snapshot than the row
+        // about to be written.
+        self.authorize_via(
+            sink,
+            ctx,
+            name,
+            authz_owner(ctx, stored_owner),
+            Permission::Write,
+        )
+        .await
     }
 }
 

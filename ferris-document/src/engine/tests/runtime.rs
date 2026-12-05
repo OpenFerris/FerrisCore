@@ -227,6 +227,54 @@ async fn transitions_rename_and_delete_record_history() {
     );
 }
 
+/// Framework audit/log DocTypes are their own history: a write must not append
+/// a second full snapshot to `tab_version`. A business DocType keeps recording,
+/// so the skip is narrow rather than a disable switch.
+#[tokio::test]
+async fn framework_log_doctypes_do_not_record_version_history() {
+    let engine = engine().await;
+    let db = engine.db();
+    let log_ctx = EngineContext::new("Audit Event", "").allow_anonymous(true);
+    engine
+        .create(&log_ctx, ferris_core::value!({ "title": "an audit row" }))
+        .await
+        .unwrap();
+
+    let business_ctx = EngineContext::new("Versioned", "VL-.#####").allow_anonymous(true);
+    engine
+        .create(
+            &business_ctx,
+            ferris_core::value!({ "title": "a business row" }),
+        )
+        .await
+        .unwrap();
+
+    let count = |doctype: &'static str| {
+        let db = db.clone();
+        async move {
+            db.fetch_one(&Stmt::new(
+                format!(
+                    "SELECT COUNT(*) AS n FROM {} WHERE doctype = ?",
+                    crate::versioning::TAB_VERSION
+                ),
+                vec![Value::from(doctype)],
+            ))
+            .await
+            .unwrap()
+            .count("n")
+        }
+    };
+    assert_eq!(
+        count("Audit Event").await,
+        0,
+        "a framework log DocType must not write a version row"
+    );
+    assert!(
+        count("Versioned").await > 0,
+        "a business DocType must keep its history"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // DOC8 — a share grants access where the role rules deny
 // ---------------------------------------------------------------------------

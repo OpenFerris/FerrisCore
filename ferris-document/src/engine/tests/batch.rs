@@ -247,6 +247,50 @@ async fn a_committed_apply_emits_one_after_hook_sequence_per_document() {
     );
 }
 
+/// A batch can create a row and update it through its `reference`; both ops
+/// use the shape resolved before the transaction opened, so the second op sees
+/// the row the first wrote and the returned document is the updated one.
+#[tokio::test]
+async fn apply_creates_and_updates_a_row_in_one_batch() {
+    const DOCTYPE: &str = "B2ApplyCreateUpdateProbe";
+    ferris_schema::register_doctype(DoctypeMeta {
+        name: DOCTYPE.to_string(),
+        fields: vec![ferris_schema::FieldMeta::data("title")],
+        ..Default::default()
+    });
+
+    let engine = engine().await;
+    let written = engine
+        .apply(vec![
+            ApplyOp {
+                ctx: EngineContext::new(DOCTYPE, "B2CU-.#####").allow_anonymous(true),
+                op: ApplyKind::Create(ferris_core::value!({ "title": "first" })),
+                reference: Some("row".to_string()),
+            },
+            ApplyOp {
+                ctx: EngineContext::new(DOCTYPE, "B2CU-.#####").allow_anonymous(true),
+                op: ApplyKind::Update {
+                    name: String::new(),
+                    data: ferris_core::value!({ "title": "second" }),
+                },
+                reference: Some("row".to_string()),
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(written.len(), 2);
+    assert_eq!(
+        written[1].get("title").and_then(Value::as_str),
+        Some("second"),
+        "the update must be the row the create wrote"
+    );
+    assert_eq!(
+        written[0].get("name"),
+        written[1].get("name"),
+        "both ops address the same document"
+    );
+}
+
 /// A rolled-back `create_bulk` must not fire a single after-* point either:
 /// the rows (and their minted names) were reverted, so a listener would be
 /// reacting to documents that never existed. This is the `create_bulk`

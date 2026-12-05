@@ -22,7 +22,7 @@ use ferris_db::{Db, Dialect};
 use ferris_schema::DoctypeMeta;
 use ferris_schema::contract::NamingType;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// Portable list parameters for the engine (filtering happens in Rust).
 #[derive(Debug, Clone, Default)]
@@ -478,13 +478,24 @@ pub struct DocumentEngine {
 /// path; the cache must therefore outlive one engine. Keying it by `Db::id`
 /// means every clone of one pool shares the same set, and a second database in
 /// the same process starts with its own.
-static ENSURED_BY_DB: OnceLock<Mutex<HashMap<u64, Arc<OnceLock<RwLock<HashSet<String>>>>>>> =
+static ENSURED_BY_DB: OnceLock<RwLock<HashMap<u64, Arc<OnceLock<RwLock<HashSet<String>>>>>>> =
     OnceLock::new();
 
 fn ensured_for(db_id: u64) -> Arc<OnceLock<RwLock<HashSet<String>>>> {
-    let map = ENSURED_BY_DB.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    map.entry(db_id).or_default().clone()
+    let map = ENSURED_BY_DB.get_or_init(|| RwLock::new(HashMap::new()));
+    // Every engine construction looks the entry up; the write lock is only
+    // needed the first time a database is seen. Keeping it a `RwLock` turns the
+    // common path into a shared read instead of serialising every request on one
+    // process-wide mutex (audit finding 16).
+    if let Some(entry) = map
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&db_id)
+    {
+        return Arc::clone(entry);
+    }
+    let mut map = map.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(map.entry(db_id).or_default())
 }
 
 pub(crate) mod defaults;

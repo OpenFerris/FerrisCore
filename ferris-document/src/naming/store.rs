@@ -70,18 +70,21 @@ impl NamingSeriesStore {
     /// it, read it back — all inside one transaction — and reject an exhausted
     /// (negative) counter before committing.
     async fn bump(db: &Db, key: &str) -> Result<u64> {
-        Self::ensure_table(db).await?;
-        let mut tx = db.begin().await?;
-        let current = Self::bump_via(&mut WriteSink::Tx(&mut tx), key).await?;
-        tx.commit().await?;
-        Ok(current)
+        Self::bump_via(&mut WriteSink::Db(db), key).await
     }
 
     /// The body of [`Self::bump`] against an explicit sink.
     ///
     /// A `Tx` sink leaves commit/rollback to the caller, so a naming mint inside
     /// a larger batch participates in that batch's atomicity instead of
-    /// committing on its own; a `Db` sink is already its own connection.
+    /// committing on its own.
+    ///
+    /// A `Db` sink gets its own transaction here. The upsert/update/select are
+    /// three statements, and running them as autocommit statements let two
+    /// concurrent callers mint the same value: an interleaving that is only
+    /// visible once SQLite uses more than one connection. The transaction is the
+    /// atomicity boundary; a later document failure still burns the number,
+    /// which is the accepted trade-off (a gap is harmless, a duplicate is not).
     ///
     /// The table is ensured only for the `Db` sink. A caller that passes a
     /// transaction (i.e. `DocumentEngine::apply`) guarantees [`Self::ensure_table`]
@@ -89,8 +92,20 @@ impl NamingSeriesStore {
     /// exactly what this split exists to avoid — `apply` does that.
     async fn bump_via(sink: &mut WriteSink<'_>, key: &str) -> Result<u64> {
         if let WriteSink::Db(db) = &*sink {
-            Self::ensure_table(db).await?;
+            // Clone the pool handle so the immutable borrow of `sink` ends
+            // before the transaction below is driven.
+            let db = (**db).clone();
+            Self::ensure_table(&db).await?;
+            let mut tx = db.begin().await?;
+            let current = Self::bump_row(&mut WriteSink::Tx(&mut tx), key).await?;
+            tx.commit().await?;
+            return Ok(current);
         }
+        Self::bump_row(sink, key).await
+    }
+
+    /// The row-level half of [`Self::bump_via`], run on the caller's sink.
+    async fn bump_row(sink: &mut WriteSink<'_>, key: &str) -> Result<u64> {
         // Make sure the row exists, without disturbing it if it does: the
         // increment below has to apply to one row, every time.
         sink.execute(

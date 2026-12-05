@@ -75,7 +75,8 @@ impl DocumentEngine {
         let mut sink = WriteSink::Tx(tx);
         let (existing, owner) =
             read_row_via(&mut sink, &self.db, &ctx.doctype, old, ctx.meta).await?;
-        self.authorize(
+        self.authorize_via(
+            &mut sink,
             ctx,
             old,
             authz_owner(ctx, owner.as_deref()),

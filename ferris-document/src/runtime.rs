@@ -40,10 +40,33 @@
 use chrono::{DateTime, Utc};
 use ferris_core::{Error, Result, SerializationError, ValidationError, Value};
 use ferris_db::Stmt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use crate::engine::support::WriteSink;
 use crate::versioning::{ChangeType, DocumentVersion, TAB_VERSION, change_type_json};
+
+/// The framework's own audit/log DocTypes.
+///
+/// Their rows *are* the history: writing a full `tab_version` snapshot for
+/// every `Audit Event` or `View Log` adds a second copy of data the log already
+/// carries, and turns observability into write amplification (audit finding 8).
+/// Business DocTypes keep their history; this list is deliberately small,
+/// explicit and named after the reserved log types, so a normal DocType cannot
+/// fall into it by accident.
+static FRAMEWORK_LOG_DOCTYPES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    [
+        "Audit Event",
+        "Path Log",
+        "API Request Log",
+        "View Log",
+        "Error Log",
+        "Activity Log",
+        "Access Log",
+    ]
+    .into_iter()
+    .collect()
+});
 
 /// The RFC 3339 timestamp the side tables store.
 ///
@@ -81,6 +104,11 @@ pub(crate) async fn record_version_in_tx(
     changed_by: &str,
     change_type: ChangeType,
 ) -> Result<()> {
+    // Framework log rows carry their own payload; a version snapshot of one is
+    // redundant. Business DocTypes are unaffected.
+    if FRAMEWORK_LOG_DOCTYPES.contains(doctype) {
+        return Ok(());
+    }
     let Some(fields) = data.as_object() else {
         // A version row describes a document, which is always an object. Falling
         // back to an empty snapshot would record history that cannot be trusted.
