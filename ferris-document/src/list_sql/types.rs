@@ -194,6 +194,15 @@ pub(crate) struct KeyCursor {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plan {
     pub(crate) predicates: Vec<Predicate>,
+    /// One extra disjunction the caller supplies, rendered as a parenthesised
+    /// `(... OR ...)` term ANDed with [`Self::predicates`].
+    ///
+    /// This is how the engine folds "rows I own **or** documents shared with
+    /// me" into the `WHERE` without collapsing the two into an `AND`. Kept as a
+    /// single group on purpose: a second group would be a second disjunction,
+    /// which no caller needs and which the planner's `AND` renderer could not
+    /// express without an explicit tree.
+    pub(crate) or_group: Vec<Predicate>,
     pub(crate) order_by: Option<(OrderKey, bool)>,
     /// The columns the `SELECT` projects: the system columns plus every
     /// declared field column, so the engine can rebuild the document.

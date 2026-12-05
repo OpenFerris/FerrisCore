@@ -37,6 +37,41 @@ fn config() -> Option<DatabaseConfig> {
     })
 }
 
+/// The pool installs the session limits and the configured `search_path` on
+/// every connection; without them a slow query or an abandoned transaction can
+/// hold a connection (and its locks) indefinitely.
+#[tokio::test]
+async fn a_postgres_connection_carries_its_session_settings() {
+    let Some(mut config) = config() else {
+        eprintln!("skipping: FERRIS_TEST_PG_HOST is not set");
+        return;
+    };
+    config.schema = Some("public".to_string());
+
+    let db = Db::connect(&config).await.expect("postgres connects");
+    let statement: String = db
+        .fetch_scalar(&Stmt::raw("SHOW statement_timeout"))
+        .await
+        .expect("read statement_timeout")
+        .expect("statement_timeout is set");
+    assert_ne!(statement, "0", "a statement timeout must be installed");
+
+    let idle: String = db
+        .fetch_scalar(&Stmt::raw("SHOW idle_in_transaction_session_timeout"))
+        .await
+        .expect("read idle_in_transaction_session_timeout")
+        .expect("idle_in_transaction_session_timeout is set");
+    assert_ne!(idle, "0", "an idle-transaction timeout must be installed");
+
+    let search_path: String = db
+        .fetch_scalar(&Stmt::raw("SHOW search_path"))
+        .await
+        .expect("read search_path")
+        .expect("search_path is set");
+    assert_eq!(search_path, "public");
+    db.close().await;
+}
+
 #[tokio::test]
 async fn a_postgres_statement_with_binds_round_trips() {
     let Some(config) = config() else {

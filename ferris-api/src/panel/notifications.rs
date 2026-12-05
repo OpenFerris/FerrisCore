@@ -130,6 +130,34 @@ where
     Json(NotificationFeed { items, unread }).into_response()
 }
 
+/// Mark every unread notification owned by `user_id` as read in one statement.
+///
+/// The previous implementation listed the rows and called `engine.update` per
+/// row: one read plus one transaction per notification. The feed is owned by its
+/// recipient, so the owner column is the whole predicate; a single `UPDATE` is
+/// the same decision without the N round-trips. `is_read` is a `Check` column,
+/// so the value is bound as a boolean and not spliced as the literal `1`.
+#[allow(clippy::result_large_err)] // `ferris_core::Error` is the shared taxonomy
+async fn mark_all_read(pool: &Db, user_id: &str) -> ferris_core::Result<()> {
+    let table = ferris_schema::migration::document_table(NOTIFICATION)?;
+    let now = chrono::Utc::now().timestamp();
+    pool.execute(&ferris_db::Stmt::new(
+        format!(
+            "UPDATE {table} SET is_read = ?, modified = ?, modified_by = ? \
+             WHERE owner = ? AND is_read = ?"
+        ),
+        vec![
+            Value::from(true),
+            Value::from(now),
+            Value::string(user_id),
+            Value::string(user_id),
+            Value::from(false),
+        ],
+    ))
+    .await?;
+    Ok(())
+}
+
 /// `POST /api/notifications/read` — mark every notification of the signed-in
 /// user as read.
 pub async fn mark_notifications_read<S>(
@@ -141,36 +169,10 @@ where
     ferris_auth::AuthState: FromRef<S>,
     S: Send + Sync,
 {
-    let user_id = user.0.id.clone();
-    let engine = DocumentEngine::new(state.pool.clone());
-    let meta = effective_meta(&state.pool, NOTIFICATION)
-        .await
-        .ok()
-        .flatten();
-    let ctx = panel_context(NOTIFICATION, meta.as_ref());
-
-    let unread_query = ListQuery {
-        filters: HashMap::from([
-            ("user".to_string(), Value::from(user_id.as_str())),
-            ("is_read".to_string(), Value::from(false)),
-        ]),
-        ..Default::default()
-    };
-    let read_ctx = caller_context(NOTIFICATION, meta.as_ref(), &user.0);
-    let docs = engine
-        .list(&read_ctx, &unread_query)
-        .await
-        .map(|(docs, _)| docs)
-        .unwrap_or_default();
-
-    for doc in docs {
-        if let Some(name) = doc.get("name").and_then(|v| v.as_str()) {
-            let data = Value::from_json(serde_json::json!({ "is_read": true }));
-            // Best effort per row: one failure must not strand the rest.
-            if let Err(e) = engine.update(&ctx, name, data).await {
-                tracing::warn!(error = %e, name = name, "failed to mark notification read");
-            }
-        }
+    // Best effort, like the per-row loop it replaces: one failed bulk update
+    // must not turn the route into a 500 the client did not ask for.
+    if let Err(error) = mark_all_read(&state.pool, &user.0.id).await {
+        tracing::warn!(%error, user = %user.0.id, "failed to mark notifications read");
     }
 
     StatusCode::NO_CONTENT.into_response()
@@ -255,5 +257,54 @@ where
     match engine.delete(&ctx, &name).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => crate::router::error_response(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One `UPDATE` marks the recipient's unread rows and leaves everyone
+    /// else's feed alone. The owner column is the guard: a `Notification` is
+    /// owned by its recipient, so `user` in the predicate would be redundant
+    /// and the handler never passes a foreign id.
+    #[tokio::test]
+    async fn mark_all_read_updates_only_the_recipients_unread_rows() {
+        crate::core_doctypes::register_core_doctypes();
+        let pool = ferris_db::memory_db().await.unwrap();
+        for (recipient, title) in [
+            ("ada@example.com", "one"),
+            ("ada@example.com", "two"),
+            ("grace@example.com", "other"),
+        ] {
+            push_notification(&pool, recipient, title, "", "/desk")
+                .await
+                .unwrap();
+        }
+
+        mark_all_read(&pool, "ada@example.com").await.unwrap();
+
+        let engine = DocumentEngine::new(pool.clone());
+        let ctx = panel_context(NOTIFICATION, None);
+        let feed = |user: &str| ListQuery {
+            filters: HashMap::from([("user".to_string(), Value::from(user))]),
+            ..Default::default()
+        };
+
+        let (ada, _) = engine.list(&ctx, &feed("ada@example.com")).await.unwrap();
+        assert_eq!(ada.len(), 2);
+        assert!(
+            ada.iter()
+                .all(|doc| doc.get("is_read").and_then(Value::as_bool) == Some(true)),
+            "both of ada's notifications are read"
+        );
+
+        let (grace, _) = engine.list(&ctx, &feed("grace@example.com")).await.unwrap();
+        assert_eq!(grace.len(), 1);
+        assert_eq!(
+            grace[0].get("is_read").and_then(Value::as_bool),
+            Some(false),
+            "another user's notification is untouched"
+        );
     }
 }

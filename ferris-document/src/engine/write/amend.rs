@@ -11,7 +11,7 @@ use super::super::support::*;
 use super::super::*;
 use ferris_core::hooks::DocStatus;
 use ferris_core::permissions::Permission;
-use ferris_core::{Error, Result, ValidationError, Value};
+use ferris_core::{DocumentError, Error, Result, ValidationError, Value};
 
 impl DocumentEngine {
     /// Amend a cancelled document: read it with `Permission::Amend`, clone it
@@ -63,14 +63,38 @@ impl DocumentEngine {
         }) {
             doc.insert("amended_from".into(), Value::from(name));
         }
-        let amended_name = crate::naming::next_amend_name(&self.db, &ctx.doctype, name).await?;
-        doc.insert("name".into(), Value::from(amended_name));
         // The amendment name is engine-chosen; bypass DOC-16's rejection of a
         // caller-supplied name for series/counter doctypes.
-        self.insert_with_explicit_name(ctx, Value::Object(doc))
-            .await
+        //
+        // `next_amend_name` scans and then checks the candidate, so two
+        // concurrent amendments of the same source can pick the same suffix
+        // between the check and the INSERT. The loser sees `AlreadyExists`; a
+        // fresh scan then takes the next free number. A few retries are enough
+        // for the realistic contention (several amendments of one document) and
+        // never turn a genuine duplicate into a silent overwrite.
+        let mut attempt = 0_u32;
+        loop {
+            let amended_name = crate::naming::next_amend_name(&self.db, &ctx.doctype, name).await?;
+            doc.insert("name".into(), Value::from(amended_name));
+            match self
+                .insert_with_explicit_name(ctx, Value::Object(doc.clone()))
+                .await
+            {
+                Ok(copy) => return Ok(copy),
+                Err(Error::Document(DocumentError::AlreadyExists { .. }))
+                    if attempt < AMEND_NAME_RETRIES =>
+                {
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
+
+/// How many times [`DocumentEngine::amend`] re-scans the `NAME-<n>` chain after
+/// losing a race for the same suffix.
+const AMEND_NAME_RETRIES: u32 = 3;
 
 // Tests live next to the code because the A7 patch scope lists only this file;
 // the shared `engine::tests` modules are outside it.

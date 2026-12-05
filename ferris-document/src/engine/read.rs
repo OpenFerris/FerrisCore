@@ -17,6 +17,24 @@ use std::sync::RwLock;
 /// SQLite rejects every writer but one with `database is locked`.
 static ENSURE_TABLE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Hard ceiling on the rows the non-exhaustive list fallback will materialise.
+///
+/// The fallback filters in Rust because a predicate or a permission decision
+/// cannot reach SQL; the page itself is taken afterwards, so the scan cannot be
+/// limited to the requested page. This ceiling is what stops one list request
+/// over a large table from becoming an out-of-memory. Production is generous
+/// (a table that needs a Rust-side filter this large should be narrowed in the
+/// query); tests use a small value so the overflow path is cheap to exercise.
+#[cfg(not(test))]
+const MAX_LIST_SCAN: u32 = 50_000;
+#[cfg(test)]
+const MAX_LIST_SCAN: u32 = 10;
+
+/// The fallback scan cap, resolved at compile time.
+const fn max_list_scan() -> u32 {
+    MAX_LIST_SCAN
+}
+
 impl DocumentEngine {
     /// The document engine over `db`.
     ///
@@ -583,18 +601,29 @@ impl DocumentEngine {
                 only_names_in_rust = true;
             }
         }
+        // `true` when the owner-or-share union reached SQL, so `page_is_exhaustive`
+        // may stay true even with a non-empty `shared` set. A set too large for
+        // the backend's bind ceiling is not pushed and keeps the bounded Rust
+        // fallback instead.
+        let mut share_pushed = false;
         match scope {
             // `All` needs no narrowing; `PerRow` must not be narrowed here,
             // because a `WHERE owner = ?` would drop rows the policy allows to
-            // somebody who merely can also read their own. `Owner` likewise must
-            // not be narrowed when shares exist: a `WHERE owner = ?` would drop
-            // the documents the caller only reaches through a share (DOC8).
+            // somebody who merely can also read their own.
             ReadScope::Owner => {
                 let user = ctx.user.as_ref();
-                if let Some(user) = user
-                    && shared.is_empty()
-                {
-                    plan = plan.with_equality("owner", Value::string(&user.id))?;
+                if let Some(user) = user {
+                    if shared.is_empty() {
+                        plan = plan.with_equality("owner", Value::string(&user.id))?;
+                    } else if shared.len() <= 800 {
+                        // The common share case: `owner = ? OR name IN (...)`,
+                        // one disjunction, so SQL can own the page and the
+                        // total instead of materialising the table in Rust.
+                        // The 800 bound is the same ceiling `only_names` uses
+                        // for the smallest backend's variable limit.
+                        plan = plan.with_owner_or_names(&user.id, shared.iter().cloned())?;
+                        share_pushed = true;
+                    }
                 }
             }
             ReadScope::All | ReadScope::PerRow => {}
@@ -625,7 +654,7 @@ impl DocumentEngine {
         // SQL may own the page only when it also owns the count.
         let page_is_exhaustive = plan.is_complete()
             && scope != ReadScope::PerRow
-            && shared.is_empty()
+            && (shared.is_empty() || share_pushed)
             && !value_restricted
             && !only_names_in_rust;
 
@@ -677,10 +706,21 @@ impl DocumentEngine {
             };
             (documents, total, has_more)
         } else {
+            // The fallback cannot express the page's `LIMIT` (it filters in
+            // Rust first), so it bounds the scan instead: `cap + 1` rows are
+            // fetched, and the extra row is the overflow signal. The check runs
+            // before any child table is read, so an oversized scan costs one
+            // parent query, never a full materialisation of the children.
+            let cap = max_list_scan();
             let rows = self
                 .db
-                .fetch_all(&plan.select_all(&table, dialect)?)
+                .fetch_all(&plan.select_all_bounded(&table, dialect, cap)?)
                 .await?;
+            if rows.len() > cap as usize {
+                return Err(Error::Validation(ValidationError::Invalid(format!(
+                    "list scan for {doctype} exceeded {cap} rows; narrow the filters or add a User Permission predicate"
+                ))));
+            }
             // The owner column feeds the per-row decision; it travels beside the
             // document instead of inside it, so no value has to be cloned to
             // hydrate the children first.

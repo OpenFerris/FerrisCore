@@ -302,3 +302,78 @@ async fn an_explicit_name_beats_the_declared_strategy() {
         .unwrap();
     assert_eq!(created.get("name").and_then(|v| v.as_str()), Some("CHOSEN"));
 }
+
+/// The rule's counter is advanced by the database (`counter = counter + 1`), not
+/// read in Rust and written back. A sequential run must still produce
+/// `cnt-0001`, `cnt-0002`, `cnt-0003` with no gap or repeat; the atomic form is
+/// what keeps that true when two inserts race.
+#[tokio::test]
+async fn a_document_naming_rule_counter_advances_by_one() {
+    let db = ferris_db::memory_db().await.unwrap();
+    crate::naming::NamingSeriesStore::ensure_table(&db)
+        .await
+        .unwrap();
+    db.ensure_table(
+        "tabDocumentNamingRule",
+        &ferris_schema::migration::document_columns(),
+    )
+    .await
+    .unwrap();
+    for (name, ty) in [
+        ("disabled", "BOOLEAN"),
+        ("document_type", "VARCHAR(255)"),
+        ("priority", "BIGINT"),
+        ("prefix", "VARCHAR(255)"),
+        ("prefix_digits", "BIGINT"),
+        ("counter", "BIGINT"),
+        ("apply_if", "VARCHAR(255)"),
+        ("fieldname", "VARCHAR(255)"),
+    ] {
+        db.ensure_column(
+            "tabDocumentNamingRule",
+            &ferris_db::sql::Column::new(name, ty),
+        )
+        .await
+        .unwrap();
+    }
+    db.execute(&Stmt::new(
+        "INSERT INTO tabDocumentNamingRule \
+         (name, owner, docstatus, creation, modified, disabled, document_type, priority, \
+          prefix, prefix_digits, counter, apply_if, fieldname) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        vec![
+            Value::from("Counter tickets"),
+            Value::from("admin@local"),
+            Value::from(0i64),
+            Value::from(0i64),
+            Value::from(0i64),
+            Value::from(0i64),
+            Value::from("Ticket"),
+            Value::from(10i64),
+            Value::from("cnt-"),
+            Value::from(4i64),
+            Value::from(0i64),
+            Value::from("Fieldname"),
+            Value::from("urgent"),
+        ],
+    ))
+    .await
+    .unwrap();
+
+    let engine = DocumentEngine::new(db);
+    let ctx = EngineContext::new("Ticket", "").allow_anonymous(true);
+    for expected in ["cnt-0001", "cnt-0002", "cnt-0003"] {
+        let created = engine
+            .create(
+                &ctx,
+                ferris_core::value!({ "urgent": 1, "title": expected }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            created.get("name").and_then(Value::as_str),
+            Some(expected),
+            "the rule counter must advance exactly once per document"
+        );
+    }
+}

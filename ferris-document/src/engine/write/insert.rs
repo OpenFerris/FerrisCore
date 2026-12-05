@@ -397,25 +397,20 @@ impl DocumentEngine {
         .await
     }
 
-    /// [`Self::prepare_insert`] with an explicit `check_create` flag.
+    /// [`Self::prepare_insert`] with the `DocType`'s physical shape already
+    /// resolved.
     ///
-    /// The `Permission::Create` gate is skipped only for the framework's own
-    /// Single-DocType materialisation (`check_create = false`); every other
-    /// insert checks it, exactly as before.
-    ///
-    /// `naming` is the sink a minted `name` is drawn from. Pass the pool
-    /// (`WriteSink::Db`) for a standalone insert; when the insert happens inside
-    /// `apply`'s open transaction, pass that same transaction so the naming
-    /// counter participates in the batch instead of opening a second connection
-    /// (the DOC1 deadlock on a one-connection pool). The caller must have ensured
-    /// `tab_series` before opening the transaction.
-    pub(super) async fn prepare_insert_checked(
+    /// `apply` resolves one shape per op **before** opening its transaction and
+    /// passes it here, so preparing an insert inside the batch does not resolve
+    /// the metadata again (which may touch a second connection or run DDL on a
+    /// one-connection pool).
+    pub(super) async fn prepare_insert_checked_with_shape(
         &self,
         ctx: &EngineContext<'_>,
         forced_owner: Option<&str>,
         data: Value,
-        check_create: bool,
         naming: &mut WriteSink<'_>,
+        shape: &std::sync::Arc<DocShape>,
     ) -> Result<PreparedInsert> {
         self.prepare_insert_checked_with(
             ctx,
@@ -423,9 +418,9 @@ impl DocumentEngine {
             data,
             naming,
             InsertMode {
-                check_create,
+                check_create: true,
                 allow_explicit_name: false,
-                shape: None,
+                shape: Some(shape),
             },
         )
         .await
@@ -454,7 +449,11 @@ impl DocumentEngine {
         // *is* allowed, the Frappe order below is unchanged: naming →
         // `before_validate` → `validate` → `before_insert`.
         if check_create {
-            self.authorize(ctx, "", None, Permission::Create).await?;
+            // On the naming sink, so an insert prepared inside `apply`'s
+            // transaction reads `tab_share` on that same connection instead of
+            // opening a second one.
+            self.authorize_via(naming, ctx, "", None, Permission::Create)
+                .await?;
         }
         let shape = match shape {
             Some(shape) => std::sync::Arc::clone(shape),

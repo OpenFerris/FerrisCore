@@ -563,6 +563,19 @@ pub async fn load_workspaces_for(pool: &Db, viewer: Option<&User>) -> Result<Vec
 ///
 /// Returns the engine error when `tabWorkspace` cannot be read.
 pub async fn load_pages(pool: &Db) -> Result<Vec<StoredWorkspace>> {
+    load_pages_named(pool, None).await
+}
+
+/// [`load_pages`] with an optional `name = ?` filter.
+///
+/// `Some(name)` is the single-page read: the filter is a `name` predicate, so
+/// SQL answers it and the engine never materialises the other workspaces. The
+/// public [`load_pages`] keeps the unfiltered behaviour for the list callers.
+///
+/// # Errors
+///
+/// Returns the engine error when `tabWorkspace` cannot be read.
+async fn load_pages_named(pool: &Db, name: Option<&str>) -> Result<Vec<StoredWorkspace>> {
     let meta = ferris_schema::get_doctype(WORKSPACE);
     let ctx = context(meta.as_deref());
     let engine = DocumentEngine::new(pool.clone());
@@ -570,16 +583,19 @@ pub async fn load_pages(pool: &Db) -> Result<Vec<StoredWorkspace>> {
     // the `total` below is what says whether that page was the whole table.
     // LOGIC-03: this used to silently return the first 20 workspaces when an
     // install had more, so later tiles disappeared from the Desk.
-    let (mut documents, total) = engine
-        .list(
-            &ctx,
-            &ListQuery {
-                limit: None,
-                ..Default::default()
-            },
-        )
-        .await?;
-    if (documents.len() as u64) < total {
+    let mut query = ListQuery {
+        limit: None,
+        ..Default::default()
+    };
+    if let Some(name) = name {
+        query
+            .filters
+            .insert("name".to_string(), Value::string(name));
+    }
+    let (mut documents, total) = engine.list(&ctx, &query).await?;
+    // A named read asks for at most one row; only the full list needs the
+    // second, wider request when the default page was not the whole table.
+    if name.is_none() && (documents.len() as u64) < total {
         let limit = u32::try_from(total).unwrap_or(u32::MAX);
         let (all, _) = engine
             .list(
@@ -647,7 +663,7 @@ pub async fn load_page(
     name: &str,
     viewer: Option<&User>,
 ) -> Result<Option<StoredWorkspace>> {
-    let page = load_pages(pool)
+    let page = load_pages_named(pool, Some(name))
         .await?
         .into_iter()
         .find(|page| page.spec.name == name);
@@ -1371,6 +1387,42 @@ mod tests {
 
         let loaded = load_workspaces(&db).await.unwrap();
         assert_eq!(loaded.len(), specs.len());
+    }
+
+    /// A single-page read asks SQL for the one `name` instead of loading every
+    /// workspace and searching in Rust. The page is still found when it sorts
+    /// past the engine's default page size.
+    #[tokio::test]
+    async fn a_named_page_read_filters_by_name() {
+        register_workspace_metas();
+        let db = ferris_db::memory_db().await.unwrap();
+        let specs: Vec<WorkspaceSpec> = (0..25)
+            .map(|index| {
+                let mut spec = sample();
+                spec.name = format!("named-probe-{index:02}");
+                spec.label = format!("Named Probe {index:02}");
+                spec
+            })
+            .collect();
+        let report = seed_specs(&db, &specs).await;
+        assert!(report.warnings.is_empty(), "{report:?}");
+
+        let pages = load_pages_named(&db, Some("named-probe-24")).await.unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].spec.name, "named-probe-24");
+
+        let page = load_page(&db, "named-probe-24", None).await.unwrap();
+        assert_eq!(
+            page.expect("the named page is readable").spec.name,
+            "named-probe-24"
+        );
+        assert!(
+            load_page(&db, "named-probe-missing", None)
+                .await
+                .unwrap()
+                .is_none(),
+            "a missing name is None, not the first page"
+        );
     }
 
     #[tokio::test]

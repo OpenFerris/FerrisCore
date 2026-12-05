@@ -28,7 +28,9 @@ use crate::sql::Upsert;
 use ferris_core::{Error, Result, Value};
 use sqlx::{Decode, MySql, Postgres, Sqlite, Type};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// A statement bound for execution.
@@ -142,14 +144,55 @@ pub struct Db {
 /// Source of [`Db::id`] values.
 static NEXT_DB_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Serializes schema writes (DDL) process-wide.
+/// Serializes schema writes (DDL) per database.
 ///
 /// Several cold requests can create lazily-ensured tables or add columns at the
 /// same time. SQLite allows one writer and rejects the rest with
 /// `database is locked`; PostgreSQL can deadlock on concurrent `ALTER TABLE`.
-/// DDL is rare, so one async mutex is cheap and makes the schema path
-/// deterministic.
-static DDL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// DDL is rare, so one async mutex per database is cheap and makes the schema
+/// path deterministic. Keying on [`Db::id`] keeps tenants (or a test) from
+/// blocking another database's schema work for the price of one `HashMap`
+/// entry per open database.
+static DDL_LOCKS: LazyLock<Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The DDL lock for `id`, creating it on first use.
+fn ddl_lock(id: u64) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = DDL_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    locks
+        .entry(id)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// How long a `table_exists` answer is trusted before the catalogue is read
+/// again. The lazy schema path asks repeatedly within one request; a few
+/// seconds of staleness after an out-of-band `CREATE TABLE` is harmless because
+/// every framework DDL helper invalidates the entry.
+const TABLE_EXISTS_TTL: Duration = Duration::from_secs(30);
+
+/// Short-TTL `(database, table) -> exists` cache.
+static TABLE_EXISTS: LazyLock<Mutex<HashMap<(u64, String), (bool, Instant)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// A cached answer for `(id, table)`, when it is still fresh.
+fn table_exists_cached(id: u64, table: &str) -> Option<bool> {
+    let cache = TABLE_EXISTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (exists, recorded) = cache.get(&(id, table.to_string()))?;
+    (recorded.elapsed() < TABLE_EXISTS_TTL).then_some(*exists)
+}
+
+/// Record the catalogue answer for `(id, table)`.
+fn table_exists_store(id: u64, table: &str, exists: bool) {
+    let mut cache = TABLE_EXISTS.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.insert((id, table.to_string()), (exists, Instant::now()));
+}
+
+/// Drop every cached table answer for `id` after a schema change.
+fn invalidate_table_cache(id: u64) {
+    let mut cache = TABLE_EXISTS.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.retain(|(key, _), _| *key != id);
+}
 
 impl std::fmt::Debug for Db {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -312,12 +355,16 @@ impl Db {
     /// Dialect-aware DDL needs this: a table plus its indexes is more than one
     /// statement.
     pub async fn execute_script(&self, sql: &str) -> Result<()> {
-        let _guard = DDL_LOCK.lock().await;
+        let lock = ddl_lock(self.id);
+        let _guard = lock.lock().await;
         let result = match &self.pool {
             DbPool::Sqlite(pool) => driver::script::<Sqlite, _>(pool, sql).await,
             DbPool::Postgres(pool) => driver::script::<Postgres, _>(pool, sql).await,
             DbPool::MySql(pool) => driver::script::<MySql, _>(pool, sql).await,
         };
+        // A script may contain `CREATE`/`DROP`, and may have run some of its
+        // statements before failing; the catalogue answer is no longer safe.
+        invalidate_table_cache(self.id);
         if let Err(error) = &result {
             tracing::debug!(statement = sql, %error, "script failed");
         }
@@ -431,9 +478,14 @@ impl Db {
 
     /// Create `table` if absent.
     pub async fn ensure_table(&self, table: &str, columns: &[crate::sql::Column]) -> Result<()> {
-        let _guard = DDL_LOCK.lock().await;
+        let lock = ddl_lock(self.id);
+        let _guard = lock.lock().await;
         let sql = crate::sql::create_table(self.dialect, table, columns)?;
-        self.execute(&Stmt::raw(sql)).await.map(|_| ())
+        self.execute(&Stmt::raw(sql)).await.map(|_| ())?;
+        // The table exists now; a cached `false` must not outlive the
+        // statement that created it.
+        invalidate_table_cache(self.id);
+        Ok(())
     }
 
     /// Whether `table` exists.
@@ -444,6 +496,9 @@ impl Db {
     /// keeps its catalogue in a different place, so the dialect decides which
     /// query answers it.
     pub async fn table_exists(&self, table: &str) -> Result<bool> {
+        if let Some(exists) = table_exists_cached(self.id, table) {
+            return Ok(exists);
+        }
         let sql = match self.dialect {
             Dialect::SQLite => "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
             Dialect::MySQL => {
@@ -458,7 +513,9 @@ impl Db {
         let row = self
             .fetch_optional(&Stmt::new(sql, vec![Value::from(table)]))
             .await?;
-        Ok(row.is_some())
+        let exists = row.is_some();
+        table_exists_store(self.id, table, exists);
+        Ok(exists)
     }
 
     /// Drop `table`, if it exists.
@@ -475,11 +532,14 @@ impl Db {
     /// An invalid table name or a database failure from the `DROP TABLE`.
     #[allow(clippy::result_large_err)] // `ferris_core::Error` is the shared taxonomy.
     pub async fn drop_table(&self, table: &str) -> Result<()> {
-        let _guard = DDL_LOCK.lock().await;
+        let lock = ddl_lock(self.id);
+        let _guard = lock.lock().await;
         let quoted = crate::sql::Ident::new(table)?.quote(self.dialect);
         self.execute(&Stmt::raw(format!("DROP TABLE IF EXISTS {quoted}")))
             .await
-            .map(|_| ())
+            .map(|_| ())?;
+        invalidate_table_cache(self.id);
+        Ok(())
     }
 
     /// Create index `name` if absent.
@@ -493,7 +553,8 @@ impl Db {
         columns: &[&str],
         unique: bool,
     ) -> Result<()> {
-        let _guard = DDL_LOCK.lock().await;
+        let lock = ddl_lock(self.id);
+        let _guard = lock.lock().await;
         let sql = crate::sql::ensure_index(self.dialect, name, table, columns, unique)?;
         match self.execute(&Stmt::raw(sql)).await {
             Ok(_) => Ok(()),
@@ -516,7 +577,8 @@ impl Db {
         field: &str,
         unique: bool,
     ) -> Result<()> {
-        let _guard = DDL_LOCK.lock().await;
+        let lock = ddl_lock(self.id);
+        let _guard = lock.lock().await;
         for sql in crate::sql::ensure_json_index(self.dialect, name, table, field, unique)? {
             match self.execute(&Stmt::raw(sql)).await {
                 Ok(_) => {}
@@ -540,7 +602,8 @@ impl Db {
     /// is consumed and reported as success.
     #[allow(clippy::result_large_err)] // the crate-wide `Error` type is intentionally unchanged
     pub async fn ensure_column(&self, table: &str, column: &crate::sql::Column) -> Result<()> {
-        let _guard = DDL_LOCK.lock().await;
+        let lock = ddl_lock(self.id);
+        let _guard = lock.lock().await;
         let sql = crate::sql::add_column(self.dialect, table, column)?;
         match self.execute(&Stmt::raw(sql)).await {
             Ok(_) => Ok(()),

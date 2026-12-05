@@ -10,28 +10,16 @@ use crate::dialect::Dialect;
 use crate::exec::{Db, open_pool};
 use ferris_core::{DatabaseConfig, DatabaseType, Error, Result};
 
-/// The single-writer ceiling of a SQLite pool.
-///
-/// SQLite serializes writers at the file level: a second connection that wants
-/// to write while the first holds the lock waits on `busy_timeout`, and that
-/// wait is what shows up as "database is locked" in the API while a worker or
-/// the scheduler is writing. One connection per process removes the race; the
-/// worker and the scheduler share the server's pool, so they queue behind the
-/// same session. PostgreSQL and MySQL keep their configured size.
-pub const SQLITE_SINGLE_WRITER_CONNECTIONS: u32 = 1;
-
 /// The number of connections a pool may actually open for `config`.
 ///
-/// This is the value the driver applies, which is not always the configured
-/// `max_connections`: SQLite is capped at
-/// [`SQLITE_SINGLE_WRITER_CONNECTIONS`]. Callers that report the effective
-/// limit (notably `ferris doctor`) must use this rather than the raw config.
+/// SQLite is no longer capped at one connection: WAL lets any number of readers
+/// run alongside a single writer, and the writer waits on `busy_timeout`
+/// instead of failing with "database is locked". Every backend therefore uses
+/// the configured size. Callers that report the effective limit (notably
+/// `ferris doctor`) must use this rather than the raw config for consistency.
 #[must_use]
-pub fn effective_max_connections(config: &DatabaseConfig) -> u32 {
-    match config.r#type {
-        DatabaseType::SQLite => config.max_connections.min(SQLITE_SINGLE_WRITER_CONNECTIONS),
-        DatabaseType::Postgres | DatabaseType::MySQL => config.max_connections,
-    }
+pub const fn effective_max_connections(config: &DatabaseConfig) -> u32 {
+    config.max_connections
 }
 
 /// Create a pool from `config`, ready to use.
@@ -62,15 +50,41 @@ pub fn database_url(config: &DatabaseConfig) -> String {
         DatabaseType::SQLite => {
             // `:memory:` must use sqlx's special `sqlite::memory:` URL,
             // otherwise a file literally named `:memory:` is created.
-            // `connection_url()` already covers that case; the file variant
-            // adds `mode=rwc` so a missing database file is created.
+            // `connection_url()` already covers that case.
             if config.name.is_empty() || config.name == ":memory:" {
-                "sqlite::memory:".to_string()
+                return "sqlite::memory:".to_string();
+            }
+            // A configured name may already be a URL (`sqlite://…`, `file:…`);
+            // prefixing it again produced `sqlite://sqlite://…`, a path that
+            // does not exist. `connection_url()` knows the difference and also
+            // leaves a plain path as `sqlite://<path>`.
+            let url = if config.name.contains("://") || config.name.starts_with("file:") {
+                config.connection_url()
             } else {
-                format!("sqlite://{}?mode=rwc", config.name)
+                format!("sqlite://{}", config.name)
+            };
+            // `mode=rwc` is what makes a missing file appear. Append it only
+            // when the URL does not already select a different open mode.
+            if url_query_has(&url, "mode") {
+                url
+            } else {
+                let separator = if url.contains('?') { '&' } else { '?' };
+                format!("{url}{separator}mode=rwc")
             }
         }
     }
+}
+
+/// Whether `url` already carries the query parameter `key`.
+///
+/// A URL's query is the part after the first `?`; parameters are separated by
+/// `&`. Only the parameter name matters here, not its value.
+fn url_query_has(url: &str, key: &str) -> bool {
+    url.split_once('?').is_some_and(|(_, query)| {
+        query
+            .split('&')
+            .any(|pair| pair.split_once('=').map_or(pair, |(name, _)| name) == key)
+    })
 }
 
 /// Open a pool without running migrations.

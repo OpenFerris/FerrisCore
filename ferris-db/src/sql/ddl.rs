@@ -207,17 +207,51 @@ fn is_text_type(ty: &str) -> bool {
 ///
 /// A name already qualified as `idx_<table>_…` is returned unchanged, so a
 /// caller may pass either form and repeated DDL stays idempotent.
+///
+/// The rendered name is capped at [`MAX_INDEX_NAME`] characters. A long
+/// `DocType` name (or a long field name on it) used to push the qualified name
+/// past the 63/64-byte identifier limit of Postgres/MySQL, where the statement
+/// was rejected at runtime. Truncation keeps the `idx_` prefix and appends the
+/// first eight hex digits of the SHA-256 of the full name, so two tables with
+/// the same long prefix still get distinct, stable index names.
 fn qualified_index_name(table: &Ident, name: &str) -> Result<String> {
     let name = Ident::new(name)?;
     let name = name.as_str();
     let prefix = format!("idx_{}_", table.as_str());
-    if name.starts_with(&prefix) {
-        return Ok(name.to_string());
+    let qualified = if name.starts_with(&prefix) {
+        name.to_string()
+    } else {
+        // Drop the redundant `idx_` of a caller-supplied short name so
+        // `idx_owner` becomes `idx_tabToDo_owner`, not `idx_tabToDo_idx_owner`.
+        let short = name.strip_prefix("idx_").unwrap_or(name);
+        format!("{prefix}{short}")
+    };
+    Ok(fit_index_name(&qualified))
+}
+
+/// The longest index name the framework emits.
+///
+/// Postgres truncates identifiers at 63 bytes and MySQL at 64; staying under
+/// both keeps the name we validate identical to the name the server stores.
+const MAX_INDEX_NAME: usize = 60;
+
+/// Shorten `name` to [`MAX_INDEX_NAME`] characters, keeping it unique and valid.
+///
+/// The suffix is `<hash8>` over the full name, so the mapping is deterministic
+/// and collision-resistant for the names in one schema.
+fn fit_index_name(name: &str) -> String {
+    if name.chars().count() <= MAX_INDEX_NAME {
+        return name.to_string();
     }
-    // Drop the redundant `idx_` of a caller-supplied short name so
-    // `idx_owner` becomes `idx_tabToDo_owner`, not `idx_tabToDo_idx_owner`.
-    let short = name.strip_prefix("idx_").unwrap_or(name);
-    Ok(format!("{prefix}{short}"))
+    let hash = crate::exec::sha256_hex(name);
+    let suffix = &hash[..8];
+    // One character for the joining underscore.
+    let keep = MAX_INDEX_NAME - suffix.len() - 1;
+    let mut fitted = String::with_capacity(MAX_INDEX_NAME);
+    fitted.extend(name.chars().take(keep));
+    fitted.push('_');
+    fitted.push_str(suffix);
+    fitted
 }
 
 /// The statement that creates `name` on `table` if it is absent.

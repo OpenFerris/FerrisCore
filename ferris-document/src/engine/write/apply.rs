@@ -99,38 +99,29 @@ impl DocumentEngine {
                 op.ctx.doctype
             ))));
         }
-        // Ensure every table and resolve the shared cascade set *before*
-        // opening the transaction: a DDL statement must never run inside it.
+        // Ensure every table and resolve one physical shape per op *before*
+        // opening the transaction: a DDL statement must never run inside it, and
+        // a metadata read that needs a second connection must not run while this
+        // one is checked out. The shapes also travel into the write loop, so
+        // prepare/read/update/transition all share the same resolved columns.
+        let mut shapes = Vec::with_capacity(ops.len());
         for op in &ops {
             self.ensure_table_with(&op.ctx.doctype, op.ctx.meta).await?;
             super::fetch::warm(self, op.ctx.meta).await?;
+            shapes.push(std::sync::Arc::new(
+                DocShape::resolve(&self.db, &op.ctx.doctype, self.db.dialect(), op.ctx.meta)
+                    .await?,
+            ));
         }
         // `tab_series` too: an `Upsert` that lands as an insert mints a name
-        // inside the transaction (see `prepare_insert_checked`), and the naming
-        // counter's table must already exist because `bump_via` deliberately
-        // runs no DDL.
+        // inside the transaction, and the naming counter's table must already
+        // exist because `bump_via` deliberately runs no DDL.
         crate::naming::NamingSeriesStore::ensure_table(&self.db).await?;
         // `tab_version` as well, when history is recorded: created here so it is
         // seen by `existing_side_tables` (a delete op then cascades it) and so
         // the in-transaction recording runs no DDL (DOC7).
         self.ensure_runtime_tables().await?;
         let side_tables = self.existing_side_tables().await?;
-        // A transition resolves its physical shape before the transaction, like
-        // `set_docstatus` does: resolving it may query metadata on a second
-        // connection, which a one-connection pool cannot serve while the
-        // transaction holds the only one. The table-ensure loop above warms the
-        // cache for a stored DocType, but a transition does not go through
-        // `update_via`, so resolve explicitly.
-        let mut transition_shapes: Vec<Option<DocShape>> = Vec::with_capacity(ops.len());
-        for op in &ops {
-            transition_shapes.push(match &op.op {
-                ApplyKind::Submit { .. } | ApplyKind::Cancel { .. } => Some(
-                    DocShape::resolve(&self.db, &op.ctx.doctype, self.db.dialect(), op.ctx.meta)
-                        .await?,
-                ),
-                _ => None,
-            });
-        }
 
         let mut tx = self.db.begin().await?;
         // A key that is already recorded never re-enters the write path: the
@@ -150,7 +141,7 @@ impl DocumentEngine {
             references: HashMap::new(),
         };
         let result = self
-            .apply_all(&mut tx, &ops, &side_tables, &transition_shapes, &mut batch)
+            .apply_all(&mut tx, &ops, &side_tables, &shapes, &mut batch)
             .await;
         match result {
             Ok(()) => {
@@ -209,7 +200,7 @@ impl DocumentEngine {
         tx: &mut Tx,
         ops: &'a [ApplyOp<'m>],
         side_tables: &[String],
-        transition_shapes: &[Option<DocShape>],
+        shapes: &[std::sync::Arc<DocShape>],
         batch: &mut BatchWrites<'a, 'm>,
     ) -> Result<()> {
         for (index, op) in ops.iter().enumerate() {
@@ -226,7 +217,13 @@ impl DocumentEngine {
                     let data = resolve_body_refs(data.clone(), &batch.references)?;
                     let mut sink = WriteSink::Tx(&mut *tx);
                     let prepared = self
-                        .prepare_insert_checked(&op.ctx, None, data, true, &mut sink)
+                        .prepare_insert_checked_with_shape(
+                            &op.ctx,
+                            None,
+                            data,
+                            &mut sink,
+                            &shapes[index],
+                        )
                         .await?;
                     let document = insert_row(&mut sink, &prepared, &op.ctx).await?;
                     let name = document
@@ -257,7 +254,9 @@ impl DocumentEngine {
                     check_new_reference(op.reference.as_deref(), &batch.references)?;
                     let data = resolve_body_refs(data.clone(), &batch.references)?;
                     let mut sink = WriteSink::Tx(&mut *tx);
-                    let (document, kind) = self.apply_upsert(&mut sink, &op.ctx, data).await?;
+                    let (document, kind) = self
+                        .apply_upsert(&mut sink, &op.ctx, data, &shapes[index])
+                        .await?;
                     let name = document
                         .get("name")
                         .and_then(Value::as_str)
@@ -282,7 +281,14 @@ impl DocumentEngine {
                     let mut sink = WriteSink::Tx(&mut *tx);
                     let table = table_name(&op.ctx.doctype)?;
                     let updated = self
-                        .update_via(&mut sink, &table, &op.ctx, &name, data)
+                        .update_via_with_shape(
+                            &mut sink,
+                            &table,
+                            &op.ctx,
+                            &name,
+                            data,
+                            &shapes[index],
+                        )
                         .await?;
                     batch.deferred.push(DeferredWrite {
                         ctx: &op.ctx,
@@ -307,7 +313,7 @@ impl DocumentEngine {
                     batch.deleted.push(Some(removed));
                 }
                 ApplyKind::Submit { .. } | ApplyKind::Cancel { .. } => {
-                    self.apply_transition(tx, op, transition_shapes[index].as_ref(), batch)
+                    self.apply_transition(tx, op, shapes[index].as_ref(), batch)
                         .await?;
                 }
             }
@@ -325,7 +331,7 @@ impl DocumentEngine {
         &self,
         tx: &mut Tx,
         op: &'a ApplyOp<'m>,
-        shape: Option<&DocShape>,
+        shape: &DocShape,
         batch: &mut BatchWrites<'a, 'm>,
     ) -> Result<()> {
         let (name_field, target) = match &op.op {
@@ -339,12 +345,6 @@ impl DocumentEngine {
         };
         let name = resolve_reference(name_field, op.reference.as_deref(), &batch.references)?;
         let table = table_name(&op.ctx.doctype)?;
-        let Some(shape) = shape else {
-            // The pre-transaction pass fills one shape per transition; a
-            // `None` here is a caller bug, reported instead of panicking on a
-            // request path.
-            return Err(invalid("a lifecycle op is missing its resolved shape"));
-        };
         let document = self
             .set_docstatus_in_tx(tx, &op.ctx, &table, &name, target, shape)
             .await?;
@@ -371,6 +371,7 @@ impl DocumentEngine {
         sink: &mut WriteSink<'_>,
         ctx: &EngineContext<'_>,
         data: Value,
+        shape: &std::sync::Arc<DocShape>,
     ) -> Result<(Value, DeferredKind)> {
         if is_single(ctx) {
             return Err(Error::Document(
@@ -384,19 +385,23 @@ impl DocumentEngine {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        match read_row_via(sink, &self.db, &ctx.doctype, &name, ctx.meta).await {
+        // The batch resolved this shape before it opened the transaction, so
+        // both the read and whichever write follows use the same columns.
+        match read_row_with_shape_via(sink, shape.as_ref(), &ctx.doctype, &name).await {
             Ok(_) => {
                 let table = table_name(&ctx.doctype)?;
                 let UpdatedDocument {
                     document,
                     submitted,
                     changed,
-                } = self.update_via(sink, &table, ctx, &name, data).await?;
+                } = self
+                    .update_via_with_shape(sink, &table, ctx, &name, data, shape.as_ref())
+                    .await?;
                 Ok((document, DeferredKind::Update { submitted, changed }))
             }
             Err(Error::Document(DocumentError::NotFound { .. })) => {
                 let prepared = self
-                    .prepare_insert_checked(ctx, None, data, true, sink)
+                    .prepare_insert_checked_with_shape(ctx, None, data, sink, shape)
                     .await?;
                 let document = insert_row(sink, &prepared, ctx).await?;
                 let name = document

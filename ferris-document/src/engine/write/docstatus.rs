@@ -128,8 +128,14 @@ impl DocumentEngine {
             DocStatus::Cancelled => Permission::Cancel,
             DocStatus::Draft => Permission::Amend,
         };
-        self.authorize(ctx, name, authz_owner(ctx, owner_column.as_deref()), action)
-            .await?;
+        self.authorize_via(
+            &mut WriteSink::Tx(&mut *tx),
+            ctx,
+            name,
+            authz_owner(ctx, owner_column.as_deref()),
+            action,
+        )
+        .await?;
         // A transition is a save of the row the caller read, so a stale
         // `modified` must be refused before the lifecycle hooks run.
         super::check_expected_version(ctx, &ctx.doctype, name, &current)?;

@@ -10,13 +10,19 @@ use super::meta::context;
 use super::query::{neighbor, normalize_order_by};
 use super::{effective_meta, ensure_readable, validate_doctype, validate_name};
 
-/// `DocTypes` whose rows change the *effective* metadata.
+/// `DocTypes` whose rows change the *effective* metadata or the wire payload.
 ///
 /// `Custom Field` and `Property Setter` normally go through
 /// `CustomizationStore`, which invalidates the cache itself. The Desk can also
 /// write them through this generic path, and `Custom DocPerm` only exists here,
 /// so a successful write must drop the metadata cache rather than leave a
 /// merge that no longer matches the rows (PERF-03).
+///
+/// `DocType Action`, `DocType Link` and `Permission Type` are folded into
+/// `dyn_meta` by `ferris_schema::registry::dyn_meta`, whose cache is keyed by
+/// the same generation. Editing one of those rows here must drop that payload
+/// too, or the next request would serve the actions/links/permissions read
+/// before the write.
 const META_DOCTYPES: &[&str] = &[
     "Custom Field",
     "Property Setter",
@@ -24,11 +30,16 @@ const META_DOCTYPES: &[&str] = &[
     // Runtime `DocPerm` rows participate in `effective_meta`'s field rules
     // (permission levels), so a generic write must drop the cached merge.
     "DocPerm",
+    // Stored metadata the `/api/doctype/meta` payload projects.
+    "DocType Action",
+    "DocType Link",
+    "Permission Type",
 ];
 
-/// Drop the cached effective metadata after a write to [`META_DOCTYPES`].
+/// Drop the cached effective metadata and wire payload after a write to
+/// [`META_DOCTYPES`].
 ///
-/// The cache is keyed per `DocType`, but a `Custom DocPerm` body carries its
+/// The caches are keyed per `DocType`, but a `Custom DocPerm` body carries its
 /// parent only inside the document, and update/delete do not always have it;
 /// invalidating everything is rare and cheap next to serving a stale merge.
 fn invalidate_meta_after_write(doctype: &str) {

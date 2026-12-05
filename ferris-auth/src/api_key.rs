@@ -28,7 +28,7 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use ferris_core::{AuthError, DocumentError, Error, Map, Result, ValidationError, Value};
-use ferris_db::Db;
+use ferris_db::{Db, Stmt, sql::Ident};
 use ferris_document::{DocumentEngine, ListQuery};
 use parking_lot::RwLock;
 use rand::RngCore;
@@ -485,13 +485,32 @@ impl ApiKeyManager {
         };
         let meta = crate::doctypes::api_key_meta();
         let ctx = system_context(&meta);
-        let query = ListQuery {
-            filters: HashMap::from([("key".to_string(), Value::from(key))]),
-            limit: Some(1),
-            ..ListQuery::default()
+        // This used to be `engine.list`, i.e. a page SELECT plus a COUNT on the
+        // authentication hot path. `key` owns a unique index
+        // (`idx_api_key_key_unique`), so the identifier is resolved with one
+        // indexed lookup; the document itself is still read through the engine
+        // so permlevels, field redaction and column decoding stay in one place.
+        let table = engine.ensure_table(DOCTYPE).await?;
+        let dialect = engine.db().dialect();
+        let table = Ident::new(&table)?.quote(dialect);
+        let column = Ident::new("key")?.quote(dialect);
+        let row = engine
+            .db()
+            .fetch_optional(&Stmt::new(
+                format!("SELECT name FROM {table} WHERE {column} = ? LIMIT 1"),
+                vec![Value::from(key)],
+            ))
+            .await?;
+        let Some(name) = row.and_then(|row| row.opt_str("name")) else {
+            return Ok(None);
         };
-        let (documents, _) = engine.list(&ctx, &query).await?;
-        documents.first().map(from_document).transpose()
+        match engine.get(&ctx, &name).await {
+            Ok(document) => Ok(Some(from_document(&document)?)),
+            // Deleted between the lookup and the read: unknown key, not an
+            // error (the revocation path must keep answering `None`).
+            Err(Error::Document(DocumentError::NotFound { .. })) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -503,3 +522,61 @@ impl Default for ApiKeyManager {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+
+    /// The direct lookup resolves the row whose `key` matches — not merely the
+    /// first row of the table — and each key still verifies with its own
+    /// secret. This is the security property the `engine.list` call provided
+    /// by filtering; the indexed lookup must preserve it.
+    #[tokio::test]
+    async fn keys_resolve_by_their_own_public_key() {
+        let manager = ApiKeyManager::with_db(ferris_db::memory_db().await.unwrap());
+        manager.init().await.unwrap();
+        let (first, first_secret) = manager
+            .create("first@example.com", None, None)
+            .await
+            .unwrap();
+        let (second, second_secret) = manager
+            .create("second@example.com", None, None)
+            .await
+            .unwrap();
+
+        let found = manager
+            .find_by_key(&second.key)
+            .await
+            .unwrap()
+            .expect("the second key resolves");
+        assert_eq!(found.id, second.id);
+        assert_eq!(found.user, "second@example.com");
+
+        assert!(
+            manager.find_by_key("not-a-key").await.unwrap().is_none(),
+            "an unknown key is not found"
+        );
+
+        // A secret stays bound to the key it was issued for.
+        let verified = manager
+            .verify(&first.key, &first_secret)
+            .await
+            .unwrap()
+            .expect("the first key verifies with its own secret");
+        assert_eq!(verified.user, "first@example.com");
+        assert!(
+            manager
+                .verify(&first.key, &second_secret)
+                .await
+                .unwrap()
+                .is_none(),
+            "another key's secret must not authenticate"
+        );
+        let verified = manager
+            .verify(&second.key, &second_secret)
+            .await
+            .unwrap()
+            .expect("the second key verifies with its own secret");
+        assert_eq!(verified.user, "second@example.com");
+    }
+}
