@@ -79,8 +79,19 @@ const LINK_COLUMNS: &[&str] = &[
 ];
 const PERMISSION_TYPE_COLUMNS: &[&str] = &["name", "document_type", "perm_type"];
 
-/// Every row of `table` as a document built from `columns`.
-async fn table_rows(pool: &Db, table: &str, columns: &[&str]) -> Result<Vec<Value>> {
+/// Every row of `table` matching `filter` as a document built from `columns`.
+///
+/// `filter` is a `WHERE` fragment with `?` placeholders plus its bound values.
+/// It is always a compile-time string (never user input); the value is bound,
+/// so the query stays parameterised. A filter is what keeps these reads off the
+/// whole table: the stored metadata tables are shared by every `DocType`, and
+/// only one `DocType`'s rows are ever projected into a payload.
+async fn table_rows(
+    pool: &Db,
+    table: &str,
+    columns: &[&str],
+    filter: Option<(&str, Vec<Value>)>,
+) -> Result<Vec<Value>> {
     if !pool.table_exists(table).await? {
         return Ok(Vec::new());
     }
@@ -90,12 +101,14 @@ async fn table_rows(pool: &Db, table: &str, columns: &[&str]) -> Result<Vec<Valu
         .collect::<std::result::Result<Vec<_>, _>>()?
         .join(", ");
     let quoted = Ident::new(table)?.quote(pool.dialect());
-    let rows = pool
-        .fetch_all(&Stmt::new(
-            format!("SELECT {select} FROM {quoted} ORDER BY name"),
-            Vec::new(),
-        ))
-        .await?;
+    let (sql, params) = match filter {
+        Some((predicate, params)) => (
+            format!("SELECT {select} FROM {quoted} WHERE {predicate} ORDER BY name"),
+            params,
+        ),
+        None => (format!("SELECT {select} FROM {quoted} ORDER BY name"), Vec::new()),
+    };
+    let rows = pool.fetch_all(&Stmt::new(sql, params)).await?;
     let mut documents = Vec::with_capacity(rows.len());
     for row in rows {
         let mut document = ferris_core::Map::new();
@@ -115,11 +128,13 @@ async fn table_rows(pool: &Db, table: &str, columns: &[&str]) -> Result<Vec<Valu
 
 /// Every stored row of `table` whose `document_type` is `doctype`.
 async fn rows_for(pool: &Db, table: &str, doctype: &str, columns: &[&str]) -> Result<Vec<Value>> {
-    Ok(table_rows(pool, table, columns)
-        .await?
-        .into_iter()
-        .filter(|value| value.get("document_type").and_then(Value::as_str) == Some(doctype))
-        .collect())
+    table_rows(
+        pool,
+        table,
+        columns,
+        Some(("document_type = ?", vec![Value::from(doctype)])),
+    )
+    .await
 }
 
 fn text(value: &Value, field: &str) -> String {
@@ -171,12 +186,13 @@ fn sort_actions(actions: &mut [DynDocAction]) {
     });
 }
 
-/// Load every `Widget Param` row declared by an action, grouped by parent.
+/// Load the `Widget Param` rows of the given actions, grouped by parent.
 ///
 /// The child table is shared with `Dashboard Widget`, so `parenttype` keeps the
-/// two apart. `idx` preserves the authored order; a row without a parameter
+/// two apart and `parent IN (…)` keeps the read to the actions actually being
+/// projected. `idx` preserves the authored order; a row without a parameter
 /// name is dropped because it cannot be addressed as an argument.
-async fn action_params(pool: &Db) -> Result<HashMap<String, Vec<WidgetParam>>> {
+async fn action_params(pool: &Db, parents: &[&str]) -> Result<HashMap<String, Vec<WidgetParam>>> {
     const COLUMNS: &[&str] = &[
         "parent",
         "param_name",
@@ -193,7 +209,7 @@ async fn action_params(pool: &Db) -> Result<HashMap<String, Vec<WidgetParam>>> {
         "hidden",
     ];
     let table = crate::migration::document_table(ACTION_PARAM_DOCTYPE)?;
-    if !pool.table_exists(&table).await? {
+    if parents.is_empty() || !pool.table_exists(&table).await? {
         return Ok(HashMap::new());
     }
     let select = COLUMNS
@@ -202,10 +218,17 @@ async fn action_params(pool: &Db) -> Result<HashMap<String, Vec<WidgetParam>>> {
         .collect::<std::result::Result<Vec<_>, _>>()?
         .join(", ");
     let quoted = Ident::new(&table)?.quote(pool.dialect());
+    let placeholders = vec!["?"; parents.len()].join(", ");
+    let mut params = Vec::with_capacity(parents.len() + 1);
+    params.push(Value::from("DocType Action"));
+    params.extend(parents.iter().map(|parent| Value::from(*parent)));
     let rows = pool
         .fetch_all(&Stmt::new(
-            format!("SELECT {select} FROM {quoted} WHERE parenttype = ? ORDER BY parent, idx"),
-            vec![Value::from("DocType Action")],
+            format!(
+                "SELECT {select} FROM {quoted} WHERE parenttype = ? AND parent IN ({placeholders}) \
+                 ORDER BY parent, idx"
+            ),
+            params,
         ))
         .await?;
     let mut grouped: HashMap<String, Vec<WidgetParam>> = HashMap::new();
@@ -286,15 +309,23 @@ fn json_strings(raw: Option<String>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-async fn load_actions(pool: &Db, keep: impl Fn(&Value) -> bool) -> Result<Vec<DynDocAction>> {
-    let rows = table_rows(pool, ACTION_TABLE, ACTION_COLUMNS).await?;
+async fn load_actions(
+    pool: &Db,
+    filter: Option<(&str, Vec<Value>)>,
+) -> Result<Vec<DynDocAction>> {
+    let rows = table_rows(pool, ACTION_TABLE, ACTION_COLUMNS, filter).await?;
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let mut params = action_params(pool).await?;
+    let names: Vec<String> = rows
+        .iter()
+        .map(|row| text(row, "name"))
+        .filter(|name| !name.is_empty())
+        .collect();
+    let parents: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut params = action_params(pool, &parents).await?;
     let mut actions: Vec<DynDocAction> = rows
         .iter()
-        .filter(|row| keep(row))
         .map(|row| action_from_row(row, &mut params))
         .collect();
     sort_actions(&mut actions);
@@ -307,7 +338,11 @@ async fn load_actions(pool: &Db, keep: impl Fn(&Value) -> bool) -> Result<Vec<Dy
 ///
 /// A malformed stored row, or a database failure while reading the table.
 pub async fn doc_actions(pool: &Db, doctype: &str) -> Result<Vec<DynDocAction>> {
-    load_actions(pool, |row| text(row, "document_type") == doctype).await
+    load_actions(
+        pool,
+        Some(("document_type = ?", vec![Value::from(doctype)])),
+    )
+    .await
 }
 
 /// The global actions (`document_type` empty, `context = Global`).
@@ -319,7 +354,16 @@ pub async fn doc_actions(pool: &Db, doctype: &str) -> Result<Vec<DynDocAction>> 
 ///
 /// A malformed stored row, or a database failure while reading the table.
 pub async fn global_actions(pool: &Db) -> Result<Vec<DynDocAction>> {
-    load_actions(pool, |row| text(row, "document_type").is_empty()).await
+    load_actions(
+        pool,
+        // A row written before the column was populated reads as empty in
+        // Rust, so the predicate accepts both spellings of "no document type".
+        Some((
+            "(document_type = ? OR document_type IS NULL)",
+            vec![Value::from("")],
+        )),
+    )
+    .await
 }
 
 /// The connections declared for `doctype`, in stable display order.
@@ -488,11 +532,18 @@ pub async fn effective_meta(pool: &Db, doctype: &str) -> Result<Option<DoctypeMe
 /// A stored row that cannot be decoded, or a metadata shape that cannot be
 /// projected onto the wire contract.
 pub async fn dyn_meta(pool: &Db, meta: &DoctypeMeta) -> Result<DynMeta> {
+    if let Some(cached) = crate::customization::cached_dyn_meta(pool.id(), &meta.name) {
+        return Ok(cached);
+    }
+    // Read the generation before the loads, so a customization write that lands
+    // while they run leaves the stored entry stale instead of freezing it.
+    let generation = crate::customization::meta_generation(&meta.name);
     let mut payload = DynMeta::from_serde_meta(meta)
         .map_err(|error| Error::Validation(ValidationError::Invalid(error)))?;
     payload.actions = doc_actions(pool, &meta.name).await?;
     payload.links = doc_links(pool, &meta.name).await?;
     payload.custom_permissions = permission_types(pool, &meta.name).await?;
+    crate::customization::cache_dyn_meta(pool.id(), &meta.name, generation, &payload);
     Ok(payload)
 }
 
@@ -785,5 +836,104 @@ mod tests {
         ] {
             assert!(!toggle(&document(raw), "flag"));
         }
+    }
+
+    #[tokio::test]
+    async fn links_and_permission_types_are_filtered_by_doctype() {
+        let pool = ferris_db::memory_db().await.unwrap();
+        pool.execute(&Stmt::new(
+            "CREATE TABLE tabDocTypeLink (\
+                 name TEXT PRIMARY KEY, document_type TEXT, link_doctype TEXT, \
+                 link_fieldname TEXT, table_fieldname TEXT, \"group\" TEXT, hidden BOOLEAN)",
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+        pool.execute(&Stmt::new(
+            "CREATE TABLE tabPermissionType (\
+                 name TEXT PRIMARY KEY, document_type TEXT, perm_type TEXT)",
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+
+        for (name, document_type, link_doctype, group) in [
+            ("l2", "Alerta", "Zeta", Some("B")),
+            ("l1", "Alerta", "Alfa", None),
+            ("l3", "Alerta", "Beta", Some("B")),
+            ("foreign-link", "Otra", "Alfa", None),
+        ] {
+            pool.execute(&Stmt::new(
+                "INSERT INTO tabDocTypeLink \
+                     (name, document_type, link_doctype, link_fieldname, table_fieldname, \
+                      \"group\", hidden) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                vec![
+                    Value::from(name),
+                    Value::from(document_type),
+                    Value::from(link_doctype),
+                    Value::from("parent"),
+                    Value::from("items"),
+                    Value::from(group),
+                    Value::Bool(false),
+                ],
+            ))
+            .await
+            .unwrap();
+        }
+        for (name, document_type, perm_type) in [
+            ("p2", "Alerta", "approve"),
+            ("p1", "Alerta", "approve"),
+            ("p3", "Alerta", "audit"),
+            ("foreign-perm", "Otra", "approve"),
+        ] {
+            pool.execute(&Stmt::new(
+                "INSERT INTO tabPermissionType (name, document_type, perm_type) VALUES (?, ?, ?)",
+                vec![
+                    Value::from(name),
+                    Value::from(document_type),
+                    Value::from(perm_type),
+                ],
+            ))
+            .await
+            .unwrap();
+        }
+
+        let links = doc_links(&pool, "Alerta").await.unwrap();
+        let names: Vec<&str> = links.iter().map(|link| link.name.as_str()).collect();
+        assert_eq!(names, ["l1", "l3", "l2"]);
+
+        let permissions = permission_types(&pool, "Alerta").await.unwrap();
+        let perm_types: Vec<&str> = permissions
+            .iter()
+            .map(|permission| permission.perm_type.as_str())
+            .collect();
+        assert_eq!(perm_types, ["approve", "audit"], "deduplicated and sorted");
+        assert!(permissions.iter().all(|permission| permission.role.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn dyn_meta_is_cached_until_a_customization_write_invalidates_it() {
+        const DOCTYPE: &str = "C3DynMetaCacheProbe";
+        crate::register_doctype(DoctypeMeta::new(DOCTYPE, "Test"));
+        let pool = ferris_db::memory_db().await.unwrap();
+        action_tables(&pool).await;
+        insert_action(&pool, "cache-a", DOCTYPE, "A", "", 0).await;
+        let meta = crate::get_doctype(DOCTYPE).expect("the probe is registered");
+
+        let first = dyn_meta(&pool, &meta).await.unwrap();
+        assert_eq!(first.actions.len(), 1);
+
+        // Written behind the cache, without an invalidation: the payload still
+        // comes from the cache, which is exactly what the generation guards.
+        insert_action(&pool, "cache-b", DOCTYPE, "B", "", 1).await;
+        let cached = dyn_meta(&pool, &meta).await.unwrap();
+        assert_eq!(cached.actions.len(), 1, "the second call is a cache hit");
+
+        // A customization write for the doctype drops the entry, so the next
+        // call observes the row that was written in between.
+        CustomizationStore::invalidate_meta(DOCTYPE);
+        let reloaded = dyn_meta(&pool, &meta).await.unwrap();
+        assert_eq!(reloaded.actions.len(), 2, "invalidation reloads the rows");
     }
 }

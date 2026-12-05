@@ -241,3 +241,55 @@ async fn a_custom_link_field_link_filters_reaches_effective_meta() {
     })
     .await;
 }
+
+/// A `DocType Action` written through the generic resource path must drop the
+/// cached `/api/doctype/meta` payload, not only the effective-metadata merge.
+///
+/// The payload is cached per `(Db::id, doctype, generation)`; before the write
+/// it carries no actions, so a stale cache would keep the new row invisible.
+#[tokio::test]
+async fn an_action_written_through_the_doctype_invalidates_the_dyn_meta_cache() {
+    register_probe();
+    ferris_schema::doctypes::register_doctypes();
+    let pool = pool().await;
+    DocStore::init(&pool).unwrap();
+
+    ferris_document::with_user(Some(admin()), async {
+        // Warm the payload while the action table is still empty.
+        let meta = ferris_schema::effective_meta(&pool, "Probe")
+            .await
+            .unwrap()
+            .expect("Probe is registered");
+        let before = ferris_schema::dyn_meta(&pool, &meta).await.unwrap();
+        assert!(before.actions.is_empty());
+
+        DocStore::create(
+            &pool,
+            "DocType Action",
+            ferris_core::value!({
+                "name": "probe-ack",
+                "document_type": "Probe",
+                "label": "Acknowledge",
+                "action_type": "Server Action",
+                "action": "probe.ack",
+                "context": "Document",
+                "target": "Document"
+            }),
+        )
+        .await
+        .expect("an action is a normal document write");
+
+        let meta = ferris_schema::effective_meta(&pool, "Probe")
+            .await
+            .unwrap()
+            .expect("Probe is registered");
+        let after = ferris_schema::dyn_meta(&pool, &meta).await.unwrap();
+        assert_eq!(
+            after.actions.len(),
+            1,
+            "a generic write must invalidate the cached payload"
+        );
+        assert_eq!(after.actions[0].name, "probe-ack");
+    })
+    .await;
+}

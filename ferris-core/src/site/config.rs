@@ -213,12 +213,14 @@ impl SiteConfig {
         } else {
             effective.db_name
         };
-        // SQLite is a single-writer database: one connection is the supported
-        // shape and the driver caps it there anyway. Keeping the generated
-        // config honest means `ferris doctor` does not have to warn about a
-        // `max_connections` the runtime ignores.
+        // SQLite is a single-writer database, but WAL lets readers and the
+        // writer work in parallel, so a small pool is both safe and useful.
+        // Eight connections matches the concurrency the rest of the stack
+        // assumes; `min_connections` stays at zero because an idle SQLite
+        // handle buys nothing and a generated site should not hold file
+        // descriptors it is not using.
         let (max_connections, min_connections) = match r#type {
-            DatabaseType::SQLite => (1, 0),
+            DatabaseType::SQLite => (8, 0),
             DatabaseType::Postgres | DatabaseType::MySQL => (10, 2),
         };
         let database = DatabaseConfig {

@@ -20,6 +20,7 @@ use std::sync::{
 mod properties;
 mod view_config;
 
+use crate::contract::meta::DynMeta;
 use crate::registry::{DoctypeMeta, FieldMeta};
 pub use properties::MAX_EXPANDED_LEVELS;
 use properties::{apply_doctype_property, apply_field_order, apply_field_property};
@@ -47,6 +48,23 @@ struct CachedMeta {
 /// (PERF-03/SCH-04).
 static META_CACHE: OnceLock<RwLock<HashMap<(u64, String), CachedMeta>>> = OnceLock::new();
 
+/// One cached `/api/doctype/meta/{doctype}` payload.
+struct CachedDynMeta {
+    /// The `(Doctype generation, process epoch)` the payload was built under.
+    generation: (u64, u64),
+    payload: DynMeta,
+}
+
+/// Wire metadata payloads, keyed by `(Db::id, doctype)`.
+///
+/// Building one runs `doc_actions`, `doc_links` and `permission_types` — three
+/// stored-metadata reads — on top of the effective metadata. The result is
+/// pure for a given generation, so it is cached and dropped by the same
+/// invalidation the effective cache uses. A write to a stored metadata
+/// `DocType` must call [`CustomizationStore::invalidate_meta`] (or
+/// `invalidate_all_meta`) for the payload to reload.
+static DYN_META_CACHE: OnceLock<RwLock<HashMap<(u64, String), CachedDynMeta>>> = OnceLock::new();
+
 /// Per-DocType customization generation.
 static META_VERSIONS: OnceLock<RwLock<HashMap<String, u64>>> = OnceLock::new();
 
@@ -64,6 +82,10 @@ static META_LOADS: OnceLock<RwLock<HashMap<String, u64>>> = OnceLock::new();
 
 fn meta_cache() -> &'static RwLock<HashMap<(u64, String), CachedMeta>> {
     META_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn dyn_meta_cache() -> &'static RwLock<HashMap<(u64, String), CachedDynMeta>> {
+    DYN_META_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 fn meta_versions() -> &'static RwLock<HashMap<String, u64>> {
@@ -119,6 +141,37 @@ pub(crate) fn cache_meta(pool_id: u64, doctype: &str, generation: (u64, u64), me
                 version: generation.0,
                 epoch: generation.1,
                 meta: meta.clone(),
+            },
+        );
+}
+
+/// The cached wire payload for `doctype`, when it is still current.
+pub(crate) fn cached_dyn_meta(pool_id: u64, doctype: &str) -> Option<DynMeta> {
+    let generation = meta_generation(doctype);
+    dyn_meta_cache()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(pool_id, doctype.to_string()))
+        .filter(|entry| entry.generation == generation)
+        .map(|entry| entry.payload.clone())
+}
+
+/// Store `payload` for `(pool_id, doctype)` under the generation read *before*
+/// the load, for the same reason [`cache_meta`] does.
+pub(crate) fn cache_dyn_meta(
+    pool_id: u64,
+    doctype: &str,
+    generation: (u64, u64),
+    payload: &DynMeta,
+) {
+    dyn_meta_cache()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            (pool_id, doctype.to_string()),
+            CachedDynMeta {
+                generation,
+                payload: payload.clone(),
             },
         );
 }
@@ -264,6 +317,10 @@ impl CustomizationStore {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(_, name), _| name != doctype);
+        dyn_meta_cache()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(_, name), _| name != doctype);
     }
 
     /// Invalidate every cached effective metadata document.
@@ -274,6 +331,10 @@ impl CustomizationStore {
     pub fn invalidate_all_meta() {
         META_EPOCH.fetch_add(1, Ordering::AcqRel);
         meta_cache()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        dyn_meta_cache()
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
