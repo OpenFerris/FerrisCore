@@ -775,11 +775,7 @@ async fn owner_scope_with_a_share_is_pushed_into_sql() {
     // One row alice owns, one row owned by the admin and shared with alice.
     for (owner, title) in [("alice@local", "mine"), ("admin@local", "shared")] {
         engine
-            .create_owned_by(
-                &admin_ctx,
-                owner,
-                ferris_core::value!({ "title": title }),
-            )
+            .create_owned_by(&admin_ctx, owner, ferris_core::value!({ "title": title }))
             .await
             .unwrap();
     }

@@ -325,9 +325,8 @@ impl Plan {
     /// as one parenthesised term, which is the only way to mix the two without
     /// changing the meaning of the user's filters.
     fn where_terms(&self, dialect: Dialect, params: &mut Vec<Value>) -> Result<Vec<String>> {
-        let mut terms = Vec::with_capacity(
-            self.predicates.len() + usize::from(!self.or_group.is_empty()),
-        );
+        let mut terms =
+            Vec::with_capacity(self.predicates.len() + usize::from(!self.or_group.is_empty()));
         for predicate in &self.predicates {
             terms.push(render_predicate(predicate, dialect, params)?);
         }
@@ -557,12 +556,7 @@ impl Plan {
     /// caller turns into a typed validation error before it reads any child
     /// table. Without the cap a single request over a large table materialised
     /// every row in memory.
-    pub fn select_all_bounded(
-        &self,
-        table: &str,
-        dialect: Dialect,
-        cap: u32,
-    ) -> Result<Stmt> {
+    pub fn select_all_bounded(&self, table: &str, dialect: Dialect, cap: u32) -> Result<Stmt> {
         let mut params = Vec::new();
         let quoted = Ident::new(table)?.quote(dialect);
         let where_sql = self.where_clause(dialect, &mut params)?;

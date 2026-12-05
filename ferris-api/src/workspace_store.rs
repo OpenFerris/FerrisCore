@@ -1407,9 +1407,7 @@ mod tests {
         let report = seed_specs(&db, &specs).await;
         assert!(report.warnings.is_empty(), "{report:?}");
 
-        let pages = load_pages_named(&db, Some("named-probe-24"))
-            .await
-            .unwrap();
+        let pages = load_pages_named(&db, Some("named-probe-24")).await.unwrap();
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[0].spec.name, "named-probe-24");
 

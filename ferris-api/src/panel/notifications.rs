@@ -291,10 +291,7 @@ mod tests {
             ..Default::default()
         };
 
-        let (ada, _) = engine
-            .list(&ctx, &feed("ada@example.com"))
-            .await
-            .unwrap();
+        let (ada, _) = engine.list(&ctx, &feed("ada@example.com")).await.unwrap();
         assert_eq!(ada.len(), 2);
         assert!(
             ada.iter()
@@ -302,10 +299,7 @@ mod tests {
             "both of ada's notifications are read"
         );
 
-        let (grace, _) = engine
-            .list(&ctx, &feed("grace@example.com"))
-            .await
-            .unwrap();
+        let (grace, _) = engine.list(&ctx, &feed("grace@example.com")).await.unwrap();
         assert_eq!(grace.len(), 1);
         assert_eq!(
             grace[0].get("is_read").and_then(Value::as_bool),

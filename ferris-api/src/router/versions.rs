@@ -425,7 +425,9 @@ pub async fn restore_at(
     // The restore's own version is the tip the engine just wrote. Reading the
     // max back (instead of guessing `version + 1`) keeps a concurrent writer
     // from making the answer name a row that never existed.
-    let new_version = latest_version(pool, doctype, name).await?.unwrap_or(version);
+    let new_version = latest_version(pool, doctype, name)
+        .await?
+        .unwrap_or(version);
 
     Ok(RestoreResult {
         doctype: doctype.to_string(),

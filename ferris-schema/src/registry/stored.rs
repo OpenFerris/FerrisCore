@@ -106,7 +106,10 @@ async fn table_rows(
             format!("SELECT {select} FROM {quoted} WHERE {predicate} ORDER BY name"),
             params,
         ),
-        None => (format!("SELECT {select} FROM {quoted} ORDER BY name"), Vec::new()),
+        None => (
+            format!("SELECT {select} FROM {quoted} ORDER BY name"),
+            Vec::new(),
+        ),
     };
     let rows = pool.fetch_all(&Stmt::new(sql, params)).await?;
     let mut documents = Vec::with_capacity(rows.len());
@@ -309,10 +312,7 @@ fn json_strings(raw: Option<String>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-async fn load_actions(
-    pool: &Db,
-    filter: Option<(&str, Vec<Value>)>,
-) -> Result<Vec<DynDocAction>> {
+async fn load_actions(pool: &Db, filter: Option<(&str, Vec<Value>)>) -> Result<Vec<DynDocAction>> {
     let rows = table_rows(pool, ACTION_TABLE, ACTION_COLUMNS, filter).await?;
     if rows.is_empty() {
         return Ok(Vec::new());
@@ -909,7 +909,11 @@ mod tests {
             .map(|permission| permission.perm_type.as_str())
             .collect();
         assert_eq!(perm_types, ["approve", "audit"], "deduplicated and sorted");
-        assert!(permissions.iter().all(|permission| permission.role.is_empty()));
+        assert!(
+            permissions
+                .iter()
+                .all(|permission| permission.role.is_empty())
+        );
     }
 
     #[tokio::test]

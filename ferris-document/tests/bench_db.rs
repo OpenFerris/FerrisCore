@@ -18,8 +18,8 @@
 //! benchmark. This keeps the engine number attributable.
 #![allow(unused_crate_dependencies)]
 
-use ferris_core::config::{DatabaseConfig, DatabaseType, SslMode};
 use ferris_core::Value;
+use ferris_core::config::{DatabaseConfig, DatabaseType, SslMode};
 use ferris_db::Db;
 use ferris_document::{DocumentEngine, EngineContext, ListQuery};
 use std::sync::Arc;
@@ -124,13 +124,8 @@ impl Samples {
     }
 }
 
-async fn measure<F, Fut>(
-    case: &str,
-    op: &str,
-    concurrency: usize,
-    iterations: usize,
-    make: F,
-) where
+async fn measure<F, Fut>(case: &str, op: &str, concurrency: usize, iterations: usize, make: F)
+where
     F: Fn() -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = bool> + Send + 'static,
 {

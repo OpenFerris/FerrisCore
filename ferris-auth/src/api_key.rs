@@ -553,11 +553,7 @@ mod lookup_tests {
         assert_eq!(found.user, "second@example.com");
 
         assert!(
-            manager
-                .find_by_key("not-a-key")
-                .await
-                .unwrap()
-                .is_none(),
+            manager.find_by_key("not-a-key").await.unwrap().is_none(),
             "an unknown key is not found"
         );
 
