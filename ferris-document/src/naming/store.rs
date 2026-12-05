@@ -7,8 +7,31 @@ use ferris_db::{
     Db, Stmt,
     sql::{Column, UpsertBuilder},
 };
+use std::collections::HashSet;
+use std::sync::{LazyLock, RwLock};
 
 const TAB_SERIES: &str = "tab_series";
+
+/// Databases whose `tab_series` has already been created in this process.
+///
+/// `bump_via` used to call `Db::ensure_table` on every standalone mint, which
+/// takes the global DDL lock and executes `CREATE TABLE IF NOT EXISTS`. The
+/// table is created once per database; the readiness check is a read lock.
+static READY: LazyLock<RwLock<HashSet<u64>>> = LazyLock::new(|| RwLock::new(HashSet::new()));
+
+fn ready(db: &Db) -> bool {
+    READY
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&db.id())
+}
+
+fn mark_ready(db: &Db) {
+    READY
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(db.id());
+}
 
 /// Persistent, atomic naming series backed by the `tab_series` table.
 ///
@@ -27,8 +50,16 @@ impl NamingSeriesStore {
     }
 
     /// Create the backing table if it does not exist.
+    ///
+    /// The readiness is cached per database handle: a standalone create used
+    /// to execute the DDL on every mint, under the process-wide DDL lock.
     pub async fn ensure_table(db: &Db) -> Result<()> {
-        db.ensure_table(TAB_SERIES, &Self::table()).await
+        if ready(db) {
+            return Ok(());
+        }
+        db.ensure_table(TAB_SERIES, &Self::table()).await?;
+        mark_ready(db);
+        Ok(())
     }
 
     /// Atomically increment and format the next value for `series`.
