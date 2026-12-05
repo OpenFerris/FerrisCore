@@ -535,8 +535,10 @@
 # ── Form: table notice, tour and views ──────────────────────────────────────
 "components.form.table_notice.generic" = "The child table is edited in the form section."
 "components.form.table_notice.named" = "“{label}” is edited in the form section."
+"components.form.tour.menu" = "Guided tours"
 "components.form.tour.name_description" = "The document identifier."
 "components.form.tour.name_title" = "Name"
+"components.form.tour.standard" = "Standard tour"
 "components.form.tour.start" = "Tour"
 "components.form.view.calendar" = "Calendar"
 "components.form.view.calendar_end_hint" = "Optional. A document with a start and an end fills every day in between."

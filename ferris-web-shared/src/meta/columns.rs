@@ -144,9 +144,11 @@ pub fn standard_filter_fields(meta: &DynMeta) -> Vec<Column> {
 /// a filter has to reach any value the document stores. Layout-only breaks carry
 /// no value, so they are the only declared fields left out.
 ///
-/// The engine-stamped fields (`name`, `owner`, `docstatus`, `creation`,
-/// `modified`) are real columns on every document even when the doctype does not
-/// declare them, so they are appended when absent.
+/// The engine-stamped fields (`name`, `owner`, `creation`, `modified`) are real
+/// columns on every document even when the doctype does not declare them, so
+/// they are appended when absent. `docstatus` is appended only for a
+/// submittable doctype: the other lifecycle states do not exist for a plain
+/// document.
 pub fn filter_fields(meta: &DynMeta) -> Vec<Column> {
     let mut cols: Vec<Column> = meta
         .fields
@@ -194,6 +196,10 @@ pub fn filter_fields(meta: &DynMeta) -> Vec<Column> {
         ("modified", "Modified", "Datetime", None),
     ];
     for (fieldname, label, fieldtype, options) in SYSTEM_FIELDS {
+        // `docstatus` only carries a lifecycle on a submittable doctype.
+        if *fieldname == "docstatus" && !meta.is_submittable {
+            continue;
+        }
         if seen.insert((*fieldname).to_string()) {
             cols.push(Column {
                 fieldname: (*fieldname).to_string(),

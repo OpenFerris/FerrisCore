@@ -269,6 +269,25 @@ pub fn form_tour_meta() -> DoctypeMeta {
                 .required()
                 .in_list_view(),
         )
+        .field(
+            FieldMeta::check("enabled")
+                .label("Enabled")
+                .default_value("1"),
+        )
+        .field(
+            FieldMeta::data("route")
+                .label("Route")
+                .description(
+                    "Optional Desk path; empty applies to every form of the DocType. A trailing * matches a prefix.",
+                ),
+        )
+        .field(
+            FieldMeta::data("reference_name")
+                .label("Document")
+                .description(
+                    "Optional document name; empty applies to every document of the DocType.",
+                ),
+        )
         .field(FieldMeta::check("is_standard").label("Is Standard"))
         .field(FieldMeta::check("save_on_completion").label("Save on Completion"))
         .field(FieldMeta::check("show_first_document_tour").label("Show First Document Tour"))
@@ -305,6 +324,7 @@ pub fn form_tour_step_meta() -> DoctypeMeta {
                 .label("Position")
                 .default_value("bottom"),
         )
+        .field(FieldMeta::check("hide_buttons").label("Hide Buttons"))
         .field(FieldMeta::code("next_condition").label("Next Condition"))
         .field(FieldMeta::check("is_table_field").label("Is Table Field"))
         .field(FieldMeta::data("parent_field").label("Parent Field"))

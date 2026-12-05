@@ -164,9 +164,6 @@ pub fn expand(args: DoctypeArgs, input: syn::ItemStruct) -> syn::Result<TokenStr
     let allow_import = args.allow_import;
     let allow_export = args.allow_export;
     let allow_share = args.allow_share;
-    let allow_submit = args.allow_submit;
-    let allow_cancel = args.allow_cancel;
-    let allow_amend = args.allow_amend;
     let custom = args.custom;
     let beta = args.beta;
     let hidden = args.hidden;
@@ -425,9 +422,6 @@ pub fn expand(args: DoctypeArgs, input: syn::ItemStruct) -> syn::Result<TokenStr
                     allow_import: #allow_import,
                     allow_export: #allow_export,
                     allow_share: #allow_share,
-                    allow_submit: #allow_submit,
-                    allow_cancel: #allow_cancel,
-                    allow_amend: #allow_amend,
                     indexes,
                     search_fields: vec![#(#search_fields),*],
                     sort_field: #sort_field_tokens,

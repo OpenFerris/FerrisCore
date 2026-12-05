@@ -55,7 +55,11 @@ pub struct DynMeta {
     pub description: Option<String>,
     pub fields: Vec<DynField>,
     pub is_submittable: bool,
+    /// Lifecycle affordances, all derived from `is_submittable`: the engine
+    /// still authorizes the actual permission.
+    #[serde(default)]
     pub allow_submit: bool,
+    #[serde(default)]
     pub allow_cancel: bool,
     pub read_only: bool,
     pub is_virtual: bool,
@@ -288,6 +292,13 @@ impl DynMeta {
     /// browser.
     pub fn from_serde_meta(m: &crate::registry::DoctypeMeta) -> Result<Self, String> {
         let value = serde_json::to_value(m).map_err(|e| e.to_string())?;
-        serde_json::from_value(value).map_err(|e| e.to_string())
+        let mut payload: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        // Submit/cancel/amend are lifecycle affordances derived from the one
+        // lifecycle declaration; the engine still authorizes the actual
+        // permission.
+        payload.allow_submit = payload.is_submittable;
+        payload.allow_cancel = payload.is_submittable;
+        payload.allow_amend = payload.is_submittable;
+        Ok(payload)
     }
 }

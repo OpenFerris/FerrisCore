@@ -141,17 +141,30 @@ fn filter_fields_cover_every_stored_field_not_just_the_list_view() {
         .collect();
     assert_eq!(
         names,
-        vec![
-            "name",
-            "subject",
-            "status",
-            "owner",
-            "docstatus",
-            "creation",
-            "modified"
-        ]
+        vec!["name", "subject", "status", "owner", "creation", "modified"]
     );
     assert!(!names.contains(&"details".to_string()));
+    // A non-submittable doctype has no lifecycle, so `docstatus` is not offered.
+    assert!(!names.contains(&"docstatus".to_string()));
+}
+
+/// `docstatus` is a filter target only when the doctype declares a lifecycle.
+#[test]
+fn filter_fields_include_docstatus_for_a_submittable_doctype() {
+    let meta = DynMeta {
+        name: "Sales Invoice".into(),
+        is_submittable: true,
+        ..Default::default()
+    };
+
+    let names: Vec<String> = filter_fields(&meta)
+        .into_iter()
+        .map(|c| c.fieldname)
+        .collect();
+    assert_eq!(
+        names,
+        vec!["name", "owner", "docstatus", "creation", "modified"]
+    );
 }
 
 /// A doctype that declares one of the engine fields keeps its own label,

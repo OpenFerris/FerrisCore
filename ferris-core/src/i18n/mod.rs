@@ -22,6 +22,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use crate::error::{ConfigError, Error, Result};
 
@@ -260,7 +261,9 @@ fn flatten_table(
 pub struct I18n {
     default: Locale,
     supported: Vec<Locale>,
-    catalogs: BTreeMap<String, Catalog>,
+    /// Shared so cloning the catalogue set (the router clones its state for
+    /// every route) is O(1) instead of copying every message of every locale.
+    catalogs: Arc<BTreeMap<String, Catalog>>,
 }
 
 impl I18n {
@@ -301,7 +304,7 @@ impl I18n {
         Self {
             default,
             supported: supported_locales,
-            catalogs,
+            catalogs: Arc::new(catalogs),
         }
     }
 
@@ -339,10 +342,11 @@ impl I18n {
     #[must_use]
     pub fn with_catalog(mut self, catalog: Catalog) -> Self {
         let tag = catalog.locale().clone();
-        match self.catalogs.get_mut(tag.as_str()) {
+        let catalogs = Arc::make_mut(&mut self.catalogs);
+        match catalogs.get_mut(tag.as_str()) {
             Some(existing) => existing.extend(catalog),
             None => {
-                self.catalogs.insert(tag.as_str().to_string(), catalog);
+                catalogs.insert(tag.as_str().to_string(), catalog);
             }
         }
         if !self.supported.contains(&tag) {
@@ -609,7 +613,7 @@ mod tests {
         I18n {
             default: locale("en"),
             supported: vec![locale("en"), locale("es")],
-            catalogs,
+            catalogs: Arc::new(catalogs),
         }
     }
 
@@ -897,7 +901,7 @@ mod tests {
         let i18n = I18n {
             default: locale("es"),
             supported: vec![locale("en"), locale("es")],
-            catalogs,
+            catalogs: Arc::new(catalogs),
         };
 
         let json = i18n.catalog_json(&locale("es"));
