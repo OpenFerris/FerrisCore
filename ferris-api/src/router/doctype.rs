@@ -10,6 +10,7 @@ use ferris_core::User;
 use ferris_core::permissions::{Permission, Resource, SYSTEM_MANAGER_ROLE, check_permission};
 use ferris_core::{Error, Value};
 use ferris_schema::DoctypeMeta;
+use ferris_schema::contract::DynMeta;
 
 use super::{ApiState, RequestLocale, error_response};
 
@@ -31,6 +32,27 @@ fn may_read_metadata(user: &User, meta: &DoctypeMeta) -> bool {
         &Resource::new("doctype", meta.name.clone()),
         Permission::Read,
     )
+}
+
+/// Narrow the lifecycle affordances to the caller's `DocPerm` rights.
+///
+/// `DynMeta::from_serde_meta` fills `allow_submit`/`allow_cancel`/`allow_amend`
+/// from `is_submittable`, which is what a context without a user (the SSR
+/// bridge, an app) can know. The Desk endpoint does have a user, so it must not
+/// offer an action the policy is about to refuse: the same `check_permission`
+/// the write path uses answers here. A non-submittable DocType never reaches
+/// the policy because the declaration already closes the lifecycle.
+fn apply_lifecycle_affordances(payload: &mut DynMeta, user: &User) {
+    if !payload.is_submittable {
+        payload.allow_submit = false;
+        payload.allow_cancel = false;
+        payload.allow_amend = false;
+        return;
+    }
+    let resource = Resource::new("doctype", payload.name.clone());
+    payload.allow_submit = check_permission(user, &resource, Permission::Submit);
+    payload.allow_cancel = check_permission(user, &resource, Permission::Cancel);
+    payload.allow_amend = check_permission(user, &resource, Permission::Amend);
 }
 
 /// `GET /api/doctype/meta/{doctype}` — the effective metadata of a `DocType`.
@@ -66,7 +88,10 @@ pub(super) async fn meta(
     match crate::doc_meta::effective_dyn_meta_localized(&state.pool, &doctype, &state.i18n, &locale)
         .await
     {
-        Ok(Some(payload)) => Json(payload).into_response(),
+        Ok(Some(mut payload)) => {
+            apply_lifecycle_affordances(&mut payload, &user);
+            Json(payload).into_response()
+        }
         Ok(None) => error_response(Error::Schema(ferris_core::SchemaError::DocTypeNotFound(
             doctype,
         ))),
@@ -210,5 +235,44 @@ mod tests {
         assert!(!may_read_metadata(&user(&[]), &meta));
         assert!(!may_read_metadata(&user(&["Metadata Probe Role"]), &meta));
         assert!(may_read_metadata(&user(&[SYSTEM_MANAGER_ROLE]), &meta));
+    }
+
+    /// The wire is per caller: a role without the lifecycle rights gets no
+    /// affordance, and a non-submittable declaration closes it even for a
+    /// superuser.
+    #[test]
+    fn lifecycle_affordances_follow_the_declaration_and_the_policy() {
+        let mut submittable = DynMeta {
+            name: "Lifecycle Affordance Probe".to_string(),
+            is_submittable: true,
+            ..Default::default()
+        };
+        apply_lifecycle_affordances(&mut submittable, &user(&[SYSTEM_MANAGER_ROLE]));
+        assert!(submittable.allow_submit);
+        assert!(submittable.allow_cancel);
+        assert!(submittable.allow_amend);
+
+        let mut denied = DynMeta {
+            name: "Lifecycle Affordance Probe".to_string(),
+            is_submittable: true,
+            ..Default::default()
+        };
+        apply_lifecycle_affordances(&mut denied, &user(&["Lifecycle Affordance Role"]));
+        assert!(!denied.allow_submit);
+        assert!(!denied.allow_cancel);
+        assert!(!denied.allow_amend);
+
+        let mut plain = DynMeta {
+            name: "Lifecycle Affordance Probe".to_string(),
+            is_submittable: false,
+            allow_submit: true,
+            allow_cancel: true,
+            allow_amend: true,
+            ..Default::default()
+        };
+        apply_lifecycle_affordances(&mut plain, &user(&[SYSTEM_MANAGER_ROLE]));
+        assert!(!plain.allow_submit);
+        assert!(!plain.allow_cancel);
+        assert!(!plain.allow_amend);
     }
 }
