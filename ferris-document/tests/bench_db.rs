@@ -189,10 +189,20 @@ async fn database_benchmark() {
                 let series = series.clone();
                 async move {
                     let ctx = EngineContext::new(doctype, series).allow_anonymous(true);
-                    engine
+                    match engine
                         .create(&ctx, ferris_core::value!({ "title": "bench" }))
                         .await
-                        .is_ok()
+                    {
+                        Ok(_) => true,
+                        Err(error) => {
+                            use std::sync::atomic::{AtomicUsize, Ordering};
+                            static SHOWN: AtomicUsize = AtomicUsize::new(0);
+                            if SHOWN.fetch_add(1, Ordering::Relaxed) < 8 {
+                                eprintln!("bench create error: {error}");
+                            }
+                            false
+                        }
+                    }
                 }
             }
         };
@@ -270,14 +280,24 @@ async fn database_benchmark() {
                 async move {
                     let ctx = EngineContext::new("BenchRead", "BR-.#####").allow_anonymous(true);
                     let index = fastrand(names.len());
-                    engine
+                    match engine
                         .update(
                             &ctx,
                             &names[index],
                             ferris_core::value!({ "title": "bench-updated" }),
                         )
                         .await
-                        .is_ok()
+                    {
+                        Ok(_) => true,
+                        Err(error) => {
+                            use std::sync::atomic::{AtomicUsize, Ordering};
+                            static SHOWN: AtomicUsize = AtomicUsize::new(0);
+                            if SHOWN.fetch_add(1, Ordering::Relaxed) < 8 {
+                                eprintln!("bench update error: {error}");
+                            }
+                            false
+                        }
+                    }
                 }
             }
         };

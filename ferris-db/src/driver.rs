@@ -441,6 +441,18 @@ async fn apply_mysql_session(
     statement_timeout: u64,
 ) -> std::result::Result<(), sqlx::Error> {
     use sqlx::Row as _;
+    // MariaDB 11.8 enables `innodb_snapshot_isolation` by default. Under its
+    // default REPEATABLE READ a transaction that read a row and then updates it
+    // after another transaction committed a change fails with error 1020
+    // ("record has changed since last read") and the whole transaction is
+    // rolled back. The engine's transactions are short CRUD units with no
+    // cross-statement snapshot dependency, so READ COMMITTED is the right
+    // level: each statement sees the latest committed row, and a concurrent
+    // writer waits on the row lock instead of aborting the reader.
+    sqlx::query("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *conn)
+        .await
+        .map_err(|error| protocol_error("transaction isolation", &error))?;
     let Ok(row) = sqlx::query("SELECT VERSION() AS version")
         .fetch_one(&mut *conn)
         .await

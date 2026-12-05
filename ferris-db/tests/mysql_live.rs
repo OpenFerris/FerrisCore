@@ -66,6 +66,21 @@ async fn a_mysql_connection_carries_a_statement_timeout() {
             .expect("max_execution_time is set");
         assert!(timeout > 0, "a statement timeout must be installed");
     }
+
+    // MariaDB 11.8 enables `innodb_snapshot_isolation` by default, which turns
+    // a concurrent update of a row read earlier in the transaction into error
+    // 1020. The session runs READ COMMITTED so a short CRUD transaction does
+    // not abort against a competing writer.
+    let isolation: String = db
+        .fetch_scalar(&Stmt::raw("SELECT @@SESSION.transaction_isolation"))
+        .await
+        .expect("read transaction_isolation")
+        .expect("transaction_isolation is set");
+    assert_eq!(
+        isolation.to_ascii_lowercase(),
+        "read-committed",
+        "the session must use READ COMMITTED"
+    );
     db.close().await;
 }
 
