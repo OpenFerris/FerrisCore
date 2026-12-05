@@ -723,3 +723,99 @@ async fn list_hides_documents_the_caller_cannot_read() {
     let (docs, total) = engine.list(&alice_ctx, &page).await.unwrap();
     assert_eq!((docs.len(), total), (1, 2));
 }
+
+/// The Rust fallback is bounded: a residual filter (here an undeclared field)
+/// cannot page in SQL, so the engine fetches at most `MAX_LIST_SCAN + 1` rows
+/// and refuses the request instead of materialising the whole table.
+#[tokio::test]
+async fn a_residual_filter_over_the_scan_cap_is_a_typed_error() {
+    let engine = engine().await;
+    let ctx = EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true);
+    for index in 0..11 {
+        let title = format!("row-{index}");
+        engine
+            .create(&ctx, ferris_core::value!({ "title": title }))
+            .await
+            .unwrap();
+    }
+
+    // `undeclared` has no column, so the plan is incomplete and the fallback
+    // runs. The test build caps it at 10 rows; 11 is one past the ceiling.
+    let mut params = crate::ListQuery::default();
+    params
+        .filters
+        .insert("undeclared".to_string(), Value::string("x"));
+    let error = engine
+        .list(&ctx, &params)
+        .await
+        .expect_err("the scan must be bounded");
+    match error {
+        Error::Validation(ValidationError::Invalid(message)) => {
+            assert!(message.contains("list scan for ToDo exceeded"), "{message}");
+            assert!(message.contains("narrow the filters"), "{message}");
+        }
+        other => panic!("expected a validation error, got {other:?}"),
+    }
+}
+
+/// `ReadScope::Owner` plus a share used to force the full Rust scan. It now
+/// pushes `owner = ? OR name IN (...)` into SQL, so the caller still sees the
+/// row they own and the row shared with them, with a truthful `total`.
+#[tokio::test]
+async fn owner_scope_with_a_share_is_pushed_into_sql() {
+    use crate::sharing::{ShareManager, SharePermission};
+
+    let engine = engine().await;
+    let db = engine.db().clone();
+    let admin = sysadmin();
+    let alice = plain_user();
+    let admin_ctx = EngineContext::new("ListShared", "L-.#####").with_user(&admin);
+    let alice_ctx = EngineContext::new("ListShared", "L-.#####").with_user(&alice);
+
+    // One row alice owns, one row owned by the admin and shared with alice.
+    for (owner, title) in [("alice@local", "mine"), ("admin@local", "shared")] {
+        engine
+            .create_owned_by(
+                &admin_ctx,
+                owner,
+                ferris_core::value!({ "title": title }),
+            )
+            .await
+            .unwrap();
+    }
+    let (all, _) = engine
+        .list(&admin_ctx, &crate::ListQuery::default())
+        .await
+        .unwrap();
+    let shared_name = all
+        .iter()
+        .find(|doc| doc.get("title").and_then(Value::as_str) == Some("shared"))
+        .and_then(|doc| doc.get("name").and_then(Value::as_str))
+        .expect("the shared row is named")
+        .to_string();
+
+    let shares = ShareManager::with_db(db);
+    shares.init().await.unwrap();
+    shares
+        .share(
+            "ListShared",
+            &shared_name,
+            "alice@local",
+            vec![SharePermission::Read],
+            "admin@local",
+        )
+        .await
+        .unwrap();
+
+    let (docs, total) = engine
+        .list(&alice_ctx, &crate::ListQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(total, 2, "owner row plus shared row");
+    assert_eq!(docs.len(), 2);
+    let titles: std::collections::HashSet<&str> = docs
+        .iter()
+        .filter_map(|doc| doc.get("title").and_then(Value::as_str))
+        .collect();
+    assert_eq!(titles, std::collections::HashSet::from(["mine", "shared"]));
+}

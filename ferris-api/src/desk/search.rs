@@ -144,6 +144,11 @@ pub async fn run_search(
 
     let mut out: Vec<Value> = Vec::new();
     let mut scanned = 0usize;
+    // Sequential on purpose: `ferris-api` does not depend on `futures` (and
+    // adding a crate for one call site is not justified), while a `JoinSet`
+    // would need the ambient user re-scoped into every spawned task and would
+    // lose the early-exit budget (`out.len() >= max_total`) the loop relies on.
+    // The DocType ceiling above is what bounds the work.
     // Pages and reports are navigation targets, so the bounded scan visits them
     // before it can spend its budget on ordinary documents.
     let mut doctypes = ferris_schema::list_doctypes();

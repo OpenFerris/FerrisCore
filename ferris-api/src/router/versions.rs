@@ -23,15 +23,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{FromRef, Path, State};
+use axum::extract::{FromRef, Path, Query, State};
 use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
 use ferris_auth::middleware::AuthenticatedUser;
 use ferris_core::permissions::{Permission, has_permlevel_access};
 use ferris_core::{Error, Result, SchemaError, ValidationError, Value};
-use ferris_db::Db;
-use ferris_document::{ChangeType, DocumentVersion, VersionManager};
+use ferris_db::{Db, Row, Stmt};
+use ferris_document::{ChangeType, DocumentVersion};
 use ferris_schema::{DoctypeMeta, FieldMeta};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::store::{
     DocStore, effective_meta, ensure_readable, ensure_writable, validate_doctype, validate_name,
@@ -125,6 +126,147 @@ struct ChildView {
     readable: bool,
 }
 
+/// Default number of versions one history request returns.
+const DEFAULT_VERSION_PAGE: u32 = 100;
+
+/// Hard ceiling on `limit`; a history is a timeline, not an export.
+const MAX_VERSION_PAGE: u32 = 500;
+
+/// The engine's write-log table (`ferris_document::versioning`).
+const VERSION_TABLE: &str = "tab_version";
+
+/// Paging parameters of `GET …/versions`.
+#[derive(Debug, Default, Deserialize)]
+pub struct VersionQuery {
+    /// Newest-first page size; defaults to [`DEFAULT_VERSION_PAGE`],
+    /// clamped to [`MAX_VERSION_PAGE`].
+    #[serde(default)]
+    limit: Option<u32>,
+    /// Rows to skip from the newest version.
+    #[serde(default)]
+    offset: Option<u32>,
+}
+
+/// One page of a document's write log, newest first.
+#[allow(clippy::result_large_err)] // `ferris_core::Error` is the shared taxonomy
+async fn load_versions_page(
+    pool: &Db,
+    doctype: &str,
+    name: &str,
+    limit: u32,
+    offset: u32,
+) -> Result<Vec<DocumentVersion>> {
+    let rows = pool
+        .fetch_all(&Stmt::new(
+            format!(
+                "SELECT * FROM {VERSION_TABLE} WHERE doctype = ? AND docname = ? \
+                 ORDER BY version DESC LIMIT ? OFFSET ?"
+            ),
+            vec![
+                Value::from(doctype),
+                Value::from(name),
+                Value::from(i64::from(limit)),
+                Value::from(i64::from(offset)),
+            ],
+        ))
+        .await?;
+    Ok(rows.iter().map(row_to_version).collect())
+}
+
+/// The one requested version row, without loading the rest of the history.
+#[allow(clippy::result_large_err)] // `ferris_core::Error` is the shared taxonomy
+async fn load_version(
+    pool: &Db,
+    doctype: &str,
+    name: &str,
+    version: u32,
+) -> Result<Option<DocumentVersion>> {
+    let row = pool
+        .fetch_optional(&Stmt::new(
+            format!(
+                "SELECT * FROM {VERSION_TABLE} \
+                 WHERE doctype = ? AND docname = ? AND version = ?"
+            ),
+            vec![
+                Value::from(doctype),
+                Value::from(name),
+                Value::from(i64::from(version)),
+            ],
+        ))
+        .await?;
+    Ok(row.as_ref().map(row_to_version))
+}
+
+/// The version immediately older than `version`, for the first diff on a page.
+#[allow(clippy::result_large_err)] // `ferris_core::Error` is the shared taxonomy
+async fn version_before(
+    pool: &Db,
+    doctype: &str,
+    name: &str,
+    version: u32,
+) -> Result<Option<DocumentVersion>> {
+    let row = pool
+        .fetch_optional(&Stmt::new(
+            format!(
+                "SELECT * FROM {VERSION_TABLE} \
+                 WHERE doctype = ? AND docname = ? AND version < ? \
+                 ORDER BY version DESC LIMIT 1"
+            ),
+            vec![
+                Value::from(doctype),
+                Value::from(name),
+                Value::from(i64::from(version)),
+            ],
+        ))
+        .await?;
+    Ok(row.as_ref().map(row_to_version))
+}
+
+/// The greatest stored version number, or `None` for a document with no history.
+#[allow(clippy::result_large_err)] // `ferris_core::Error` is the shared taxonomy
+async fn latest_version(pool: &Db, doctype: &str, name: &str) -> Result<Option<u32>> {
+    let row = pool
+        .fetch_optional(&Stmt::new(
+            format!(
+                "SELECT MAX(version) AS version FROM {VERSION_TABLE} \
+                 WHERE doctype = ? AND docname = ?"
+            ),
+            vec![Value::from(doctype), Value::from(name)],
+        ))
+        .await?;
+    Ok(row
+        .and_then(|row| row.opt_i64("version"))
+        .and_then(|version| u32::try_from(version).ok()))
+}
+
+/// Decode one `tab_version` row.
+///
+/// Mirrors `ferris_document`'s private decoder so this module can page the
+/// table without a second `get_versions` that loads every row first. The two
+/// must agree on the tolerant defaults (`u32::MAX` saturation, a missing hash
+/// meaning "written before the chain existed").
+fn row_to_version(row: &Row) -> DocumentVersion {
+    DocumentVersion {
+        version: u32::try_from(row.opt_i64("version").unwrap_or(0)).unwrap_or(u32::MAX),
+        doctype: row.opt_str("doctype").unwrap_or_default(),
+        docname: row.opt_str("docname").unwrap_or_default(),
+        data: row.json_object("data").unwrap_or_default(),
+        changed_by: row.opt_str("changed_by").unwrap_or_default(),
+        changed_at: row
+            .opt_str("changed_at")
+            .and_then(|text| DateTime::parse_from_rfc3339(&text).ok())
+            .map(|value| value.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now),
+        change_type: row
+            .opt_str("change_type")
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or(ChangeType::Update),
+        comment: row.opt_str("comment"),
+        hash: row.opt_str("hash").unwrap_or_default(),
+        prev_hash: row.opt_str("prev_hash").unwrap_or_default(),
+    }
+}
+
 /// `GET /api/resource/{doctype}/{name}/versions` — one document's write log,
 /// newest first, with the readable field diff of each version.
 ///
@@ -134,13 +276,16 @@ pub async fn versions<S>(
     State(state): State<Arc<ApiState>>,
     _user: AuthenticatedUser,
     Path((doctype, name)): Path<(String, String)>,
+    Query(query): Query<VersionQuery>,
 ) -> Response
 where
     Arc<ApiState>: FromRef<S>,
     ferris_auth::AuthState: FromRef<S>,
     S: Send + Sync,
 {
-    match history(&state.pool, &doctype, &name).await {
+    let limit = query.limit.unwrap_or(DEFAULT_VERSION_PAGE);
+    let offset = query.offset.unwrap_or(0);
+    match history_page(&state.pool, &doctype, &name, limit, offset).await {
         Ok(history) => Json(history).into_response(),
         Err(e) => super::error_response(e),
     }
@@ -187,13 +332,41 @@ where
 /// document, and the shared `404` when the document or its DocType is missing.
 #[allow(clippy::result_large_err)] // `ferris_core::Error` is the shared taxonomy
 pub async fn history(pool: &Db, doctype: &str, name: &str) -> Result<VersionHistory> {
+    history_page(pool, doctype, name, DEFAULT_VERSION_PAGE, 0).await
+}
+
+/// One newest-first page of a document's write log.
+///
+/// `limit` is clamped to [`MAX_VERSION_PAGE`]; `offset` skips newer versions.
+/// Only the page rows plus, at most, the one version immediately older than the
+/// oldest row are read, so a long history no longer materialises twice.
+///
+/// # Errors
+///
+/// The same errors as [`history`].
+#[allow(clippy::result_large_err)] // `ferris_core::Error` is the shared taxonomy
+pub async fn history_page(
+    pool: &Db,
+    doctype: &str,
+    name: &str,
+    limit: u32,
+    offset: u32,
+) -> Result<VersionHistory> {
     validate_doctype(doctype)?;
     validate_name(name)?;
     ensure_readable(pool, doctype, name).await?;
     let meta = require_meta(pool, doctype).await?;
-    let stored = VersionManager::with_db(pool.clone())
-        .get_versions(doctype, name)
-        .await?;
+    let limit = limit.clamp(1, MAX_VERSION_PAGE);
+    // Newest first from SQL; `project_versions` reads oldest-first so each diff
+    // is against its own predecessor.
+    let mut stored = load_versions_page(pool, doctype, name, limit, offset).await?;
+    // A paged first row still needs the snapshot it is compared against. That
+    // row is outside the page, so fetch exactly it instead of the whole history.
+    let baseline = match stored.last() {
+        Some(oldest) => version_before(pool, doctype, name, oldest.version).await?,
+        None => None,
+    };
+    stored.reverse();
     let user = ferris_document::current_user();
     // A denial means read-only; any other failure is answered as itself. A
     // read-only history must never hide a broken store.
@@ -205,7 +378,7 @@ pub async fn history(pool: &Db, doctype: &str, name: &str) -> Result<VersionHist
     Ok(VersionHistory {
         doctype: doctype.to_string(),
         name: name.to_string(),
-        versions: project_versions(pool, &stored, &meta, user.as_ref()).await,
+        versions: project_versions(pool, &stored, baseline.as_ref(), &meta, user.as_ref()).await,
         can_write,
         write_blocked,
     })
@@ -236,9 +409,8 @@ pub async fn restore_at(
     // `Write` learns nothing about which versions exist.
     ensure_writable(pool, doctype, name).await?;
 
-    let manager = VersionManager::with_db(pool.clone());
-    let stored = manager.get_versions(doctype, name).await?;
-    let Some(snapshot) = stored.iter().find(|entry| entry.version == version) else {
+    // Only the requested snapshot is read; the history is not materialised.
+    let Some(snapshot) = load_version(pool, doctype, name, version).await? else {
         return Err(Error::Validation(ValidationError::Field {
             field: "version".to_string(),
             message: format!("Version {version} not found for {doctype} {name}"),
@@ -250,14 +422,10 @@ pub async fn restore_at(
     // checks and records the new version row in the same transaction.
     let document = DocStore::update(pool, doctype, name, Value::Object(payload)).await?;
 
-    // The restore's own version is the tip the engine just wrote. Reading it
-    // back (instead of guessing `version + 1`) keeps a concurrent writer from
-    // making the answer name a row that never existed.
-    let new_version = manager
-        .get_versions(doctype, name)
-        .await?
-        .last()
-        .map_or(version, |entry| entry.version);
+    // The restore's own version is the tip the engine just wrote. Reading the
+    // max back (instead of guessing `version + 1`) keeps a concurrent writer
+    // from making the answer name a row that never existed.
+    let new_version = latest_version(pool, doctype, name).await?.unwrap_or(version);
 
     Ok(RestoreResult {
         doctype: doctype.to_string(),
@@ -308,12 +476,14 @@ fn restore_payload(data: &HashMap<String, Value>, meta: &DoctypeMeta) -> HashMap
 async fn project_versions(
     pool: &Db,
     stored: &[DocumentVersion],
+    baseline: Option<&DocumentVersion>,
     meta: &DoctypeMeta,
     user: Option<&ferris_core::User>,
 ) -> Vec<VersionEntry> {
     let fields = field_views(pool, meta, user).await;
     let mut entries = Vec::with_capacity(stored.len());
-    let mut previous: Option<HashMap<String, Value>> = None;
+    let mut previous: Option<HashMap<String, Value>> =
+        baseline.map(|version| snapshot_view(&version.data, &fields));
     for version in stored {
         let current = snapshot_view(&version.data, &fields);
         let changes = diff(previous.as_ref(), &current);
@@ -479,3 +649,127 @@ fn diff(
 
 /// The stable reason code for a caller the engine refused to let write.
 const WRITE_DENIED: &str = "permission_denied";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferris_document::{DocumentEngine, with_user};
+
+    const PROBE: &str = "VersionPageProbe";
+
+    fn user() -> ferris_core::User {
+        crate::service::service_user("versions-test@ferris.local", "Versions Test")
+    }
+
+    /// Create one document and rewrite it four times, so the write log holds
+    /// versions 1..=5 with `title` values `v0`..=`v4`.
+    async fn seeded(pool: &Db) -> String {
+        ferris_schema::register_doctype(DoctypeMeta {
+            name: PROBE.to_string(),
+            fields: vec![ferris_schema::FieldMeta::data("title")],
+            ..Default::default()
+        });
+        let meta = ferris_schema::get_doctype(PROBE);
+        let ctx = crate::service::service_context(
+            PROBE,
+            meta.as_deref(),
+            "versions-test@ferris.local",
+            "Versions Test",
+        );
+        let engine = DocumentEngine::new(pool.clone());
+        let created = engine
+            .create(&ctx, ferris_core::value!({ "title": "v0" }))
+            .await
+            .unwrap();
+        let name = created
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        for index in 1..=4 {
+            engine
+                .update(
+                    &ctx,
+                    &name,
+                    Value::from_json(serde_json::json!({ "title": format!("v{index}") })),
+                )
+                .await
+                .unwrap();
+        }
+        name
+    }
+
+    #[tokio::test]
+    async fn history_is_paged_and_a_page_still_diffs_against_its_predecessor() {
+        let pool = ferris_db::memory_db().await.unwrap();
+        let name = seeded(&pool).await;
+
+        let first = with_user(Some(user()), async {
+            history_page(&pool, PROBE, &name, 2, 0).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            first.versions.iter().map(|v| v.version).collect::<Vec<_>>(),
+            vec![5, 4],
+            "newest first"
+        );
+
+        // Offset 2 starts at version 3, whose diff is against version 2. The
+        // baseline row is outside the page, so this is what proves the
+        // predecessor was fetched rather than diffed against `None`.
+        let second = with_user(Some(user()), async {
+            history_page(&pool, PROBE, &name, 2, 2).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            second
+                .versions
+                .iter()
+                .map(|v| v.version)
+                .collect::<Vec<_>>(),
+            vec![3, 2]
+        );
+        let title = second.versions[0]
+            .changes
+            .iter()
+            .find(|change| change.field == "title")
+            .expect("title changed in version 3");
+        assert_eq!(title.old.as_str(), Some("v1"));
+        assert_eq!(title.new.as_str(), Some("v2"));
+    }
+
+    #[tokio::test]
+    async fn restore_reads_only_the_requested_snapshot_and_records_a_new_tip() {
+        let pool = ferris_db::memory_db().await.unwrap();
+        let name = seeded(&pool).await;
+
+        let restored = with_user(Some(user()), async {
+            restore_at(&pool, PROBE, &name, 2).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(restored.restored_version, 2);
+        assert_eq!(
+            restored.version, 6,
+            "the restore itself is a new version row"
+        );
+        assert_eq!(
+            restored.document.get("title").and_then(Value::as_str),
+            Some("v1")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_history_is_not_an_error() {
+        let pool = ferris_db::memory_db().await.unwrap();
+        let name = seeded(&pool).await;
+        let page = with_user(Some(user()), async {
+            history_page(&pool, PROBE, &name, 2, 100).await
+        })
+        .await
+        .unwrap();
+        assert!(page.versions.is_empty());
+    }
+}

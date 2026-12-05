@@ -38,10 +38,12 @@ use ferris_auth::middleware::AuthenticatedUser;
 use ferris_core::permissions::{Permission, Resource, check_permission, is_superuser};
 use ferris_core::{AuthzError, Error, Result, ValidationError, Value};
 use ferris_db::Db;
+use ferris_document::{DocumentEngine, EngineContext};
+use ferris_schema::DoctypeMeta;
 use serde::{Deserialize, Serialize};
 
 use crate::router::{ApiState, error_response};
-use crate::store::{DocStore, effective_meta, validate_doctype};
+use crate::store::{DocStore, effective_meta, validate_doctype, validate_name};
 use crate::types::ListRequest;
 
 /// Rows accepted by one `POST /api/data/import/{doctype}`.
@@ -169,9 +171,12 @@ pub struct ImportReport {
 
 /// Run an import against `doctype` as the ambient caller.
 ///
-/// Each row goes through [`DocStore::create`], or [`DocStore::update`] when the
-/// mode is `upsert` and the row names a document. A failure is recorded against
-/// the row's index and the next row still runs.
+/// A plain `insert` first tries the engine's batch `create_bulk`: the whole
+/// request commits or rolls back in one transaction, with the physical shape
+/// resolved once. If the batch fails for any reason it falls back to the
+/// per-row loop below, which reports the failures by row index. That keeps the
+/// "one bad row does not sink the batch" contract while making the common
+/// all-valid import one transaction instead of N.
 ///
 /// # Errors
 ///
@@ -189,6 +194,13 @@ pub async fn run_import(pool: &Db, doctype: &str, req: &ImportRequest) -> Result
     }
     let mode = ImportMode::parse(req.mode.as_deref())?;
 
+    if mode == ImportMode::Insert
+        && !import_needs_per_row(doctype)
+        && let Ok(report) = import_insert_bulk(pool, doctype, &req.rows).await
+    {
+        return Ok(report);
+    }
+
     let mut report = ImportReport {
         inserted: 0,
         updated: 0,
@@ -202,6 +214,85 @@ pub async fn run_import(pool: &Db, doctype: &str, req: &ImportRequest) -> Result
         }
     }
     Ok(report)
+}
+
+/// Whether an imported `DocType` must stay on the per-row path.
+///
+/// `create_bulk` is the engine write only: it does not run the API's
+/// customization mirror (`Custom Field`/`Property Setter`/`Custom DocPerm`/
+/// `DocPerm`), which also invalidates the cached effective metadata, and it does
+/// not derive `Workspace.content` from the columns. Those few names keep the
+/// path whose post-write steps are already correct.
+fn import_needs_per_row(doctype: &str) -> bool {
+    matches!(
+        doctype,
+        "Custom Field" | "Property Setter" | "Custom DocPerm" | "DocPerm"
+    ) || doctype == crate::workspace_store::WORKSPACE
+}
+
+/// Try the whole `insert` batch through [`DocumentEngine::create_bulk`].
+///
+/// Any invalid row, explicit name or engine failure returns `Err`, and the
+/// caller falls back to the per-row loop so the failure is still reported
+/// against its row instead of failing the request.
+#[allow(clippy::result_large_err)] // `ferris_core::Error` is the shared taxonomy
+async fn import_insert_bulk(pool: &Db, doctype: &str, rows: &[Value]) -> Result<ImportReport> {
+    if rows.is_empty() {
+        return Ok(ImportReport {
+            inserted: 0,
+            updated: 0,
+            errors: Vec::new(),
+        });
+    }
+    // A body `name` is a primary key and goes through the same validation as a
+    // route parameter. A bad one falls back so the row loop reports it.
+    for row in rows {
+        if !matches!(row, Value::Object(_)) {
+            return Err(ValidationError::Invalid("row must be a JSON object".to_string()).into());
+        }
+        if let Some(name) = row.get("name").and_then(Value::as_str)
+            && !name.is_empty()
+        {
+            validate_name(name)?;
+        }
+    }
+    let meta = effective_meta(pool, doctype).await?;
+    let inserted = DocumentEngine::new(pool.clone())
+        .create_bulk(&import_context(doctype, meta.as_ref()), rows.to_vec())
+        .await?;
+    // `create_bulk` is the engine write; the REST store also publishes a live
+    // insert event per row, so an open Desk refreshes without a manual reload.
+    for document in &inserted {
+        if let Some(name) = document.get("name").and_then(Value::as_str) {
+            crate::notify::notify_doc_insert(doctype, name, document);
+        }
+    }
+    Ok(ImportReport {
+        inserted: inserted.len(),
+        updated: 0,
+        errors: Vec::new(),
+    })
+}
+
+/// The engine context the REST store would build for this caller.
+///
+/// Mirrors `crate::store::meta::context` (that helper is `pub(super)` to the
+/// store module): the DocType's naming declaration is authoritative, the write
+/// runs as the ambient task user, and tests may pin explicit names.
+fn import_context<'a>(doctype: &str, meta: Option<&'a DoctypeMeta>) -> EngineContext<'a> {
+    let naming_series = meta.map(|m| m.naming_series.clone()).unwrap_or_default();
+    let mut ctx = EngineContext::new(doctype, naming_series);
+    if let Some(meta) = meta {
+        ctx.naming_type = meta.effective_naming_type();
+        ctx.naming_field = meta.naming_field.clone();
+        ctx.meta = Some(meta);
+    }
+    ctx.user = ferris_document::current_user();
+    #[cfg(test)]
+    {
+        ctx.allow_explicit_name = true;
+    }
+    ctx
 }
 
 /// What one imported row did.
@@ -820,6 +911,36 @@ mod tests {
             assert_eq!(report.errors[0].row, 2);
             let first = DocStore::get(&pool, "Probe", "IMP-1").await.unwrap();
             assert_eq!(first.get("title").and_then(Value::as_str), Some("one"));
+        })
+        .await;
+    }
+
+    /// The all-valid insert path runs through `create_bulk`: one batch, no
+    /// per-row fallback, and the report names every row as inserted.
+    #[tokio::test]
+    async fn import_insert_fast_path_reports_the_whole_batch() {
+        register_probe();
+        let pool = pool().await;
+        ferris_document::with_user(Some(admin()), async {
+            let req = ImportRequest {
+                rows: vec![
+                    ferris_core::value!({ "name": "FAST-1", "title": "one" }),
+                    ferris_core::value!({ "name": "FAST-2", "title": "two" }),
+                    ferris_core::value!({ "name": "FAST-3", "title": "three" }),
+                ],
+                mode: Some("insert".to_string()),
+                as_job: false,
+            };
+            let report = run_import(&pool, "Probe", &req).await.expect("batch runs");
+            assert_eq!(report.inserted, 3);
+            assert_eq!(report.updated, 0);
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            for name in ["FAST-1", "FAST-2", "FAST-3"] {
+                assert!(
+                    DocStore::get(&pool, "Probe", name).await.is_ok(),
+                    "{name} was committed by the batch"
+                );
+            }
         })
         .await;
     }

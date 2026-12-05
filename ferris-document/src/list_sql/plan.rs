@@ -289,14 +289,63 @@ impl Plan {
         Ok(self)
     }
 
-    /// Render the `WHERE` body with its parameters, or `None` when empty.
-    fn where_clause(&self, dialect: Dialect, params: &mut Vec<Value>) -> Result<Option<String>> {
-        if self.predicates.is_empty() {
-            return Ok(None);
-        }
-        let mut terms = Vec::with_capacity(self.predicates.len());
+    /// Add the `owner = ? OR name IN (...)` disjunction.
+    ///
+    /// This is the SQL spelling of "the rows I own **or** the documents shared
+    /// with me", the shape `ReadScope::Owner` takes once `tab_share` adds names.
+    /// It is pushed as one parenthesised OR group so the rest of the `WHERE`
+    /// still ANDs with it; appending `owner = ?` and `name IN (...)` as two
+    /// separate predicates would turn the union into an intersection and drop
+    /// every shared document.
+    ///
+    /// The caller must keep the fallback path when the set exceeds the backend's
+    /// bind ceiling; [`crate::engine::DocumentEngine::list_page`] decides that
+    /// before calling here.
+    pub fn with_owner_or_names(
+        mut self,
+        owner: &str,
+        names: impl IntoIterator<Item = String>,
+    ) -> Result<Self> {
+        Ident::new("owner")?;
+        Ident::new("name")?;
+        self.or_group.push(Predicate::Eq {
+            column: "owner".to_string(),
+            value: Value::string(owner),
+        });
+        self.or_group.push(Predicate::In {
+            column: "name".to_string(),
+            values: names.into_iter().map(Value::string).collect(),
+        });
+        Ok(self)
+    }
+
+    /// Render every `WHERE` term with its parameters.
+    ///
+    /// The predicates are ANDed and the caller's optional or-group is appended
+    /// as one parenthesised term, which is the only way to mix the two without
+    /// changing the meaning of the user's filters.
+    fn where_terms(&self, dialect: Dialect, params: &mut Vec<Value>) -> Result<Vec<String>> {
+        let mut terms = Vec::with_capacity(
+            self.predicates.len() + usize::from(!self.or_group.is_empty()),
+        );
         for predicate in &self.predicates {
             terms.push(render_predicate(predicate, dialect, params)?);
+        }
+        if !self.or_group.is_empty() {
+            let mut group = Vec::with_capacity(self.or_group.len());
+            for predicate in &self.or_group {
+                group.push(render_predicate(predicate, dialect, params)?);
+            }
+            terms.push(format!("({})", group.join(" OR ")));
+        }
+        Ok(terms)
+    }
+
+    /// Render the `WHERE` body with its parameters, or `None` when empty.
+    fn where_clause(&self, dialect: Dialect, params: &mut Vec<Value>) -> Result<Option<String>> {
+        let terms = self.where_terms(dialect, params)?;
+        if terms.is_empty() {
+            return Ok(None);
         }
         Ok(Some(format!(" WHERE {}", terms.join(" AND "))))
     }
@@ -362,10 +411,8 @@ impl Plan {
         }
         let mut params = Vec::new();
         let quoted = Ident::new(table)?.quote(dialect);
-        let mut terms = Vec::with_capacity(self.predicates.len() + 1);
-        for predicate in &self.predicates {
-            terms.push(render_predicate(predicate, dialect, &mut params)?);
-        }
+        let mut terms = self.where_terms(dialect, &mut params)?;
+        terms.reserve(1);
         if let Some(term) = self.keyset_term(dialect)? {
             self.bind_keyset(&mut params);
             terms.push(term);
@@ -502,6 +549,35 @@ impl Plan {
         Ok(Stmt::new(sql, params))
     }
 
+    /// [`Self::select_all`] with a hard ceiling on the rows it may materialise.
+    ///
+    /// The fallback list path filters in Rust, so it cannot push `LIMIT` into
+    /// the page itself without shortening it. It can still bound the scan: this
+    /// asks for `cap + 1` rows, and one extra row is the overflow signal the
+    /// caller turns into a typed validation error before it reads any child
+    /// table. Without the cap a single request over a large table materialised
+    /// every row in memory.
+    pub fn select_all_bounded(
+        &self,
+        table: &str,
+        dialect: Dialect,
+        cap: u32,
+    ) -> Result<Stmt> {
+        let mut params = Vec::new();
+        let quoted = Ident::new(table)?.quote(dialect);
+        let where_sql = self.where_clause(dialect, &mut params)?;
+        let order = self.paging_order_clause(dialect)?;
+        let sql = format!(
+            "SELECT {} FROM {quoted}{where_sql}{order} LIMIT ?",
+            self.projection_sql(dialect)?,
+            where_sql = where_sql.unwrap_or_default()
+        );
+        // `cap + 1`: one row past the ceiling proves the scan would have been
+        // larger. Saturating at `u32::MAX` keeps the extra row from wrapping.
+        params.push(Value::from(i64::from(cap.saturating_add(1))));
+        Ok(Stmt::new(sql, params))
+    }
+
     /// The total row count for a plan whose every filter reached SQL.
     pub fn count(&self, table: &str, dialect: Dialect) -> Result<Stmt> {
         let mut params = Vec::new();
@@ -544,6 +620,44 @@ mod tests {
             value: Value::string(value),
             or: false,
         }
+    }
+
+    /// The owner-or-share union must be one parenthesised OR group ANDed with
+    /// the rest; appending the two terms separately would turn the union into an
+    /// intersection and drop every shared row.
+    #[test]
+    fn owner_or_shared_names_is_one_disjunction() {
+        let plan = Plan::default()
+            .with_equality("docstatus", Value::from(1i64))
+            .unwrap()
+            .with_owner_or_names(
+                "ada@local",
+                ["SHARED-1".to_string(), "SHARED-2".to_string()],
+            )
+            .unwrap();
+        let stmt = plan.select_page("tabToDo", Dialect::SQLite, 20, 0).unwrap();
+        let sql = stmt.sql();
+        assert!(sql.contains("\"docstatus\" = ?"), "{sql}");
+        assert!(
+            sql.contains("(\"owner\" = ? OR \"name\" IN (?, ?))"),
+            "{sql}"
+        );
+        // AND binds the group to the ordinary predicate; the OR is inside.
+        assert!(sql.contains(" AND (\"owner\" = ?"), "{sql}");
+        assert_eq!(stmt.params()[0], Value::from(1i64));
+        assert_eq!(stmt.params()[1], Value::string("ada@local"));
+    }
+
+    /// The bounded fallback fetch carries `LIMIT cap + 1`, so the caller can see
+    /// one row past the ceiling without materialising the whole table.
+    #[test]
+    fn a_bounded_scan_fetches_one_row_past_the_cap() {
+        let plan = Plan::default();
+        let stmt = plan
+            .select_all_bounded("tabToDo", Dialect::SQLite, 5)
+            .unwrap();
+        assert!(stmt.sql().contains("LIMIT ?"), "{}", stmt.sql());
+        assert_eq!(stmt.params().last(), Some(&Value::from(6i64)));
     }
 
     /// PERF-05: the Desk filter is written in document spelling (`submitted`),
