@@ -182,12 +182,15 @@ pub struct DashboardStyle {
     /// Separation between two tiles, in pixels; absent means the Desk's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_px: Option<u8>,
-    /// The board's own inner padding, in pixels.
+    /// Grid columns. Clamped to 1..=24. Defaults to 12.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub padding_px: Option<u8>,
-    /// The board's corner radius, in pixels.
+    pub columns: Option<u8>,
+    /// Row height in pixels. Clamped to 24..=200. Defaults to 72.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub border_radius: Option<u8>,
+    pub row_height_px: Option<u8>,
+    /// Maximum rows. Clamped to 1..=200. Defaults to 64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<u8>,
     /// Whether the board draws its title in full-screen mode. Absent means yes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_full_screen: Option<bool>,
@@ -200,8 +203,9 @@ impl DashboardStyle {
         self.background.is_none()
             && self.background_custom.is_none()
             && self.gap_px.is_none()
-            && self.padding_px.is_none()
-            && self.border_radius.is_none()
+            && self.columns.is_none()
+            && self.row_height_px.is_none()
+            && self.max_rows.is_none()
             && self.title_full_screen.is_none()
     }
 
@@ -216,8 +220,9 @@ impl DashboardStyle {
                 .clone()
                 .or_else(|| base.background_custom.clone()),
             gap_px: self.gap_px.or(base.gap_px),
-            padding_px: self.padding_px.or(base.padding_px),
-            border_radius: self.border_radius.or(base.border_radius),
+            columns: self.columns.or(base.columns),
+            row_height_px: self.row_height_px.or(base.row_height_px),
+            max_rows: self.max_rows.or(base.max_rows),
             title_full_screen: self.title_full_screen.or(base.title_full_screen),
         }
     }
@@ -229,8 +234,9 @@ impl DashboardStyle {
             background: self.background.clone(),
             background_custom: self.background_custom.clone(),
             gap_px: self.gap_px.map(|n| n.min(MAX_GAP_SPEC)),
-            padding_px: self.padding_px.map(|n| n.min(MAX_PADDING_SPEC)),
-            border_radius: self.border_radius.map(|n| n.min(MAX_RADIUS_SPEC)),
+            columns: self.columns.map(|n| n.clamp(1, 24)),
+            row_height_px: self.row_height_px.map(|n| n.clamp(24, 200)),
+            max_rows: self.max_rows.map(|n| n.clamp(1, 200)),
             title_full_screen: self.title_full_screen,
         }
     }

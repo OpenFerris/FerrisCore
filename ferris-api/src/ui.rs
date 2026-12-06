@@ -177,8 +177,9 @@ fn dashboard_style(style: registry::DashboardStyle) -> contract::DashboardStyle 
         background: style.background,
         background_custom: style.background_custom,
         gap_px: style.gap_px,
-        padding_px: style.padding_px,
-        border_radius: style.border_radius,
+        columns: style.columns,
+        row_height_px: style.row_height_px,
+        max_rows: style.max_rows,
         title_full_screen: style.title_full_screen,
     }
 }
@@ -321,8 +322,9 @@ mod tests {
                         background: Some("muted".into()),
                         background_custom: None,
                         gap_px: Some(20),
-                        padding_px: None,
-                        border_radius: None,
+                        columns: None,
+                        row_height_px: None,
+                        max_rows: None,
                         title_full_screen: None,
                     }),
                     widgets: vec![registry::WidgetInstanceSpec {

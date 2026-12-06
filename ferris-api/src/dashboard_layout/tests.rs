@@ -172,16 +172,18 @@ fn a_saved_config_clamps_numbers_and_keeps_absent_fields_absent() {
     let raw: DashboardConfig = serde_json::from_value(serde_json::json!({
         "style": {
             "gap_px": 200,
-            "padding_px": 200,
-            "border_radius": 200,
+            "columns": 200,
+            "row_height_px": 200,
+            "max_rows": 200,
             "background": "muted",
         },
     }))
     .expect("the config parses");
     let clamped = raw.clamped();
     assert_eq!(clamped.style.gap_px, Some(contract::MAX_GAP));
-    assert_eq!(clamped.style.padding_px, Some(contract::MAX_PADDING));
-    assert_eq!(clamped.style.border_radius, Some(contract::MAX_RADIUS));
+    assert_eq!(clamped.style.columns, Some(24));
+    assert_eq!(clamped.style.row_height_px, Some(200));
+    assert_eq!(clamped.style.max_rows, Some(200));
     // The fields the override did not declare stay absent — "inherit",
     // not "zero".
     assert_eq!(clamped.style.title_full_screen, None);
