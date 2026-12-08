@@ -318,8 +318,10 @@ pub(crate) async fn open_pool(config: &DatabaseConfig) -> Result<DbPool> {
         DatabaseType::SQLite => {
             // WAL lets readers and the writer coexist; `NORMAL` removes the
             // per-commit fsync without risking corruption under WAL. The cache
-            // and mmap sizes are per connection and SQLite otherwise keeps a
-            // small 2 MiB page cache, which shows up on every list query.
+            // is per connection; it is deliberately small because a large
+            // `mmap_size` over a big file makes the OS map whole pages into the
+            // process (RSS spikes) even though the same pages are already in the
+            // page cache. `mmap_size=0` keeps reads on the normal page cache.
             //
             // The busy timeout is deliberately long: a worker or the scheduler
             // can hold the write lock for a whole batch, and the API must wait
@@ -334,8 +336,8 @@ pub(crate) async fn open_pool(config: &DatabaseConfig) -> Result<DbPool> {
                 .synchronous(SqliteSynchronous::Normal)
                 .busy_timeout(std::time::Duration::from_secs(30))
                 .foreign_keys(true)
-                .pragma("cache_size", "-16000")
-                .pragma("mmap_size", "268435456")
+                .pragma("cache_size", "-4000")
+                .pragma("mmap_size", "0")
                 .pragma("temp_store", "MEMORY")
                 .pragma("wal_autocheckpoint", "1000")
                 .pragma("query_only", "OFF");

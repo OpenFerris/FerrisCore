@@ -129,7 +129,11 @@ async fn sqlite_connection_pragmas_are_applied() {
         .unwrap();
     assert_eq!(autocheckpoint.opt_i64("wal_autocheckpoint"), Some(1000));
     let cache = db.fetch_one(&Stmt::raw("PRAGMA cache_size")).await.unwrap();
-    assert_eq!(cache.opt_i64("cache_size"), Some(-16000));
+    assert_eq!(
+        cache.opt_i64("cache_size"),
+        Some(-4000),
+        "4 MiB per connection: a larger cache only hides the OS page cache"
+    );
 }
 
 /// A SQLite pool keeps the configured number of connections. WAL and the busy
