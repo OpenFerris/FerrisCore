@@ -30,14 +30,21 @@ impl Plan {
         order_by: Option<&str>,
         columns: &[FieldMeta],
     ) -> (Self, Vec<Residual>) {
-        let mut plan = Plan::default();
-        plan.projection = SELECT_COLUMNS
-            .iter()
-            .map(|column| (*column).to_string())
-            .collect();
+        let mut plan = Self {
+            projection: SELECT_COLUMNS
+                .iter()
+                .map(|column| Projection::Column((*column).to_string()))
+                .collect(),
+            ..Self::default()
+        };
         for field in columns {
-            if !plan.projection.contains(&field.fieldname) {
-                plan.projection.push(field.fieldname.clone());
+            let already = plan
+                .projection
+                .iter()
+                .any(|item| matches!(item, Projection::Column(name) if name == &field.fieldname));
+            if !already {
+                plan.projection
+                    .push(Projection::Column(field.fieldname.clone()));
             }
         }
         let mut residual = Vec::new();
@@ -213,6 +220,30 @@ impl Plan {
     /// How many filters stayed in Rust.
     pub fn residual_count(&self) -> usize {
         self.residual
+    }
+
+    /// Project the requested SQL-backed virtual fields.
+    ///
+    /// The expression is trusted Rust code (`register_virtual_field_sql`), not
+    /// a caller value; the alias is the declared fieldname, so the row
+    /// reconstructs through [`DocShape::row_to_document`]. A field the caller
+    /// did not project is not added, which keeps an unrequested virtual out of
+    /// the query.
+    #[must_use]
+    pub fn with_sql_virtuals(mut self, sql_virtuals: &[(FieldMeta, String)]) -> Self {
+        for (field, expression) in sql_virtuals {
+            let already = self.projection.iter().any(|item| match item {
+                Projection::Column(name) => name == &field.fieldname,
+                Projection::Expr { alias, .. } => alias == &field.fieldname,
+            });
+            if !already {
+                self.projection.push(Projection::Expr {
+                    sql: expression.clone(),
+                    alias: field.fieldname.clone(),
+                });
+            }
+        }
+        self
     }
 
     /// Add an extra `WHERE` term the caller supplies, already trusted.
@@ -463,7 +494,16 @@ impl Plan {
     fn projection_sql(&self, dialect: Dialect) -> Result<String> {
         self.projection
             .iter()
-            .map(|column| Ident::new(column).map(|ident| ident.quote(dialect)))
+            .map(|item| match item {
+                Projection::Column(column) => Ident::new(column).map(|ident| ident.quote(dialect)),
+                Projection::Expr { sql, alias } => {
+                    // The expression is trusted Rust code; the alias is quoted
+                    // exactly like a column so a declared fieldname with odd
+                    // characters cannot break the statement.
+                    let alias = Ident::new(alias)?.quote(dialect);
+                    Ok(format!("({sql}) AS {alias}"))
+                }
+            })
             .collect::<Result<Vec<_>>>()
             .map(|quoted| quoted.join(", "))
     }

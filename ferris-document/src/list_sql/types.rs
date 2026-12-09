@@ -185,6 +185,17 @@ pub(crate) struct KeyCursor {
     pub desc: bool,
 }
 
+/// One item of the `SELECT` list.
+///
+/// A column is quoted through [`Ident`]; an expression is trusted Rust code
+/// registered with `register_virtual_field_sql` and is aliased back to the
+/// declared fieldname, so the row reconstructs like any other column.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Projection {
+    Column(String),
+    Expr { sql: String, alias: String },
+}
+
 /// The SQL half of a list request: a `WHERE` body, an `ORDER BY` and a page.
 ///
 /// Deliberately *not* a general query builder. It builds exactly the one
@@ -204,9 +215,10 @@ pub struct Plan {
     /// express without an explicit tree.
     pub(crate) or_group: Vec<Predicate>,
     pub(crate) order_by: Option<(OrderKey, bool)>,
-    /// The columns the `SELECT` projects: the system columns plus every
-    /// declared field column, so the engine can rebuild the document.
-    pub(crate) projection: Vec<String>,
+    /// The columns and trusted expressions the `SELECT` projects: the system
+    /// columns, every declared field column and any requested SQL-backed
+    /// virtual, so the engine can rebuild the document.
+    pub(crate) projection: Vec<Projection>,
     /// `true` when the ORDER BY field had no column and ordering happens in Rust.
     pub(crate) order_in_rust: bool,
     /// How many filters stayed behind for the Rust filter to apply. Kept on the

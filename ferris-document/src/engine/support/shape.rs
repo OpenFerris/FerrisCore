@@ -52,6 +52,14 @@ pub(in crate::engine) struct DocShape {
     pub columns: Vec<FieldMeta>,
     /// `Table` fields with a resolvable child.
     pub tables: Vec<TableShape>,
+    /// Virtual fields the database computes: `(declared field, SQL expression)`.
+    ///
+    /// A field registered with
+    /// [`ferris_document::register_virtual_field_sql`] is projected as
+    /// `(expression) AS field` in every `SELECT` this shape builds, so the
+    /// engine reads it from the row instead of calling a provider per row. The
+    /// expression is trusted Rust code; the declared `fieldtype` decodes it.
+    pub sql_virtuals: Vec<(FieldMeta, String)>,
 }
 
 impl DocShape {
@@ -61,6 +69,7 @@ impl DocShape {
             meta: None,
             columns: Vec::new(),
             tables: Vec::new(),
+            sql_virtuals: Vec::new(),
         }
     }
 
@@ -113,10 +122,24 @@ impl DocShape {
                 columns: stored_columns(&child_meta, dialect),
             });
         }
+        // A SQL-backed virtual field is a declared `virtual` field whose value
+        // the database computes; a registration without the declaration is
+        // ignored instead of inventing a field the metadata does not expose.
+        let sql_virtuals = super::virtual_fields::sql_virtual_fields(doctype)
+            .into_iter()
+            .filter_map(|(name, expression)| {
+                meta.fields
+                    .iter()
+                    .find(|field| field.r#virtual && field.fieldname == name)
+                    .cloned()
+                    .map(|field| (field, expression))
+            })
+            .collect();
         Ok(Self {
             meta: Some(meta),
             columns,
             tables,
+            sql_virtuals,
         })
     }
 
@@ -145,14 +168,42 @@ impl DocShape {
     }
 
     /// The `SELECT` list that reconstructs one document.
+    /// The `SELECT` list that reconstructs one stored document.
+    ///
+    /// A write path reads the stored row through this list (update, delete,
+    /// versioning, search indexing): a SQL-backed virtual is **not** stored, so
+    /// it must not enter a snapshot or a restore body.
     pub(in crate::engine) fn select_list(&self, dialect: Dialect) -> Result<String> {
-        let mut names: Vec<&str> = SYSTEM_COLUMNS.to_vec();
-        names.extend(self.columns.iter().map(|field| field.fieldname.as_str()));
-        names
-            .into_iter()
+        self.select_list_with(dialect, false)
+    }
+
+    /// The `SELECT` list for a document returned to the caller.
+    ///
+    /// Adds the SQL-backed virtual fields to the projection. The expression is
+    /// trusted Rust code registered with `register_virtual_field_sql`; the
+    /// alias is quoted like any column and `row_to_document` decodes it with the
+    /// declared `fieldtype`.
+    pub(in crate::engine) fn select_list_read(&self, dialect: Dialect) -> Result<String> {
+        self.select_list_with(dialect, true)
+    }
+
+    fn select_list_with(&self, dialect: Dialect, include_sql_virtuals: bool) -> Result<String> {
+        let mut terms: Vec<String> = SYSTEM_COLUMNS
+            .iter()
             .map(|name| q(dialect, name))
-            .collect::<Result<Vec<_>>>()
-            .map(|quoted| quoted.join(", "))
+            .collect::<Result<Vec<_>>>()?;
+        for field in &self.columns {
+            terms.push(q(dialect, &field.fieldname)?);
+        }
+        if include_sql_virtuals {
+            for (field, expression) in &self.sql_virtuals {
+                terms.push(format!(
+                    "({expression}) AS {}",
+                    q(dialect, &field.fieldname)?
+                ));
+            }
+        }
+        Ok(terms.join(", "))
     }
 
     /// Rebuild a document `Value` from one row of [`Self::select_list`].
@@ -187,6 +238,14 @@ impl DocShape {
         }
         let doctype = self.meta.as_ref().map_or("", |meta| meta.name.as_str());
         for field in &self.columns {
+            if let Some(value) = column_to_value(field, row, doctype)? {
+                map.insert(field.fieldname.clone(), value);
+            }
+        }
+        // A SQL virtual is read from its alias. When the list projection did
+        // not ask for it, the alias is absent and the document correctly omits
+        // the field; `virtual_read_many` skips it (SQL owns it).
+        for (field, _) in &self.sql_virtuals {
             if let Some(value) = column_to_value(field, row, doctype)? {
                 map.insert(field.fieldname.clone(), value);
             }

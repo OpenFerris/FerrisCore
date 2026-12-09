@@ -248,6 +248,27 @@ impl DocumentEngine {
         .await
     }
 
+    /// [`Self::read_row`] plus the SQL-backed virtual fields.
+    ///
+    /// A detail returned to the caller uses this; a write precondition
+    /// (`save_single`, a secret read, a lifecycle operation) keeps the stored
+    /// row so a computed value can never reach a snapshot or a restore body.
+    pub(super) async fn read_row_for_read(
+        &self,
+        ctx: &EngineContext<'_>,
+        name: &str,
+    ) -> Result<(Value, Option<String>)> {
+        self.ensure_table_with(&ctx.doctype, ctx.meta).await?;
+        read_row_for_read_via(
+            &mut WriteSink::Db(&self.db),
+            &self.db,
+            &ctx.doctype,
+            name,
+            ctx.meta,
+        )
+        .await
+    }
+
     /// Fetch a document by name, authorized as `ctx.user`.
     ///
     /// The DocType comes from the context, not from a separate argument: a
@@ -289,7 +310,7 @@ impl DocumentEngine {
             })?;
             return virtual_read(ctx, provider.get(ctx, name)?);
         }
-        let (value, owner) = self.read_row(ctx, name).await?;
+        let (value, owner) = self.read_row_for_read(ctx, name).await?;
         self.ensure_runtime_tables().await?;
         self.authorize(ctx, name, authz_owner(ctx, owner.as_deref()), action)
             .await?;
@@ -331,7 +352,7 @@ impl DocumentEngine {
         // framework write on that identity's behalf (DOC-01).
         require_authenticated(ctx, &ctx.doctype, Permission::Read)?;
         let name = ctx.doctype.clone();
-        match self.read_row(ctx, &name).await {
+        match self.read_row_for_read(ctx, &name).await {
             Ok((value, owner)) => {
                 self.ensure_runtime_tables().await?;
                 self.authorize(
@@ -466,10 +487,7 @@ impl DocumentEngine {
             })?;
             let documents = provider.list(ctx, params)?;
             let total = provider.count(ctx, params)?;
-            let documents = documents
-                .into_iter()
-                .map(|value| virtual_read(ctx, value))
-                .collect::<Result<Vec<_>>>()?;
+            let documents = virtual_read_many(ctx, documents, params.fields.as_deref())?;
             return Ok(crate::ListPage {
                 documents,
                 total,
@@ -569,6 +587,30 @@ impl DocumentEngine {
         }
         let params = &params;
 
+        // SQL-backed virtual fields: only the ones the caller projected or a
+        // Rust-side filter/order needs. A normal list does not ask for them, so
+        // the expression never runs; a form/detail does, and it costs one column
+        // of the same query. A filter on a virtual field stays in Rust (the
+        // planner records it as `NotAColumn`), so the expression has to travel
+        // with the row for the fallback to evaluate it.
+        let sql_virtuals: Vec<_> = shape
+            .sql_virtuals
+            .iter()
+            .filter(|(field, _)| {
+                let name = field.fieldname.as_str();
+                params
+                    .fields
+                    .as_ref()
+                    .is_none_or(|fields| fields.iter().any(|candidate| candidate == name))
+                    || params.filters.contains_key(name)
+                    || params.filter_ops.iter().any(|filter| filter.field == name)
+                    || params
+                        .order_by
+                        .as_deref()
+                        .is_some_and(|order| order.split_whitespace().next() == Some(name))
+            })
+            .cloned()
+            .collect();
         let (mut plan, residual) = list_sql::Plan::build(
             dialect,
             &params.filters,
@@ -577,6 +619,7 @@ impl DocumentEngine {
             params.order_by.as_deref(),
             columns,
         );
+        plan = plan.with_sql_virtuals(&sql_virtuals);
         let mut only_names_in_rust = false;
         if let Some(only) = &params.only_names {
             // A name set is a `name IN (...)`: the one predicate the engine's
@@ -800,11 +843,9 @@ impl DocumentEngine {
 
         // Field-level read permissions and `Password` masking happen last, on
         // the rows that survived the filter and the page, so filtering and
-        // search still see the real values.
-        let mut documents: Vec<Value> = documents
-            .into_iter()
-            .map(|value| virtual_read(ctx, value))
-            .collect::<Result<Vec<_>>>()?;
+        // search still see the real values. The projection is passed through so
+        // a list that never asked for a virtual field does not compute one.
+        let mut documents = virtual_read_many(ctx, documents, params.fields.as_deref())?;
         if let Some(fields) = &params.fields {
             documents = documents
                 .into_iter()

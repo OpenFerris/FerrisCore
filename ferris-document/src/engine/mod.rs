@@ -512,8 +512,9 @@ pub use write::{AppCommandScope, DEFAULT_APP_COMMAND_TTL_SECONDS, purge_expired_
 pub use support::SYSTEM_FIELDS;
 pub(crate) use support::is_engine_field;
 pub use support::{
-    VirtualDoctypeProvider, VirtualFieldContextProvider, VirtualFieldProvider,
-    register_virtual_doctype, register_virtual_field, register_virtual_field_with_context,
+    VirtualDoctypeProvider, VirtualFieldBatchProvider, VirtualFieldContextProvider,
+    VirtualFieldProvider, register_virtual_doctype, register_virtual_field,
+    register_virtual_field_batch, register_virtual_field_sql, register_virtual_field_with_context,
 };
 
 /// Whether the installed `User Permission` rules admit `document`.

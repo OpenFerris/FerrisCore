@@ -16,6 +16,22 @@ pub(in crate::engine) async fn read_row_via(
     read_row_with_shape_via(sink, &shape, doctype, name).await
 }
 
+/// [`read_row_via`] for a document returned to the caller.
+///
+/// The stored read is the only shape a write path may see; a document that
+/// leaves the engine also carries its SQL-backed virtual fields, exactly as
+/// [`super::super::DocumentEngine::get`] needs.
+pub(in crate::engine) async fn read_row_for_read_via(
+    sink: &mut WriteSink<'_>,
+    db: &Db,
+    doctype: &str,
+    name: &str,
+    fallback: Option<&DoctypeMeta>,
+) -> Result<(Value, Option<String>)> {
+    let shape = DocShape::resolve(db, doctype, sink.dialect(), fallback).await?;
+    read_row_with_shape_read_via(sink, &shape, doctype, name).await
+}
+
 /// [`read_row_via`] with the physical shape already resolved.
 ///
 /// A lifecycle operation (`update`, `delete`, `rename`, `restore`, `purge`)
@@ -34,6 +50,41 @@ pub(in crate::engine) async fn read_row_with_shape_via(
             format!(
                 "SELECT {} FROM {} WHERE name = ?",
                 shape.select_list(sink.dialect())?,
+                q(sink.dialect(), &table)?
+            ),
+            vec![Value::from(name)],
+        ))
+        .await?;
+    match row {
+        Some(row) => {
+            let owner = row.opt_str("owner");
+            let mut value = shape.row_to_document(&row)?;
+            read_children(sink, shape, doctype, name, &mut value).await?;
+            Ok((value, owner))
+        }
+        None => Err(Error::Document(DocumentError::NotFound {
+            doctype: doctype.to_string(),
+            name: name.to_string(),
+        })),
+    }
+}
+
+/// [`read_row_with_shape_via`] plus the SQL-backed virtual fields.
+///
+/// Only a read returned to the caller uses this: a write snapshot never
+/// contains a computed value, so a restore cannot write one back.
+pub(in crate::engine) async fn read_row_with_shape_read_via(
+    sink: &mut WriteSink<'_>,
+    shape: &DocShape,
+    doctype: &str,
+    name: &str,
+) -> Result<(Value, Option<String>)> {
+    let table = table_name(doctype)?;
+    let row = sink
+        .fetch_optional(&Stmt::new(
+            format!(
+                "SELECT {} FROM {} WHERE name = ?",
+                shape.select_list_read(sink.dialect())?,
                 q(sink.dialect(), &table)?
             ),
             vec![Value::from(name)],

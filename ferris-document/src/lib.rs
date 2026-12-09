@@ -36,8 +36,9 @@ pub use engagement::{CommentStore, DocComment, EngagementPage, LikeState, LikeSt
 pub use engine::{
     AppCommandScope, ApplyKind, ApplyOp, DEFAULT_APP_COMMAND_TTL_SECONDS, DefaultContext,
     DocumentEngine, EngineContext, ListPage, ListQuery, SYSTEM_FIELDS, VirtualDoctypeProvider,
-    VirtualFieldContextProvider, VirtualFieldProvider, purge_expired_app_commands,
-    register_virtual_doctype, register_virtual_field, register_virtual_field_with_context,
+    VirtualFieldBatchProvider, VirtualFieldContextProvider, VirtualFieldProvider,
+    purge_expired_app_commands, register_virtual_doctype, register_virtual_field,
+    register_virtual_field_batch, register_virtual_field_sql, register_virtual_field_with_context,
     table_name, user_permission_allows_document,
 };
 pub use ferris_core::DocStatus;

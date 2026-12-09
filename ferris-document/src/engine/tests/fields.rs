@@ -743,3 +743,377 @@ fn masked_field(fieldname: &str, fieldtype: &str, permlevel: u8) -> ferris_schem
         ..Default::default()
     }
 }
+
+/// A provider that records how many times the engine called it and how many
+/// documents each call carried. `compute` is a bug: the engine must use the
+/// batch hook for a list.
+#[derive(Default)]
+struct BatchProbe {
+    calls: std::sync::Mutex<Vec<(String, usize)>>,
+}
+
+impl crate::VirtualFieldContextProvider for BatchProbe {
+    fn compute(
+        &self,
+        _ctx: &EngineContext<'_>,
+        field: &str,
+        _document: &Value,
+    ) -> ferris_core::Result<Value> {
+        panic!("the engine must batch `{field}` instead of calling compute per row")
+    }
+
+    fn compute_many(
+        &self,
+        _ctx: &EngineContext<'_>,
+        field: &str,
+        documents: &[Value],
+    ) -> ferris_core::Result<Vec<Value>> {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((field.to_string(), documents.len()));
+        Ok(documents
+            .iter()
+            .map(|document| {
+                Value::from(format!(
+                    "{field}:{}",
+                    document
+                        .get("first")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                ))
+            })
+            .collect())
+    }
+
+    fn cacheable(&self) -> bool {
+        true
+    }
+}
+
+fn batch_meta(doctype: &str, virtuals: &[&str]) -> DoctypeMeta {
+    let mut fields = vec![field("first", "Data", 0), field("last", "Data", 0)];
+    fields.extend(virtuals.iter().map(|name| ferris_schema::FieldMeta {
+        fieldname: (*name).to_string(),
+        fieldtype: "Data".to_string(),
+        r#virtual: true,
+        ..Default::default()
+    }));
+    DoctypeMeta {
+        name: doctype.to_string(),
+        fields,
+        ..Default::default()
+    }
+}
+
+/// The same stored columns without the virtual declarations, so the fixture can
+/// create rows before the provider is registered (the create response reads the
+/// document and would otherwise demand one).
+fn stored_meta(doctype: &str) -> DoctypeMeta {
+    DoctypeMeta {
+        name: doctype.to_string(),
+        fields: vec![field("first", "Data", 0), field("last", "Data", 0)],
+        ..Default::default()
+    }
+}
+
+fn projected(fields: &[&str]) -> crate::ListQuery {
+    crate::ListQuery {
+        fields: Some(fields.iter().map(|name| (*name).to_string()).collect()),
+        ..Default::default()
+    }
+}
+
+/// Point 1: a list that does not project a virtual field never computes it.
+#[tokio::test]
+async fn a_list_skips_virtual_fields_it_did_not_project() {
+    let engine = engine().await;
+    let meta = batch_meta("PersonProjection", &["computed"]);
+    let ctx = EngineContext::new("PersonProjection", "")
+        .with_meta(&meta)
+        .allow_anonymous(true);
+    let stored = stored_meta("PersonProjection");
+    let create_ctx = EngineContext::new("PersonProjection", "")
+        .with_meta(&stored)
+        .allow_anonymous(true);
+    for first in ["Ada", "Grace", "Alan"] {
+        engine
+            .create(
+                &create_ctx,
+                ferris_core::value!({ "first": first, "last": "L" }),
+            )
+            .await
+            .expect("create");
+    }
+    let probe = std::sync::Arc::new(BatchProbe::default());
+    crate::register_virtual_field_with_context("PersonProjection", "computed", probe.clone());
+
+    let (documents, total) = engine
+        .list(&ctx, &projected(&["first"]))
+        .await
+        .expect("list without the virtual");
+    assert_eq!(total, 3);
+    assert!(documents.iter().all(|doc| doc.get("computed").is_none()));
+    assert!(
+        probe
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty(),
+        "a projection without the virtual must not call the provider"
+    );
+
+    let (documents, _) = engine
+        .list(&ctx, &projected(&["computed"]))
+        .await
+        .expect("list with the virtual");
+    assert!(documents.iter().all(|doc| doc.get("computed").is_some()));
+}
+
+/// Point 2: one page with two virtual fields makes one call per field, not one
+/// per row and field.
+#[tokio::test]
+async fn a_page_batches_each_virtual_field_once() {
+    let engine = engine().await;
+    let meta = batch_meta("PersonBatchPage", &["left", "right"]);
+    let ctx = EngineContext::new("PersonBatchPage", "")
+        .with_meta(&meta)
+        .allow_anonymous(true);
+    let stored = stored_meta("PersonBatchPage");
+    let create_ctx = EngineContext::new("PersonBatchPage", "")
+        .with_meta(&stored)
+        .allow_anonymous(true);
+    for first in ["Ada", "Grace", "Alan"] {
+        engine
+            .create(
+                &create_ctx,
+                ferris_core::value!({ "first": first, "last": "L" }),
+            )
+            .await
+            .expect("create");
+    }
+    let left = std::sync::Arc::new(BatchProbe::default());
+    let right = std::sync::Arc::new(BatchProbe::default());
+    crate::register_virtual_field_with_context("PersonBatchPage", "left", left.clone());
+    crate::register_virtual_field_with_context("PersonBatchPage", "right", right.clone());
+
+    let (documents, _) = engine
+        .list(&ctx, &projected(&["left", "right"]))
+        .await
+        .expect("list");
+    assert_eq!(documents.len(), 3);
+    let left_calls = left
+        .calls
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let right_calls = right
+        .calls
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(
+        left_calls,
+        vec![("left".to_string(), 3)],
+        "the left field is computed once for the page"
+    );
+    assert_eq!(
+        right_calls,
+        vec![("right".to_string(), 3)],
+        "the right field is computed once for the page"
+    );
+}
+
+/// Point 4: two reads of the same row in one request reuse a cacheable value.
+#[tokio::test]
+async fn a_cacheable_provider_is_memoized_within_one_request() {
+    let engine = engine().await;
+    let meta = batch_meta("PersonMemo", &["computed"]);
+    let ctx = EngineContext::new("PersonMemo", "")
+        .with_meta(&meta)
+        .allow_anonymous(true);
+    let stored = stored_meta("PersonMemo");
+    let create_ctx = EngineContext::new("PersonMemo", "")
+        .with_meta(&stored)
+        .allow_anonymous(true);
+    let created = engine
+        .create(
+            &create_ctx,
+            ferris_core::value!({ "first": "Ada", "last": "L" }),
+        )
+        .await
+        .expect("create");
+    let name = created
+        .get("name")
+        .and_then(Value::as_str)
+        .expect("name")
+        .to_string();
+    let probe = std::sync::Arc::new(BatchProbe::default());
+    crate::register_virtual_field_with_context("PersonMemo", "computed", probe.clone());
+
+    crate::with_user(None, async {
+        engine.get(&ctx, &name).await.expect("first read");
+        engine.get(&ctx, &name).await.expect("second read");
+    })
+    .await;
+    assert_eq!(
+        probe
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        1,
+        "the second read of the same row must hit the request memo"
+    );
+}
+
+/// Point 5: a SQL-backed virtual is projected and read without a provider.
+#[tokio::test]
+async fn a_sql_virtual_is_projected_without_calling_a_provider() {
+    let engine = engine().await;
+    let meta = batch_meta("PersonSql", &["full_name"]);
+    let ctx = EngineContext::new("PersonSql", "")
+        .with_meta(&meta)
+        .allow_anonymous(true);
+    crate::register_virtual_field_sql("PersonSql", "full_name", "first || ' ' || last");
+    let created = engine
+        .create(
+            &ctx,
+            ferris_core::value!({ "first": "Ada", "last": "Lovelace" }),
+        )
+        .await
+        .expect("create");
+    let name = created
+        .get("name")
+        .and_then(Value::as_str)
+        .expect("name")
+        .to_string();
+    let probe = std::sync::Arc::new(BatchProbe::default());
+    crate::register_virtual_field_with_context("PersonSql", "full_name", probe.clone());
+
+    let read = engine.get(&ctx, &name).await.expect("get");
+    assert_eq!(
+        read.get("full_name").and_then(Value::as_str),
+        Some("Ada Lovelace"),
+        "the detail SELECT computes the expression"
+    );
+    let (documents, _) = engine
+        .list(&ctx, &projected(&["full_name"]))
+        .await
+        .expect("list");
+    assert_eq!(
+        documents[0].get("full_name").and_then(Value::as_str),
+        Some("Ada Lovelace"),
+        "the list SELECT computes the expression"
+    );
+    assert!(
+        probe
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty(),
+        "a SQL-backed virtual must not reach the provider"
+    );
+}
+
+/// A filter on a SQL-backed virtual stays in Rust (the planner records
+/// `NotAColumn`), so the expression must travel with the row even when the
+/// caller did not project it.
+#[tokio::test]
+async fn a_filter_on_a_sql_virtual_is_evaluated_in_rust() {
+    let engine = engine().await;
+    let meta = batch_meta("PersonSqlFilter", &["full_name"]);
+    let ctx = EngineContext::new("PersonSqlFilter", "")
+        .with_meta(&meta)
+        .allow_anonymous(true);
+    let stored = stored_meta("PersonSqlFilter");
+    let create_ctx = EngineContext::new("PersonSqlFilter", "")
+        .with_meta(&stored)
+        .allow_anonymous(true);
+    for (first, last) in [("Ada", "Lovelace"), ("Grace", "Hopper")] {
+        engine
+            .create(
+                &create_ctx,
+                ferris_core::value!({ "first": first, "last": last }),
+            )
+            .await
+            .expect("create");
+    }
+    crate::register_virtual_field_sql("PersonSqlFilter", "full_name", "first || ' ' || last");
+
+    let query = crate::ListQuery {
+        filter_ops: vec![crate::ListFilter {
+            field: "full_name".to_string(),
+            op: crate::FilterOp::Equals,
+            value: Value::from("Ada Lovelace"),
+            or: false,
+        }],
+        fields: Some(vec!["first".to_string()]),
+        ..Default::default()
+    };
+    let (documents, total) = engine.list(&ctx, &query).await.expect("list");
+    assert_eq!(total, 1);
+    assert_eq!(documents.len(), 1);
+    assert_eq!(
+        documents[0].get("first").and_then(Value::as_str),
+        Some("Ada"),
+        "the SQL virtual was available to the Rust filter"
+    );
+}
+
+/// The list fills the request memo; the detail that follows it reuses the
+/// value instead of calling the provider again.
+#[tokio::test]
+async fn a_list_fills_the_memo_for_the_detail() {
+    let engine = engine().await;
+    let meta = batch_meta("PersonMemoPage", &["computed"]);
+    let ctx = EngineContext::new("PersonMemoPage", "")
+        .with_meta(&meta)
+        .allow_anonymous(true);
+    let stored = stored_meta("PersonMemoPage");
+    let create_ctx = EngineContext::new("PersonMemoPage", "")
+        .with_meta(&stored)
+        .allow_anonymous(true);
+    let mut names = Vec::new();
+    for first in ["Ada", "Grace"] {
+        let created = engine
+            .create(
+                &create_ctx,
+                ferris_core::value!({ "first": first, "last": "L" }),
+            )
+            .await
+            .expect("create");
+        names.push(
+            created
+                .get("name")
+                .and_then(Value::as_str)
+                .expect("name")
+                .to_string(),
+        );
+    }
+    let probe = std::sync::Arc::new(BatchProbe::default());
+    crate::register_virtual_field_with_context("PersonMemoPage", "computed", probe.clone());
+
+    crate::with_user(None, async {
+        let (documents, _) = engine
+            .list(&ctx, &projected(&["computed"]))
+            .await
+            .expect("list");
+        assert_eq!(documents.len(), 2);
+        let detail = engine.get(&ctx, &names[0]).await.expect("detail");
+        assert_eq!(
+            detail.get("computed").and_then(Value::as_str),
+            Some("computed:Ada")
+        );
+    })
+    .await;
+    assert_eq!(
+        probe
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        1,
+        "the list computed the page once and the detail hit the memo"
+    );
+}
