@@ -85,10 +85,13 @@ pub struct SchedulerConfig {
 /// (`FERRIS_RETENTION__…`); this type is the typed declaration the config root
 /// will carry, kept next to the other runtime sections.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)] // not yet a field of `Config`; the engine reads the env spelling today
+#[serde(default)]
 pub struct RetentionConfig {
     pub deleted_documents_days: u32,
     pub legal_hold: bool,
+    pub version_days: u32,
+    pub version_anchor_path: Option<std::path::PathBuf>,
+    pub version_anchor_key: Option<std::path::PathBuf>,
 }
 
 impl Default for RetentionConfig {
@@ -96,6 +99,9 @@ impl Default for RetentionConfig {
         Self {
             deleted_documents_days: 0,
             legal_hold: false,
+            version_days: 0,
+            version_anchor_path: None,
+            version_anchor_key: None,
         }
     }
 }

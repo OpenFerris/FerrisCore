@@ -299,6 +299,7 @@ impl DynMeta {
         payload.allow_submit = payload.is_submittable;
         payload.allow_cancel = payload.is_submittable;
         payload.allow_amend = payload.is_submittable;
+        payload.track_changes = m.tracks_changes();
         Ok(payload)
     }
 }

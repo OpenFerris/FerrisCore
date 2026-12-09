@@ -26,7 +26,7 @@ pub(crate) struct DoctypeArgs {
     /// Field the name is read from when `naming_type = "field"`.
     pub naming_field: Option<String>,
     pub workflow: Option<String>,
-    pub track_changes: bool,
+    pub track_changes: Option<bool>,
     pub track_views: bool,
     pub allow_rename: bool,
     pub allow_copy: bool,
@@ -88,7 +88,9 @@ impl Parse for DoctypeArgs {
                 "naming_type" => parse_naming_type(input, &mut args.naming_type)?,
                 "naming_field" => args.naming_field = Some(input.parse::<LitStr>()?.value()),
                 "workflow" => args.workflow = Some(input.parse::<LitStr>()?.value()),
-                "track_changes" => args.track_changes = input.parse::<syn::LitBool>()?.value(),
+                "track_changes" => {
+                    args.track_changes = Some(input.parse::<syn::LitBool>()?.value())
+                }
                 "track_views" => args.track_views = input.parse::<syn::LitBool>()?.value(),
                 "allow_rename" => args.allow_rename = input.parse::<syn::LitBool>()?.value(),
                 "allow_copy" => args.allow_copy = input.parse::<syn::LitBool>()?.value(),

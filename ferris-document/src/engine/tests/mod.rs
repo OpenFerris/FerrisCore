@@ -46,6 +46,7 @@ mod single;
 mod transitions;
 mod trash;
 mod typed;
+mod versioning;
 mod virtual_doctype;
 
 async fn engine() -> DocumentEngine {

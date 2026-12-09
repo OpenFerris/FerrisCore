@@ -163,6 +163,9 @@ pub(super) fn apply_doctype_property(meta: &mut DoctypeMeta, property: &str, val
         "naming_series" => meta.naming_series = value.to_string(),
         "sort_field" => meta.sort_field = Some(value.to_string()),
         "sort_order" => meta.sort_order = Some(value.to_string()),
+        // Runtime opt-out of the document history. An absent property keeps
+        // the declaration's value (and therefore the `None`-means-true rule).
+        "track_changes" => meta.track_changes = Some(parse_bool(value)),
         "description" => meta.description = Some(value.to_string()),
         // `DoctypeMeta::date_field` is the field the calendar groups by
         // (`ferris-web`'s `CalendarView` reads it from the metadata). Applying
@@ -315,5 +318,17 @@ mod tests {
         apply_doctype_property(&mut meta, "show_title_field_in_link", "0");
         assert!(!meta.show_title_field_in_link);
         assert_eq!(meta.link_label_field(), "name");
+    }
+
+    #[test]
+    fn track_changes_property_opts_out_and_can_be_re_enabled() {
+        let mut meta = DoctypeMeta::new("Probe", "test");
+        assert!(meta.tracks_changes());
+
+        apply_doctype_property(&mut meta, "track_changes", "0");
+        assert!(!meta.tracks_changes());
+
+        apply_doctype_property(&mut meta, "track_changes", "1");
+        assert!(meta.tracks_changes());
     }
 }

@@ -28,6 +28,7 @@ async-trait = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
 parking_lot = { workspace = true }
+ring = { workspace = true }
 
 [dev-dependencies]
 ferris-macro = { path = "../ferris-macro" }

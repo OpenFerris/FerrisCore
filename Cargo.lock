@@ -943,6 +943,7 @@ dependencies = [
  "ferris-macro",
  "ferris-schema",
  "parking_lot",
+ "ring",
  "rust_decimal",
  "serde",
  "serde_json",

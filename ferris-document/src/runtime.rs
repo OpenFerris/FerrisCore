@@ -7,11 +7,16 @@
 //! `tab_version` was even cascaded on delete (`engine/write.rs`), so a document
 //! deleted and recreated started its history again from nothing.
 //!
-//! The engine now owns both behaviours with **no opt-in flag**: every
-//! `DocumentEngine::new` records history and consults shares, and the side
-//! tables are created lazily once per database. `VersionManager` remains the
-//! **reader** (and an import tool) — no request path writes versions through it,
-//! so there is exactly one writer and a write cannot produce two rows.
+//! The engine now owns both behaviours: every `DocumentEngine::new`
+//! records history and consults shares, and the side tables are created
+//! lazily once per database. Whether a write is recorded is governed by the
+//! DocType's `track_changes` flag (absent means `true`): a DocType that opts
+//! out (`track_changes = false`) never writes a `tab_version` row, and an
+//! `Update` whose business fields are unchanged (only `modified`/`modified_by`
+//! moved) is treated as a no-op and writes no row either. `VersionManager`
+//! remains the **reader** (and an import tool) — no request path writes
+//! versions through it, so there is exactly one writer and a write cannot
+//! produce two rows.
 //!
 //! The workflow runtime needs no switch: it is data-driven and reachable from
 //! anywhere through [`crate::workflow::global_workflow_engine`], so
@@ -27,10 +32,13 @@
 //! to its predecessor with a SHA-256 `hash`/`prev_hash` chain; the reader side is
 //! [`crate::versioning::VersionManager::verify_chain`]. The chain makes a
 //! modified or removed middle row evident, but it is not WORM: the table still
-//! accepts `UPDATE`/`DELETE`, `tab_version` is still cascaded when a document is
-//! deleted (`engine/write.rs`), and there is no anchor outside the database.
-//! Retention and signing are a later change; until then this is the
-//! cryptographic base, not an audit guarantee.
+//! accepts `UPDATE`/`DELETE`, and `tab_version` is still cascaded when a
+//! document is deleted (`engine/write.rs`). Retention is
+//! [`crate::versioning::purge_expired_versions`] (it leaves an anchor in
+//! `tab_version_anchor` so the retained prefix keeps verifying), and the
+//! external, signed anchor is [`crate::version_anchor`]. The external anchor is
+//! operator-managed: copying it to a WORM store is what turns tamper evidence
+//! into a guarantee outside this database.
 
 // The module is private, so `pub(crate)` items here are unreachable from outside
 // the crate anyway; spelling them `pub` would suggest an external API this
@@ -130,6 +138,42 @@ pub(crate) async fn record_version_in_tx(
     )
     .await?;
     Ok(())
+}
+
+/// Whether updating `(doctype, docname)` with `data` would be a no-op version.
+///
+/// Reads the tip of `tab_version` for the document and compares the previous
+/// snapshot with the incoming one after dropping the volatile `modified` and
+/// `modified_by` keys. Returns `false` when there is no previous row or it
+/// cannot be parsed, so a missing history never suppresses a write.
+pub(crate) async fn update_is_a_noop(
+    sink: &mut WriteSink<'_>,
+    doctype: &str,
+    docname: &str,
+    data: &HashMap<String, Value>,
+) -> Result<bool> {
+    let tip = sink
+        .fetch_optional(&Stmt::new(
+            format!(
+                "SELECT data FROM {TAB_VERSION} WHERE doctype = ? AND docname = ? ORDER BY version DESC LIMIT 1"
+            ),
+            vec![Value::from(doctype), Value::from(docname)],
+        ))
+        .await?;
+    let Some(row) = tip else {
+        return Ok(false);
+    };
+    let previous = match row.json_object("data") {
+        Ok(map) => map,
+        Err(_) => return Ok(false),
+    };
+    let mut previous = previous;
+    let mut current = data.clone();
+    previous.remove("modified");
+    previous.remove("modified_by");
+    current.remove("modified");
+    current.remove("modified_by");
+    Ok(canonical_data(&previous)? == canonical_data(&current)?)
 }
 
 /// The version-row fields that are not the document snapshot.

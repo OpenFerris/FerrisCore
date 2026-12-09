@@ -190,6 +190,11 @@ const CLEANUP: &[Cleanup] = &[
         condition: "doctype = ?",
         label: "version history",
     },
+    Cleanup {
+        table: "tab_version_anchor",
+        condition: "doctype = ?",
+        label: "version retention anchors",
+    },
 ];
 
 fn require_admin(user: &User) -> Result<()> {

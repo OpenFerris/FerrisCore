@@ -37,7 +37,8 @@ pub struct DoctypeMeta {
     pub is_virtual: bool,
     pub is_single: bool,
     pub is_child_table: bool,
-    pub track_changes: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_changes: Option<bool>,
     pub track_views: bool,
     pub allow_rename: bool,
     pub allow_copy: bool,
@@ -334,5 +335,13 @@ impl DoctypeMeta {
             .as_deref()
             .filter(|field| self.show_title_field_in_link && !field.is_empty())
             .unwrap_or("name")
+    }
+
+    /// Whether this `DocType` records every write in the version log.
+    ///
+    /// An absent declaration means `true` (the historical default).
+    #[must_use]
+    pub fn tracks_changes(&self) -> bool {
+        self.track_changes.unwrap_or(true)
     }
 }

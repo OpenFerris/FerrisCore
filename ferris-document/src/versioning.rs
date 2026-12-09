@@ -9,6 +9,25 @@ use std::fmt;
 
 pub(crate) const TAB_VERSION: &str = "tab_version";
 
+pub(crate) const TAB_VERSION_ANCHOR: &str = "tab_version_anchor";
+
+/// Columns for `tab_version_anchor`: one row per `(doctype, docname)` carrying
+/// the last retained version so the chain can be re-anchored after a purge.
+pub(crate) fn anchor_table() -> Vec<Column> {
+    vec![
+        Column::new("doctype", "VARCHAR(255)")
+            .not_null()
+            .primary_key(),
+        Column::new("docname", "VARCHAR(255)")
+            .not_null()
+            .primary_key(),
+        Column::new("through_version", "INTEGER").not_null(),
+        Column::new("anchor_hash", "VARCHAR(64)").not_null(),
+        Column::new("anchored_at", "VARCHAR(64)").not_null(),
+        Column::new("reason", "VARCHAR(32)").not_null(),
+    ]
+}
+
 /// The columns the hash chain added after `tab_version` first shipped.
 ///
 /// Nullable on purpose: there is no portable `ADD COLUMN ... NOT NULL` without a
@@ -41,6 +60,42 @@ pub(crate) fn version_table() -> Vec<Column> {
     columns
 }
 
+/// Anchor left behind by a retention purge: the last version that was dropped,
+/// so the remaining chain can be verified against it instead of against an
+/// empty predecessor.
+#[derive(Debug, Clone)]
+pub struct RetentionAnchor {
+    pub through_version: u32,
+    pub anchor_hash: String,
+}
+
+/// Load the retention anchor for `(doctype, docname)`, if any.
+pub(crate) async fn load_anchor(
+    db: &Db,
+    doctype: &str,
+    docname: &str,
+) -> Result<Option<RetentionAnchor>> {
+    // A database created before this table existed can reach `verify_chain`
+    // without a boot-time schema pass (a test or an embedded reader). Treat the
+    // missing table as "no anchor" instead of failing the verification.
+    if !db.table_exists(TAB_VERSION_ANCHOR).await? {
+        return Ok(None);
+    }
+    let row = db
+        .fetch_optional(&Stmt::new(
+            format!(
+                "SELECT through_version, anchor_hash FROM {TAB_VERSION_ANCHOR} \
+                 WHERE doctype = ? AND docname = ?"
+            ),
+            vec![Value::from(doctype), Value::from(docname)],
+        ))
+        .await?;
+    Ok(row.map(|r| RetentionAnchor {
+        through_version: u32::try_from(r.i64("through_version").unwrap_or(0)).unwrap_or(u32::MAX),
+        anchor_hash: r.opt_str("anchor_hash").unwrap_or_default(),
+    }))
+}
+
 /// Create `tab_version` and add the chain columns to an existing table.
 ///
 /// The single DDL entry point for both the engine's lazy
@@ -55,6 +110,7 @@ pub(crate) async fn ensure_version_schema(db: &Db) -> Result<()> {
     for column in chain_columns() {
         db.ensure_column(TAB_VERSION, &column).await?;
     }
+    db.ensure_table(TAB_VERSION_ANCHOR, &anchor_table()).await?;
     // `get_versions` filters on `(doctype, docname)` and orders by `version`;
     // the table's primary key is exactly `(doctype, docname, version)`, so no
     // second index is needed and every version insert stays a single index
@@ -271,6 +327,47 @@ impl VersionManager {
         Ok(self.versions.read().get(&key).cloned().unwrap_or_default())
     }
 
+    /// Get one page of versions for a document, ascending from `offset`
+    /// (oldest first).
+    ///
+    /// Backed by `ORDER BY version ASC ... LIMIT/OFFSET`. Used by the activity
+    /// feed pagination.
+    pub async fn get_versions_page(
+        &self,
+        doctype: &str,
+        docname: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<DocumentVersion>> {
+        if let Some(db) = &self.db {
+            let rows = db
+                .fetch_all(&Stmt::new(
+                    format!(
+                        "SELECT * FROM {TAB_VERSION} WHERE doctype = ? AND docname = ? \
+                         ORDER BY version ASC LIMIT ? OFFSET ?"
+                    ),
+                    vec![
+                        Value::from(doctype),
+                        Value::from(docname),
+                        Value::from(i64::from(limit)),
+                        Value::from(i64::from(offset)),
+                    ],
+                ))
+                .await?;
+            let versions: Vec<DocumentVersion> = rows.iter().map(row_to_version).collect();
+            return Ok(versions);
+        }
+
+        let key = format!("{doctype}/{docname}");
+        let all: Vec<DocumentVersion> = self.versions.read().get(&key).cloned().unwrap_or_default();
+        let page: Vec<DocumentVersion> = all
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .collect();
+        Ok(page)
+    }
+
     /// Get a specific version
     pub async fn get_version(
         &self,
@@ -315,9 +412,20 @@ impl VersionManager {
 
     /// Get version count
     pub async fn version_count(&self, doctype: &str, docname: &str) -> Result<u32> {
-        // DOC15: `len() as u32` truncates, and in release a wrapped count is a
-        // silently wrong answer. Saturate at `u32::MAX` instead.
-        let len = self.get_versions(doctype, docname).await?.len();
+        if let Some(db) = &self.db {
+            let row = db
+                .fetch_optional(&Stmt::new(
+                    format!(
+                        "SELECT COUNT(*) AS n FROM {TAB_VERSION} WHERE doctype = ? AND docname = ?"
+                    ),
+                    vec![Value::from(doctype), Value::from(docname)],
+                ))
+                .await?;
+            let n = row.map(|r| r.i64("n").unwrap_or(0)).unwrap_or(0);
+            return Ok(u32::try_from(n).unwrap_or(u32::MAX));
+        }
+        let key = format!("{doctype}/{docname}");
+        let len = self.versions.read().get(&key).map(|v| v.len()).unwrap_or(0);
         Ok(u32::try_from(len).unwrap_or(u32::MAX))
     }
 
@@ -348,8 +456,19 @@ impl VersionManager {
             .get_versions(doctype, docname)
             .await
             .map_err(VersionChainError::Storage)?;
-        let mut expected_prev = String::new();
-        let mut expected_version = 1_u32;
+        let anchor = if let Some(db) = &self.db {
+            load_anchor(db, doctype, docname)
+                .await
+                .map_err(VersionChainError::Storage)?
+        } else {
+            None
+        };
+        let (expected_prev_init, expected_version_init) = match anchor {
+            Some(a) => (a.anchor_hash, a.through_version.saturating_add(1)),
+            None => (String::new(), 1_u32),
+        };
+        let mut expected_prev = expected_prev_init;
+        let mut expected_version = expected_version_init;
         let mut verified = 0_u64;
         for version in &versions {
             if version.version != expected_version {
@@ -442,6 +561,115 @@ impl From<VersionChainError> for Error {
 /// [`VersionManager::create_version`] decode identically.
 pub(crate) fn change_type_json(change_type: ChangeType) -> String {
     serde_json::to_string(&change_type).unwrap_or_else(|_| "\"Update\"".to_string())
+}
+
+/// Purge version rows older than `version_days` days, re-anchoring the chain.
+///
+/// Returns the number of `tab_version` rows deleted. `version_days == 0` or a
+/// legal hold keeps everything. At least one row per document is always kept.
+pub async fn purge_expired_versions(db: &Db, version_days: u32, legal_hold: bool) -> Result<u64> {
+    if version_days == 0 || legal_hold {
+        return Ok(0);
+    }
+    ensure_version_schema(db).await?;
+
+    let cutoff = (Utc::now() - chrono::Duration::days(i64::from(version_days))).to_rfc3339();
+    let now = Utc::now().to_rfc3339();
+
+    // Distinct (doctype, docname) pairs.
+    let pairs_rows = db
+        .fetch_all(&Stmt::raw(format!(
+            "SELECT DISTINCT doctype, docname FROM {TAB_VERSION}"
+        )))
+        .await?;
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for row in &pairs_rows {
+        pairs.push((
+            row.str("doctype").unwrap_or_default(),
+            row.str("docname").unwrap_or_default(),
+        ));
+    }
+
+    let mut total_deleted: u64 = 0;
+    for (doctype, docname) in pairs {
+        let through_row = db
+            .fetch_optional(&Stmt::new(
+                format!(
+                    "SELECT version, hash FROM {TAB_VERSION} \
+                     WHERE doctype = ? AND docname = ? AND changed_at < ? \
+                     ORDER BY version DESC LIMIT 1"
+                ),
+                vec![
+                    Value::from(doctype.as_str()),
+                    Value::from(docname.as_str()),
+                    Value::from(cutoff.as_str()),
+                ],
+            ))
+            .await?;
+        let tip_row = db
+            .fetch_optional(&Stmt::new(
+                format!(
+                    "SELECT version FROM {TAB_VERSION} \
+                     WHERE doctype = ? AND docname = ? ORDER BY version DESC LIMIT 1"
+                ),
+                vec![Value::from(doctype.as_str()), Value::from(docname.as_str())],
+            ))
+            .await?;
+
+        let (Some(through_row), Some(tip_row)) = (through_row, tip_row) else {
+            continue;
+        };
+        let through_version =
+            u32::try_from(through_row.i64("version").unwrap_or(0)).unwrap_or(u32::MAX);
+        let tip_version = u32::try_from(tip_row.i64("version").unwrap_or(0)).unwrap_or(u32::MAX);
+        if through_version >= tip_version {
+            continue;
+        }
+        let through_hash = through_row.opt_str("hash").unwrap_or_default();
+
+        let mut tx = db.begin().await?;
+        // Remove any previous anchor for this pair.
+        tx.execute(&Stmt::new(
+            format!("DELETE FROM {TAB_VERSION_ANCHOR} WHERE doctype = ? AND docname = ?"),
+            vec![Value::from(doctype.as_str()), Value::from(docname.as_str())],
+        ))
+        .await?;
+        // Insert new anchor.
+        tx.execute(&Stmt::new(
+            format!(
+                "INSERT INTO {TAB_VERSION_ANCHOR} \
+                 (doctype, docname, through_version, anchor_hash, anchored_at, reason) \
+                 VALUES (?, ?, ?, ?, ?, ?)"
+            ),
+            vec![
+                Value::from(doctype.as_str()),
+                Value::from(docname.as_str()),
+                Value::from(i64::from(through_version)),
+                Value::from(through_hash.as_str()),
+                Value::from(now.as_str()),
+                Value::from("retention"),
+            ],
+        ))
+        .await?;
+        // Delete purged rows.
+        let affected = tx
+            .execute(&Stmt::new(
+                format!(
+                    "DELETE FROM {TAB_VERSION} \
+                     WHERE doctype = ? AND docname = ? AND version <= ?"
+                ),
+                vec![
+                    Value::from(doctype.as_str()),
+                    Value::from(docname.as_str()),
+                    Value::from(i64::from(through_version)),
+                ],
+            ))
+            .await?;
+        tx.commit().await?;
+        total_deleted = total_deleted.saturating_add(affected.rows());
+    }
+
+    Ok(total_deleted)
 }
 
 impl Default for VersionManager {
@@ -569,5 +797,159 @@ mod tests {
             .unwrap();
         assert_eq!(restored.get("field1").unwrap().as_str(), Some("value1"));
         assert!(restored.get("field2").is_none());
+    }
+
+    #[tokio::test]
+    async fn purge_expired_versions_drops_prefix() {
+        let db = db().await;
+        let manager = VersionManager::with_db(db.clone());
+        manager.init().await.unwrap();
+
+        for i in 0..3 {
+            let mut data = HashMap::new();
+            data.insert("step".to_string(), Value::from(i));
+            manager
+                .create_version(
+                    "Test",
+                    "doc-1",
+                    data,
+                    "user1".to_string(),
+                    ChangeType::Update,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        let old = (Utc::now() - chrono::Duration::days(30)).to_rfc3339();
+        db.execute(&Stmt::raw(format!(
+            "UPDATE {TAB_VERSION} SET changed_at = '{}' \
+             WHERE doctype = 'Test' AND docname = 'doc-1' AND version <= 2",
+            old
+        )))
+        .await
+        .unwrap();
+
+        let deleted = purge_expired_versions(&db, 1, false).await.unwrap();
+        assert_eq!(deleted, 2);
+
+        let versions = manager.get_versions("Test", "doc-1").await.unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version, 3);
+        assert!(manager.verify_chain("Test", "doc-1").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn purge_respects_hold_and_zero() {
+        let db = db().await;
+        let manager = VersionManager::with_db(db.clone());
+        manager.init().await.unwrap();
+
+        for i in 0..3 {
+            let mut data = HashMap::new();
+            data.insert("step".to_string(), Value::from(i));
+            manager
+                .create_version(
+                    "Test",
+                    "doc-1",
+                    data,
+                    "user1".to_string(),
+                    ChangeType::Update,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        let old = (Utc::now() - chrono::Duration::days(30)).to_rfc3339();
+        db.execute(&Stmt::raw(format!(
+            "UPDATE {TAB_VERSION} SET changed_at = '{}' \
+             WHERE doctype = 'Test' AND docname = 'doc-1' AND version <= 2",
+            old
+        )))
+        .await
+        .unwrap();
+
+        assert_eq!(purge_expired_versions(&db, 0, false).await.unwrap(), 0);
+        assert_eq!(purge_expired_versions(&db, 1, true).await.unwrap(), 0);
+        assert_eq!(
+            manager.get_versions("Test", "doc-1").await.unwrap().len(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn purge_then_append_verifies() {
+        let db = db().await;
+        let manager = VersionManager::with_db(db.clone());
+        manager.init().await.unwrap();
+
+        for i in 0..3 {
+            let mut data = HashMap::new();
+            data.insert("step".to_string(), Value::from(i));
+            manager
+                .create_version(
+                    "Test",
+                    "doc-1",
+                    data,
+                    "user1".to_string(),
+                    ChangeType::Update,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        let old = (Utc::now() - chrono::Duration::days(30)).to_rfc3339();
+        db.execute(&Stmt::raw(format!(
+            "UPDATE {TAB_VERSION} SET changed_at = '{}' \
+             WHERE doctype = 'Test' AND docname = 'doc-1' AND version <= 2",
+            old
+        )))
+        .await
+        .unwrap();
+
+        purge_expired_versions(&db, 1, false).await.unwrap();
+
+        let mut data = HashMap::new();
+        data.insert("step".to_string(), Value::from(99));
+        manager
+            .create_version(
+                "Test",
+                "doc-1",
+                data,
+                "user1".to_string(),
+                ChangeType::Update,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let versions = manager.get_versions("Test", "doc-1").await.unwrap();
+        assert_eq!(versions.len(), 2);
+        assert!(manager.verify_chain("Test", "doc-1").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn version_count_returns_number_of_versions() {
+        let db = db().await;
+        let manager = VersionManager::with_db(db.clone());
+        manager.init().await.unwrap();
+        for i in 0..3 {
+            let mut data = HashMap::new();
+            data.insert("step".to_string(), Value::from(i));
+            manager
+                .create_version(
+                    "Test",
+                    "doc-1",
+                    data,
+                    "user1".to_string(),
+                    ChangeType::Update,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(manager.version_count("Test", "doc-1").await.unwrap(), 3);
     }
 }
