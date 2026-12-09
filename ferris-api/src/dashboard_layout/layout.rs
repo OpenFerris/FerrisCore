@@ -68,7 +68,7 @@ pub(super) fn style_spec(style: StyleSpec) -> ferris_schema::contract::StyleSpec
 /// `pub(crate)` for [`crate::dashboard_layout_doc`]: a document-format
 /// dashboard displays its bound field through this very rule, so the two
 /// backings cannot lay out the same list differently.
-pub(crate) fn normalize_widgets(owner: &str, widgets: &mut Vec<WidgetInstance>) {
+pub(crate) fn normalize_widgets(owner: &str, widgets: &mut Vec<WidgetInstance>, columns: u8) {
     let hints: Vec<(String, Sizing)> =
         find_widgets(widgets.iter().map(|widget| widget.widget.as_str()), owner)
             .into_iter()
@@ -88,12 +88,16 @@ pub(crate) fn normalize_widgets(owner: &str, widgets: &mut Vec<WidgetInstance>) 
             })
             .collect();
 
-    layout::normalize(widgets, |reference| {
-        hints
-            .iter()
-            .find(|(name, _)| name == reference)
-            .map_or_else(|| GridSize::resolve("", None, None), |(_, sizing)| *sizing)
-    });
+    layout::normalize(
+        widgets,
+        |reference| {
+            hints
+                .iter()
+                .find(|(name, _)| name == reference)
+                .map_or_else(|| GridSize::resolve("", None, None), |(_, sizing)| *sizing)
+        },
+        columns,
+    );
 }
 
 /// Normalize a client-provided list to what may be saved: only references that
@@ -104,7 +108,11 @@ pub(crate) fn normalize_widgets(owner: &str, widgets: &mut Vec<WidgetInstance>) 
 /// `pub(crate)` for [`crate::dashboard_layout_doc`]: a document-format
 /// dashboard saves through this same filter, so "which widgets are valid" is
 /// decided in exactly one place for both backings.
-pub(crate) fn sanitize_widgets(owner: &str, widgets: &[WidgetInstance]) -> Vec<WidgetInstance> {
+pub(crate) fn sanitize_widgets(
+    owner: &str,
+    widgets: &[WidgetInstance],
+    columns: u8,
+) -> Vec<WidgetInstance> {
     // Resolve the catalog once for the whole list instead of once per widget.
     let resolved = find_widgets(widgets.iter().map(|widget| widget.widget.as_str()), owner);
     let mut seen = std::collections::HashSet::new();
@@ -127,6 +135,6 @@ pub(crate) fn sanitize_widgets(owner: &str, widgets: &[WidgetInstance]) -> Vec<W
             .map(|subtitle| subtitle.trim().to_string())
             .filter(|subtitle| !subtitle.is_empty());
     }
-    normalize_widgets(owner, &mut kept);
+    normalize_widgets(owner, &mut kept, columns);
     kept
 }

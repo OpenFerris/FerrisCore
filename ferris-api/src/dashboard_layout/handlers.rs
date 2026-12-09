@@ -21,7 +21,7 @@ use axum::{
 use ferris_auth::middleware::AuthenticatedUser;
 use ferris_core::Value;
 use ferris_document::DocumentEngine;
-use ferris_schema::contract::{DashboardConfig, DashboardLayout, DashboardLayoutPayload};
+use ferris_schema::contract::{DashboardConfig, DashboardLayout, DashboardLayoutPayload, layout};
 
 use crate::ApiState;
 use crate::core_doctypes::DASHBOARD_LAYOUT;
@@ -67,11 +67,11 @@ where
                 seed_widgets(&state.pool, &owner, &dashboard).await,
                 DashboardConfig::default(),
             ),
-        }; // A stored row may predate the placement rule (or have been written by an
-    // older server): normalizing again is idempotent (`layout::normalize` is
-    // documented and tested as such) and keeps the module's promise — `GET`
-    // answers with a layout the Desk can draw as-is.
-    normalize_widgets(&owner, &mut widgets);
+        }; // The board's grid is fixed at `layout::COLUMN` (48 square cells); the
+    // style no longer widens or narrows it. Normalizing with the fixed grid is
+    // what makes a saved layout reproducible on the next load.
+    let columns = layout::COLUMN;
+    normalize_widgets(&owner, &mut widgets, columns);
     Json(DashboardLayout {
         editable: editable_for(&user.0, &name),
         customized,
@@ -131,12 +131,15 @@ where
         ));
     }
 
-    let effective = sanitize_widgets(&owner, &body.widgets);
-    let layout_json = serde_json::to_string(&effective).unwrap_or_else(|_| "[]".to_string());
     // The config is clamped on the way in, exactly like the geometry: a
     // hand-crafted payload cannot store a padding or a gap the board cannot
     // draw. `None`-valued fields survive as `None`, so "inherit" is preserved.
     let config = body.config.clamped();
+    // The geometry is sanitized against the fixed grid (`layout::COLUMN`):
+    // the style cannot widen or narrow it.
+    let columns = layout::COLUMN;
+    let effective = sanitize_widgets(&owner, &body.widgets, columns);
+    let layout_json = serde_json::to_string(&effective).unwrap_or_else(|_| "[]".to_string());
     let config_json = serde_json::to_string(&config).unwrap_or_else(|_| "{}".to_string());
 
     let engine = DocumentEngine::new(state.pool.clone());
