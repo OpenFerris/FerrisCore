@@ -8,6 +8,7 @@
 
 use ferris_db::Db;
 use ferris_schema::contract::WidgetInstance;
+use ferris_schema::contract::layout::{COLUMN, GRID_SCALE};
 
 use super::layout::{normalize_widgets, style_spec};
 
@@ -37,10 +38,13 @@ pub(super) fn registry_seed(owner: &str, dashboard: &str) -> Option<Vec<WidgetIn
                     subtitle: None,
                     show_subtitle: None,
                     params: w.params,
-                    span: w.span,
-                    col: w.col,
-                    row: w.row,
-                    rows: w.rows,
+                    // The app declares its seed geometry in the historical
+                    // 12-column unit; the fixed grid renders 48 square cells, so
+                    // the declared box rides `GRID_SCALE` like `size`/`min` do.
+                    span: w.span.map(|n| n.saturating_mul(GRID_SCALE)),
+                    col: w.col.map(|n| n.saturating_mul(GRID_SCALE)),
+                    row: w.row.map(|n| n.saturating_mul(u16::from(GRID_SCALE))),
+                    rows: w.rows.map(|n| n.saturating_mul(GRID_SCALE)),
                     // The seed carries the style the instance declares; an
                     // absent one stays absent and the Desk layers the
                     // definition's default, then the host's, on top of it.
@@ -78,6 +82,6 @@ pub(super) async fn seed_widgets(pool: &Db, owner: &str, dashboard: &str) -> Vec
         }
         None => Vec::new(),
     };
-    normalize_widgets(owner, &mut widgets);
+    normalize_widgets(owner, &mut widgets, COLUMN);
     widgets
 }

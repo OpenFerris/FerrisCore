@@ -39,7 +39,9 @@ use ferris_auth::middleware::AuthenticatedUser;
 use ferris_core::{Error, Result, ValidationError, Value};
 use ferris_db::Db;
 use ferris_schema::DoctypeMeta;
-use ferris_schema::contract::{DashboardLayout, DashboardLayoutPayload, DocView, DocumentFormat};
+use ferris_schema::contract::{
+    DashboardLayout, DashboardLayoutPayload, DocView, DocumentFormat, layout,
+};
 
 use crate::ApiState;
 use crate::dashboard_layout::{normalize_widgets, sanitize_widgets};
@@ -147,7 +149,10 @@ where
     let data = doc.to_json();
 
     let mut widgets = format.widgets_in(&data);
-    normalize_widgets(OWNER, &mut widgets);
+    let config = format.config_in(&data).unwrap_or_default();
+    // The board grid is fixed at `layout::COLUMN` (48 square cells); the
+    // document's own style cannot widen or narrow it.
+    normalize_widgets(OWNER, &mut widgets, layout::COLUMN);
 
     // The editor flag: a denial means read-only, any other failure is
     // answered as itself — a read-only view must never hide a broken store.
@@ -161,7 +166,7 @@ where
         editable,
         customized: false,
         widgets,
-        config: format.config_in(&data).unwrap_or_default(),
+        config,
     })
     .into_response()
 }
@@ -200,13 +205,13 @@ where
         return crate::router::error_response(e);
     }
 
-    let effective = sanitize_widgets(OWNER, &body.widgets);
-    let stored = serde_json::to_string(&effective).unwrap_or_else(|_| "[]".to_string());
     // The config is clamped like the geometry, so a hand-crafted payload cannot
     // store a padding that breaks the board. A doctype that never bound the
     // config field simply has nowhere to keep it — its override is discarded,
     // matching what its `GET` reports (no override at all).
     let config = body.config.clamped();
+    let effective = sanitize_widgets(OWNER, &body.widgets, layout::COLUMN);
+    let stored = serde_json::to_string(&effective).unwrap_or_else(|_| "[]".to_string());
 
     let mut fields = serde_json::Map::new();
     fields.insert(
