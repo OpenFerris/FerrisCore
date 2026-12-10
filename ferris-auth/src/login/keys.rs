@@ -56,3 +56,12 @@ pub const ABSOLUTE_EXPIRY_KEY: &str = "ferris.absolute_expiry";
 /// Serialised from [`crate::login::PendingMfa`]: the account id, the challenge
 /// the Desk echoes back and the instant it stops being valid.
 pub const MFA_PENDING_KEY: &str = "ferris.mfa_pending";
+
+/// The one-shot sign-in greeting the Desk paints as a toast (`String`).
+///
+/// Written by the login tail when the account asked to be welcomed, and removed
+/// by the first `/api/auth/login` or `/api/auth/session` response that carries
+/// it. Delivering it through the session record — not a stored notification —
+/// makes it reach every entry point exactly once, including the OAuth redirect
+/// that answers with the session probe instead of a login body.
+pub const WELCOME_KEY: &str = "ferris.welcome";
