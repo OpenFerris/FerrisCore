@@ -176,6 +176,14 @@ impl WorkspaceFolderSpec {
     }
 }
 
+/// The Ferris logo as inline SVG, drawn on the host's own desk folder.
+///
+/// The same mark the documentation site and the favicon use: a teal gradient
+/// square with the gear ring and the `F`. It is inline (not a URL) so the desk
+/// grid can paint it through the icon renderer, which sanitises it like any
+/// other app-provided SVG.
+pub const FERRIS_LOGO_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Ferris"><defs><linearGradient id="ferris-logo-mark" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse"><stop stop-color="#2dd4bf"/><stop offset="0.55" stop-color="#0d9488"/><stop offset="1" stop-color="#115e59"/></linearGradient></defs><rect x="4" y="4" width="56" height="56" rx="16" fill="url(#ferris-logo-mark)"/><circle cx="32" cy="32" r="19" fill="none" stroke="#ecfeff" stroke-opacity="0.45" stroke-width="2"/><circle cx="32" cy="13" r="2.6" fill="#fbbf24"/><circle cx="32" cy="51" r="2.6" fill="#fbbf24"/><circle cx="13" cy="32" r="2.6" fill="#fbbf24"/><circle cx="51" cy="32" r="2.6" fill="#fbbf24"/><path d="M24 21h19v6H31v6h10v6H31v10h-7V21Z" fill="#f0fdfa"/></svg>"##;
+
 /// The host's desk folder: one grid folder holding every built-in workspace.
 ///
 /// The host declares it once and each built-in workspace names it through
@@ -186,7 +194,7 @@ impl WorkspaceFolderSpec {
 pub fn ferris_folder() -> WorkspaceFolderSpec {
     WorkspaceFolderSpec::new(FERRIS_FOLDER)
         .label("Ferris")
-        .icon("Boxes")
+        .icon(FERRIS_LOGO_SVG)
 }
 
 impl WorkspaceSpec {

@@ -107,8 +107,9 @@ pub(crate) use support::{
 };
 use support::{
     StartSessionError, account_key, any_blocked, cleared_cookie_response, connection_ip,
-    email_not_verified, internal, internal_login, internal_message, login_response, public_user,
-    rate_limited, record_failure, record_success, refuse_login, unauthorized, user_agent,
+    email_not_verified, internal, internal_login, internal_message, login_response,
+    public_user_with_welcome, rate_limited, record_failure, record_success, refuse_login,
+    unauthorized, user_agent,
 };
 
 /// Identity + login plumbing for the Desk.
@@ -811,7 +812,7 @@ pub async fn session(auth_session: AuthSession<Backend>, session: Session) -> Re
             return internal_message(INTERNAL_ERROR);
         }
     };
-    let mut response = Json(public_user(&user)).into_response();
+    let mut response = Json(public_user_with_welcome(&session, &user).await).into_response();
     set_csrf_token(&mut response, &csrf);
     response
 }

@@ -128,6 +128,8 @@
 "desk.folder.name" = "Name"
 "desk.folder.name_placeholder" = "Folder name"
 "desk.folder.icon" = "Icon"
+"desk.folder.custom_icon" = "Custom icon"
+"desk.folder.custom_icon_hint" = "A Lucide id, an inline <svg>…</svg>, or an image URL."
 "desk.folder.color" = "Color"
 "desk.folder.rename" = "Rename folder"
 "desk.folder.delete_title" = "Delete folder"

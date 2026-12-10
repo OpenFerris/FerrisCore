@@ -144,6 +144,59 @@ async fn a_login_opens_a_session_that_authenticates_the_next_request() {
     assert!(!login.csrf.is_empty());
 }
 
+/// The sign-in greeting is a one-shot toast, never a stored notification: the
+/// login answer carries it, the feed stays empty and the next session probe
+/// does not repeat it.
+#[tokio::test]
+async fn the_welcome_is_a_one_shot_toast_and_not_a_notification() {
+    crate::core_doctypes::register_core_doctypes();
+    let state = test_state().await;
+    let email = "welcome@harness.local";
+    seed_account(&state, email).await;
+
+    let (status, headers, text) = post_login(&state, email, "Harness-Password-123").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(
+        json["welcome"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Welcome back"),
+        "the login body carries the greeting: {text}"
+    );
+
+    let cookie = cookie_pair(&headers, &state.auth.config.cookie_name);
+
+    let feed = app(&state)
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/notifications")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(feed.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(feed.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let feed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        feed["items"].as_array().map(Vec::len),
+        Some(0),
+        "the greeting is never written to the feed: {feed}"
+    );
+    assert_eq!(feed["unread"], 0, "{feed}");
+
+    // One-shot: the next session probe does not repeat it.
+    let (status, text) = get_session(&state, &cookie).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(json.get("welcome").is_none(), "{text}");
+}
+
 /// A wrong password answers the generic 401 and sets no session cookie.
 #[tokio::test]
 async fn a_wrong_password_does_not_open_a_session() {

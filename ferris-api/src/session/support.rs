@@ -47,13 +47,13 @@ impl std::fmt::Display for StartSessionError {
     }
 }
 
-/// The shared tail of login and MFA verify: stamp the audit columns, push the
-/// welcome notification, write the session's framework facts and log in.
+/// The shared tail of login and MFA verify: stamp the audit columns, record the
+/// one-shot welcome, write the session's framework facts and log in.
 ///
 /// This is the one definition of "what a login does" after the identity is
 /// proven. The password step, the MFA step and the OAuth callback all go
-/// through it, so no entry point can forget the audit stamp, the notification,
-/// the absolute deadline or the CSRF token.
+/// through it, so no entry point can forget the audit stamp, the welcome, the
+/// absolute deadline or the CSRF token.
 ///
 /// # Errors
 ///
@@ -110,17 +110,19 @@ pub(crate) async fn start_session(
     });
     let full_name = user.full_name.clone();
     let user_id = user.id.clone();
+    // The welcome is a toast, not a stored notification: it is written into the
+    // session record here and consumed by the first response that carries it
+    // (the login body, or the session probe after an OAuth redirect). Nothing
+    // lands in the user's feed.
     if crate::panel::notify_on_login(h.user_store.db(), &user_id).await {
-        if let Err(e) = crate::panel::push_notification(
-            h.user_store.db(),
-            &user_id,
-            &format!("Welcome back, {full_name}"),
-            "Signed in to Ferris Desk",
-            "/desk",
-        )
-        .await
-        {
-            warn!(error = %e, "failed to push welcome notification");
+        let recorded = session
+            .insert(
+                ferris_auth::login::keys::WELCOME_KEY,
+                format!("Welcome back, {full_name}"),
+            )
+            .await;
+        if let Err(error) = recorded {
+            warn!(%error, "failed to record the welcome toast");
         }
     }
     // Framework facts first; `login` then inserts its own identity and saves
@@ -148,7 +150,7 @@ pub(crate) async fn login_response(session: &Session, user: &ferris_core::User) 
             return internal_message(INTERNAL_ERROR);
         }
     };
-    let mut response = Json(public_user(user)).into_response();
+    let mut response = Json(public_user_with_welcome(session, user).await).into_response();
     set_csrf_token(&mut response, &csrf);
     // The cookie is written by `tower-sessions`; the absolute deadline is
     // already in the record.
@@ -166,6 +168,37 @@ pub(super) fn public_user(user: &ferris_core::User) -> Value {
         "user_type": user.user_type,
         "language": user.language,
     }))
+}
+
+/// The public identity plus the one-shot welcome, when the session carries one.
+///
+/// The greeting is removed as it is read, so it is answered exactly once: a
+/// password/MFA login returns it on the login body and the following session
+/// probes stay silent; the OAuth redirect skips the body, so the probe delivers
+/// it instead.
+pub(super) async fn public_user_with_welcome(session: &Session, user: &ferris_core::User) -> Value {
+    let welcome = session
+        .remove::<String>(ferris_auth::login::keys::WELCOME_KEY)
+        .await
+        .ok()
+        .flatten()
+        .filter(|text| !text.trim().is_empty());
+    let Some(welcome) = welcome else {
+        return public_user(user);
+    };
+    let mut value = serde_json::json!({
+        "id": user.id,
+        "email": user.email,
+        "username": user.username,
+        "full_name": user.full_name,
+        "roles": user.roles,
+        "user_type": user.user_type,
+        "language": user.language,
+    });
+    if let Some(object) = value.as_object_mut() {
+        object.insert("welcome".to_string(), serde_json::Value::String(welcome));
+    }
+    Value::from(value)
 }
 
 /// The address to record and key the lockout on: the TCP peer of the
