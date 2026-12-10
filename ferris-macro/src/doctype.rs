@@ -153,7 +153,10 @@ pub fn expand(args: DoctypeArgs, input: syn::ItemStruct) -> syn::Result<TokenStr
     // Extract all args fields needed in quote
     let description = args.description.clone();
     let workflow = args.workflow.clone();
-    let track_changes = args.track_changes;
+    let track_changes_tokens = match args.track_changes {
+        Some(value) => quote! { Some(#value) },
+        None => quote! { None },
+    };
     let track_views = args.track_views;
     let allow_rename = args.allow_rename;
     let allow_copy = args.allow_copy;
@@ -411,7 +414,7 @@ pub fn expand(args: DoctypeArgs, input: syn::ItemStruct) -> syn::Result<TokenStr
                     is_virtual: #is_virtual,
                     is_single: #is_single,
                     is_child_table: #is_child_table,
-                    track_changes: #track_changes,
+                    track_changes: #track_changes_tokens,
                     track_views: #track_views,
                     allow_rename: #allow_rename,
                     allow_copy: #allow_copy,

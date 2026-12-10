@@ -394,7 +394,7 @@ fn doctype_flags_reach_the_wire_mirror() {
         name: "Treeish".into(),
         module: "Test".into(),
         is_tree: true,
-        track_changes: true,
+        track_changes: Some(true),
         quick_entry: true,
         workflow: Some("Approval".into()),
         image_field: Some("photo".into()),

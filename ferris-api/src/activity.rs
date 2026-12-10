@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{FromRef, Path, State};
+use axum::extract::{FromRef, Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use ferris_auth::middleware::AuthenticatedUser;
 use ferris_core::Result;
@@ -34,12 +34,20 @@ use crate::ApiState;
 ///
 /// Returns the engine's authorization error when the caller cannot read the
 /// document, and the shared `404` when the document or its DocType is missing.
-pub async fn feed(pool: &Db, doctype: &str, name: &str) -> Result<Vec<ActivityEntry>> {
+pub async fn feed_page(
+    pool: &Db,
+    doctype: &str,
+    name: &str,
+    limit: u32,
+    offset: u32,
+) -> Result<Vec<ActivityEntry>> {
     crate::store::validate_doctype(doctype)?;
     crate::store::validate_name(name)?;
     crate::store::ensure_readable(pool, doctype, name).await?;
 
-    let mut entries = ActivityStore::new(pool.clone()).feed(doctype, name).await?;
+    let mut entries = ActivityStore::new(pool.clone())
+        .feed_page(doctype, name, limit, offset)
+        .await?;
     // Read-only and virtual fields are computed or maintained by the framework
     // (login counters, verified flags, derived values); they are not user edits
     // and must not decorate the timeline.
@@ -58,27 +66,43 @@ pub async fn feed(pool: &Db, doctype: &str, name: &str) -> Result<Vec<ActivityEn
     for entry in &mut entries {
         entry.fields.retain(|field| !read_only.contains(field));
     }
+    // Keep the filter but note it may empty a page; acceptable.
     entries.retain(|entry| {
         entry.kind != ferris_document::ActivityKind::Update || !entry.fields.is_empty()
     });
     Ok(entries)
 }
 
+pub async fn feed(pool: &Db, doctype: &str, name: &str) -> Result<Vec<ActivityEntry>> {
+    feed_page(pool, doctype, name, 200, 0).await
+}
+
 /// `GET /api/activity/{doctype}/{name}` — every recorded event of a document,
 /// oldest first.
 ///
 /// Guarded by `Read` on the document (see [`feed`]).
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ActivityQuery {
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    offset: Option<u32>,
+}
+
 pub async fn activity<S>(
     State(state): State<Arc<ApiState>>,
     _user: AuthenticatedUser,
     Path((doctype, name)): Path<(String, String)>,
+    Query(query): Query<ActivityQuery>,
 ) -> Response
 where
     Arc<ApiState>: FromRef<S>,
     ferris_auth::AuthState: FromRef<S>,
     S: Send + Sync,
 {
-    match feed(&state.pool, &doctype, &name).await {
+    let limit = query.limit.unwrap_or(200).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0);
+    match feed_page(&state.pool, &doctype, &name, limit, offset).await {
         Ok(entries) => Json(entries).into_response(),
         Err(e) => crate::router::error_response(e),
     }

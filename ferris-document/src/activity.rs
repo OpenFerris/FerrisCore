@@ -47,28 +47,45 @@ impl ActivityStore {
     /// # Errors
     ///
     /// Returns the storage error of any of the three source queries.
-    pub async fn feed(&self, doctype: &str, name: &str) -> Result<Vec<ActivityEntry>> {
+    #[allow(clippy::too_many_lines)] // the four sources and their common merge read better together
+    #[allow(clippy::result_large_err)] // the crate-wide error taxonomy is shared
+    pub async fn feed_page(
+        &self,
+        doctype: &str,
+        name: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<ActivityEntry>> {
+        // Fetching `offset + limit` from each source is enough to build the
+        // merged window. The ceiling keeps a crafted `offset` from asking the
+        // database for an unbounded prefix; a deeper page is an explicit error,
+        // never a silently empty answer.
+        const MAX_FEED_WINDOW: u32 = 10_000;
+        let window = limit.saturating_add(offset);
+        if window > MAX_FEED_WINDOW {
+            return Err(ferris_core::Error::Validation(
+                ferris_core::ValidationError::Invalid(format!(
+                    "activity page window is {window}; the maximum is {MAX_FEED_WINDOW}"
+                )),
+            ));
+        }
+
         let mut entries = Vec::new();
 
         // --- writes ---
-        let versions = VersionManager::with_db(self.db.clone())
-            .get_versions(doctype, name)
+        let fetched = VersionManager::with_db(self.db.clone())
+            .get_versions_page(doctype, name, window.saturating_add(1), 0)
             .await?;
         let mut previous: Option<&HashMap<String, Value>> = None;
-        for version in &versions {
+        for version in &fetched {
             let kind = match version.change_type {
                 ChangeType::Create => ActivityKind::Create,
-                ChangeType::Update => ActivityKind::Update,
+                ChangeType::Update | ChangeType::Restore => ActivityKind::Update,
                 ChangeType::Submit => ActivityKind::Submit,
                 ChangeType::Cancel => ActivityKind::Cancel,
                 ChangeType::Amend => ActivityKind::Amend,
                 ChangeType::Delete => ActivityKind::Delete,
-                // A restore re-writes the row; the feed has no separate kind,
-                // so it reads as the write it is.
-                ChangeType::Restore => ActivityKind::Update,
             };
-            // Only an `update` has a meaningful field list; for the others the
-            // kind alone says what happened.
             let fields = if kind == ActivityKind::Update {
                 changed_fields(previous, &version.data)
             } else {
@@ -85,10 +102,10 @@ impl ActivityStore {
         }
 
         // --- comments ---
-        for comment in CommentStore::new(self.db.clone())
-            .list(doctype, name)
-            .await?
-        {
+        let comments = CommentStore::new(self.db.clone())
+            .list_page(doctype, name, window, 0)
+            .await?;
+        for comment in comments {
             entries.push(ActivityEntry {
                 kind: if comment.is_reply() {
                     ActivityKind::Reply
@@ -103,10 +120,10 @@ impl ActivityStore {
         }
 
         // --- likes ---
-        for (actor, at) in LikeStore::new(self.db.clone())
-            .likers(doctype, name)
-            .await?
-        {
+        let likers = LikeStore::new(self.db.clone())
+            .likers_page(doctype, name, window, 0)
+            .await?;
+        for (actor, at) in likers {
             entries.push(ActivityEntry {
                 kind: ActivityKind::Like,
                 actor,
@@ -117,12 +134,6 @@ impl ActivityStore {
         }
 
         // --- emails ---
-        //
-        // A `Communication` row already records the message; the timeline reads
-        // the ones that name this document instead of duplicating them in a
-        // second table. The table is declared by the email vertical, so a build
-        // or install without it has simply no email rows: a missing table is an
-        // empty source, not a broken timeline.
         if self
             .db
             .table_exists("tabCommunication")
@@ -134,11 +145,16 @@ impl ActivityStore {
                 .fetch_all(&Stmt::new(
                     "SELECT subject, sender, recipients, creation, owner \
                      FROM tabCommunication \
-                     WHERE reference_doctype = ? AND reference_name = ?",
-                    vec![Value::from(doctype), Value::from(name)],
+                     WHERE reference_doctype = ? AND reference_name = ? \
+                     ORDER BY creation ASC LIMIT ?",
+                    vec![
+                        Value::from(doctype),
+                        Value::from(name),
+                        Value::from(i64::from(window)),
+                    ],
                 ))
                 .await?;
-            for row in rows {
+            for row in rows.into_iter().take(window as usize) {
                 let at = row.opt_str("creation").unwrap_or_default();
                 if at.is_empty() {
                     continue;
@@ -168,7 +184,22 @@ impl ActivityStore {
         }
 
         entries.sort_by(|a, b| a.at.cmp(&b.at));
-        Ok(entries)
+        let page: Vec<ActivityEntry> = entries
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .collect();
+        Ok(page)
+    }
+
+    /// The first 1000 events of a document, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns the storage error of any of the four source queries.
+    #[allow(clippy::result_large_err)] // the crate-wide error taxonomy is shared
+    pub async fn feed(&self, doctype: &str, name: &str) -> Result<Vec<ActivityEntry>> {
+        self.feed_page(doctype, name, 1000, 0).await
     }
 }
 
@@ -357,5 +388,45 @@ mod tests {
             feed[0].detail.as_deref(),
             Some("About the task · to@example.com")
         );
+    }
+
+    #[tokio::test]
+    async fn feed_page_respects_limit_and_offset() {
+        let db = db().await;
+        let store = ActivityStore::new(db.clone());
+
+        let versions = VersionManager::with_db(db.clone());
+        versions.init().await.unwrap();
+        for i in 0..3 {
+            let mut d = HashMap::new();
+            d.insert("title".to_string(), Value::from(format!("v{i}")));
+            versions
+                .create_version(
+                    "ToDo",
+                    "TD-1",
+                    d,
+                    "ada@local".to_string(),
+                    if i == 0 {
+                        ChangeType::Create
+                    } else {
+                        ChangeType::Update
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        let page0 = store.feed_page("ToDo", "TD-1", 2, 0).await.unwrap();
+        assert_eq!(page0.len(), 2);
+        assert_eq!(page0[0].kind, ActivityKind::Create);
+        assert_eq!(page0[1].kind, ActivityKind::Update);
+        assert!(page0[1].fields.contains(&"title".to_string()));
+
+        let page1 = store.feed_page("ToDo", "TD-1", 2, 1).await.unwrap();
+        assert_eq!(page1.len(), 2);
+        // second and third entries; no duplicate of the first
+        assert_eq!(page1[0].kind, ActivityKind::Update);
+        assert_eq!(page1[1].kind, ActivityKind::Update);
     }
 }

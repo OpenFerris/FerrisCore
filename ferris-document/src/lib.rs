@@ -16,6 +16,7 @@ pub mod naming;
 pub(crate) mod runtime;
 pub mod sharing;
 pub mod validation;
+pub mod version_anchor;
 pub mod versioning;
 pub mod workflow;
 
@@ -46,7 +47,9 @@ pub use filters::{FilterOp, ListFilter, parse_list_filters};
 pub use naming::{NamingProvider, NamingSeriesStore, register_naming_provider};
 pub use sharing::{DocShare, ShareAuthorizer, ShareManager, SharePermission};
 pub use validation::{is_valid_email, is_valid_phone, is_valid_url, validate_field};
-pub use versioning::{ChangeType, DocumentVersion, VersionManager};
+pub use versioning::{
+    ChangeType, DocumentVersion, RetentionAnchor, VersionManager, purge_expired_versions,
+};
 pub use workflow::{
     StateStyle, TransitionOutcome, Workflow, WorkflowCondition, WorkflowEngine, WorkflowEvent,
     WorkflowState, WorkflowTransition, global_workflow_engine,

@@ -64,12 +64,15 @@ impl DocumentEngine {
 
     /// Record one change-history row for `document`, inside `sink`.
     ///
-    /// Always on: the engine is the single writer of `tab_version`, and the row
-    /// is written through `sink`, the same connection the document is written
-    /// on, so a version can never commit separately from the state it describes
+    /// The engine is the single writer of `tab_version`, and the row is
+    /// written through `sink`, the same connection the document is written on,
+    /// so a version can never commit separately from the state it describes
     /// (the DOC1 lesson). The caller must have ensured `tab_version` exists,
     /// exactly as it ensures a doctype table, because this runs a plain `INSERT`
-    /// and no DDL.
+    /// and no DDL. Whether a row is actually written is governed by the
+    /// DocType's `track_changes` flag (absent means `true`), except that an
+    /// `is_submittable` DocType is always audited even when `track_changes`
+    /// is `false`, to keep the draft -> submitted -> cancelled trail.
     ///
     /// `changed_by` is the acting user, or `"system"` for an anonymous/service
     /// write.
@@ -82,6 +85,33 @@ impl DocumentEngine {
         change_type: crate::versioning::ChangeType,
     ) -> Result<()> {
         let changed_by = ctx.user.as_ref().map_or("system", |user| user.id.as_str());
+        // `track_changes` (absent => true) decides whether this DocType records
+        // history at all, but a submittable DocType is always audited: even with
+        // `track_changes = false` it must keep the draft -> submitted -> cancelled
+        // trail. `is_submittable` therefore forces history on regardless of the
+        // flag.
+        let (tracked, submittable) = match ctx.meta {
+            Some(meta) => (meta.tracks_changes(), meta.is_submittable),
+            None => {
+                let meta = ferris_schema::registry::get_doctype(&ctx.doctype);
+                (
+                    meta.as_ref().map(|m| m.tracks_changes()).unwrap_or(true),
+                    meta.as_ref().map(|m| m.is_submittable).unwrap_or(false),
+                )
+            }
+        };
+        if !tracked && !submittable {
+            return Ok(());
+        }
+        // An `Update` that changes nothing but the volatile stamps is a no-op
+        // and must not append a version row.
+        if change_type == crate::versioning::ChangeType::Update {
+            if let Value::Object(fields) = document {
+                if crate::runtime::update_is_a_noop(sink, &ctx.doctype, name, fields).await? {
+                    return Ok(());
+                }
+            }
+        }
         crate::runtime::record_version_in_tx(
             sink,
             &ctx.doctype,

@@ -93,7 +93,7 @@ fn test_registry() {
         gantt_end_field: None,
         gantt_dependency_field: None,
         gantt_progress_field: None,
-        track_changes: false,
+        track_changes: Some(false),
         track_views: false,
         allow_rename: true,
         allow_copy: true,
@@ -566,4 +566,14 @@ fn link_filters_are_validated_with_the_target_metadata() {
         registry.validate_app_doctype("crm", &non_link).is_err(),
         "link_filters on a non-Link field is refused"
     );
+}
+
+#[test]
+fn doctype_meta_tracks_changes_defaults_to_true_when_absent() {
+    let meta = DoctypeMeta::new("Invoice", "Accounts");
+    assert!(meta.tracks_changes());
+
+    let mut opted_out = DoctypeMeta::new("Invoice", "Accounts");
+    opted_out.track_changes = Some(false);
+    assert!(!opted_out.tracks_changes());
 }

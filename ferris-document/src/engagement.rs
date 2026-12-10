@@ -156,15 +156,37 @@ impl LikeStore {
     ///
     /// Returns the storage error of creating the table or reading the rows.
     pub async fn likers(&self, doctype: &str, docname: &str) -> Result<Vec<(String, String)>> {
+        self.likers_page(doctype, docname, u32::MAX, 0).await
+    }
+
+    /// One ascending page of likers, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns the storage error of creating the table or reading the page.
+    #[allow(clippy::result_large_err)] // the crate-wide error taxonomy is shared
+    pub async fn likers_page(
+        &self,
+        doctype: &str,
+        docname: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<(String, String)>> {
         self.init().await?;
         let rows = self
             .db
             .fetch_all(&Stmt::new(
                 format!(
                     "SELECT liked_by, created_at FROM {TAB_LIKE} \
-                     WHERE doctype = ? AND docname = ? ORDER BY created_at ASC"
+                     WHERE doctype = ? AND docname = ? \
+                     ORDER BY created_at ASC LIMIT ? OFFSET ?"
                 ),
-                vec![Value::from(doctype), Value::from(docname)],
+                vec![
+                    Value::from(doctype),
+                    Value::from(docname),
+                    Value::from(i64::from(limit)),
+                    Value::from(i64::from(offset)),
+                ],
             ))
             .await?;
         Ok(rows
@@ -331,15 +353,40 @@ impl CommentStore {
     ///
     /// Returns the storage error of creating the table or reading the rows.
     pub async fn list(&self, doctype: &str, docname: &str) -> Result<Vec<DocComment>> {
+        self.list_page(doctype, docname, u32::MAX, 0).await
+    }
+
+    /// One ascending page of comments, oldest first.
+    ///
+    /// The activity feed asks for a bounded window instead of loading every
+    /// reply of a long thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns the storage error of creating the table or reading the page.
+    #[allow(clippy::result_large_err)] // the crate-wide error taxonomy is shared
+    pub async fn list_page(
+        &self,
+        doctype: &str,
+        docname: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<DocComment>> {
         self.init().await?;
         let rows = self
             .db
             .fetch_all(&Stmt::new(
                 format!(
                     "SELECT * FROM {TAB_COMMENT} \
-                     WHERE doctype = ? AND docname = ? ORDER BY created_at ASC"
+                     WHERE doctype = ? AND docname = ? \
+                     ORDER BY created_at ASC LIMIT ? OFFSET ?"
                 ),
-                vec![Value::from(doctype), Value::from(docname)],
+                vec![
+                    Value::from(doctype),
+                    Value::from(docname),
+                    Value::from(i64::from(limit)),
+                    Value::from(i64::from(offset)),
+                ],
             ))
             .await?;
         Ok(rows.iter().map(row_to_comment).collect())

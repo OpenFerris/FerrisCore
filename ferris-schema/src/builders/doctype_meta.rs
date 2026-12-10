@@ -139,7 +139,7 @@ impl DoctypeMeta {
     /// Record every write in the version log.
     #[must_use]
     pub fn track_changes(mut self) -> Self {
-        self.track_changes = true;
+        self.track_changes = Some(true);
         self
     }
 
