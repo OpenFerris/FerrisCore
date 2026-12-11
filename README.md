@@ -20,7 +20,7 @@ ferris/
 ## Compilar
 
 El entorno canónico es el contenedor de este repositorio (`Dockerfile` +
-`compose.yaml`), con Rust 1.98.1 fijado:
+`compose.yaml`), con Rust 1.100.0 fijado:
 
 ```bash
 docker compose run --rm ferris cargo check --workspace --all-targets
