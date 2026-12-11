@@ -1,6 +1,7 @@
 mod action;
 mod aggregate;
 mod auth_sessions;
+mod bulk_authz;
 mod conditional_rules;
 mod csrf;
 mod data_flags;

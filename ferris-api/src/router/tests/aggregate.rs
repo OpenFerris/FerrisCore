@@ -194,6 +194,12 @@ async fn the_grouped_route_supports_two_fields_and_functions() {
 /// policy is the only authority, exactly as in the list view.
 #[tokio::test]
 async fn the_grouped_route_does_not_leak_rows_without_read() {
+    // The grouped route answers from the process-wide permission engine. A
+    // sibling test that installs its own fixture policy (and restores it on
+    // drop) must not interleave with this read, or the OutSider check below
+    // reads the wrong engine. Every test that swaps the engine takes this lock
+    // (`AGENTS.md` §4); this one only reads it, and reads it for the whole test.
+    let _lock = crate::test_support::process_lock();
     const DOCTYPE: &str = "Aggregate Group Guarded";
     let state = seeded_state(DOCTYPE, &[("open", "north", 10), ("closed", "north", 20)]).await;
 

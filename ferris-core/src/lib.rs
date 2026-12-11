@@ -21,6 +21,7 @@ pub mod hooks;
 pub mod host_features;
 pub mod i18n;
 pub mod identity;
+pub mod net;
 pub mod notifications;
 pub mod password;
 pub mod permissions;

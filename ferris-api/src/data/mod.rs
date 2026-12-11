@@ -806,7 +806,7 @@ pub async fn bulk_update(
     Json(req): Json<BulkUpdateRequest>,
 ) -> Response {
     if let Err(error) =
-        authorize_data_action(&state.pool, &user, &doctype, Permission::Import).await
+        authorize_data_action(&state.pool, &user, &doctype, Permission::Write).await
     {
         return error_response(error);
     }
@@ -819,9 +819,15 @@ pub async fn bulk_update(
 /// `POST /api/data/bulk-delete/{doctype}`.
 pub async fn bulk_delete(
     State(state): State<Arc<ApiState>>,
+    AuthenticatedUser(user): AuthenticatedUser,
     Path(doctype): Path<String>,
     Json(req): Json<BulkDeleteRequest>,
 ) -> Response {
+    if let Err(error) =
+        authorize_data_action(&state.pool, &user, &doctype, Permission::Delete).await
+    {
+        return error_response(error);
+    }
     match run_bulk_delete(&state.pool, &doctype, &req).await {
         Ok(report) => Json(report).into_response(),
         Err(e) => error_response(e),

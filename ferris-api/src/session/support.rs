@@ -2,7 +2,7 @@
 //!
 //! The handlers live in [`super`]; this module holds the pieces they all use —
 //! the "open a session" tail, the lockout keys, the structured failure log and
-//! the small response constructors — so `session.rs` stays readable. Items are
+//! the small response constructors — so `session/mod.rs` stays readable. Items are
 //! `pub(crate)`; the ones other modules need are re-exported from [`super`].
 
 use std::net::SocketAddr;
