@@ -1,15 +1,15 @@
 # FerrisCore
 
-Base mínima de Ferris: **9 crates** sin verticales ni host wasm.
+The minimal base of Ferris: **9 crates**, with no verticals and no WASM host.
 
 - `ferris-core`, `ferris-macro`, `ferris-db`, `ferris-schema`,
   `ferris-document`, `ferris-api`, `ferris-auth`, `ferris-web-shared`,
   `ferris-web-ui`.
 
-El producto completo (Desk, verticales, WASM, servidor y CLI) vive en
-[`FerrisFramework`](https://github.com/OpenFerris/FerrisFramework), que depende
-de este repositorio por rutas `../../FerrisCore/ferris-*`. Los dos checkouts
-deben estar **hermanos**:
+The full product (Desk, verticals, WASM, server and CLI) lives in
+[`FerrisFramework`](https://github.com/OpenFerris/FerrisFramework), which depends
+on this repository through `../../FerrisCore/ferris-*` paths. The two checkouts
+must be **siblings**:
 
 ```text
 ferris/
@@ -17,24 +17,24 @@ ferris/
 └── FerrisFramework/
 ```
 
-## Compilar
+## Build
 
-El entorno canónico es el contenedor de este repositorio (`Dockerfile` +
-`compose.yaml`), con Rust 1.100.0 fijado:
+The canonical environment is this repository's container (`Dockerfile` +
+`compose.yaml`), with Rust 1.100.0 pinned:
 
 ```bash
 docker compose run --rm ferris cargo check --workspace --all-targets
 docker compose run --rm ferris cargo test --workspace -j 2 -- --test-threads=1
 ```
 
-## Enlaces
+## Links
 
-- Framework y producto: <https://github.com/OpenFerris/FerrisFramework>
-- Documentación: <https://openferris.github.io/FerrisDocs/>
-- Reglas de desarrollo: [`AGENTS.md`](AGENTS.md)
+- Framework and product: <https://github.com/OpenFerris/FerrisFramework>
+- Documentation: <https://openferris.github.io/FerrisDocs/>
+- Development rules: [`AGENTS.md`](AGENTS.md)
 
-## Ramas
+## Branches
 
-`develop` es la integración (rama por defecto) y `master` es producción. Los
-PR de trabajo van contra `develop`; `release/*` y `hotfix/*` son las únicas
-ramas que se fusionan en `master`.
+`develop` is the integration branch (the default) and `master` is production.
+Working PRs target `develop`; `release/*` and `hotfix/*` are the only branches
+merged into `master`.
