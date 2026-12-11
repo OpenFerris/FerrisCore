@@ -11,7 +11,7 @@ use std::pin::Pin;
 
 use crate::{Result, Value};
 
-use super::JobRequest;
+use super::{JobPriority, JobRequest};
 
 /// A boxed future, so the traits stay object-safe (`Arc<dyn JobRuntime>`).
 pub type BoxResultFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -71,11 +71,72 @@ pub trait JobRuntime: Send + Sync {
     ) -> BoxResultFuture<'a, usize>;
 }
 
-/// Trigger and inspect the cron runtime.
+/// A schedule to register, in the neutral terms a guest can express.
 ///
-/// Registering a schedule stays with the crate that owns the `Schedule` model:
-/// a neutral DTO here would be a second definition of the same row.
+/// The fields mirror the persistable `Schedule` model without naming it: the
+/// cron runtime owns the concrete row (ids, counters, deadlines, timezone).
+/// `queue` is the deployment's default when absent, and `tags` carry ownership
+/// metadata (the app tag) so the host can scope list/cancel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleSpec {
+    /// Human name of the schedule.
+    pub name: String,
+    /// Cron expression, in the same 5- or 6/7-field shape the engine accepts.
+    pub cron: String,
+    /// Job type enqueued when the schedule fires.
+    pub job_type: String,
+    /// Payload handed to the job.
+    pub payload: Value,
+    /// Priority of the enqueued job.
+    pub priority: JobPriority,
+    /// Queue to enqueue on; `None` uses the runtime's default queue.
+    pub queue: Option<String>,
+    /// Tags persisted with the schedule (ownership and operator metadata).
+    pub tags: Vec<String>,
+}
+
+/// One registered schedule as the host lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleSummary {
+    /// Runtime-assigned schedule id.
+    pub id: String,
+    /// The schedule's name.
+    pub name: String,
+    /// Its cron expression, as persisted.
+    pub cron: String,
+    /// Whether the schedule will fire.
+    pub enabled: bool,
+    /// Tags persisted with the schedule (the host filters ownership by these).
+    pub tags: Vec<String>,
+}
+
+/// Register, trigger and inspect the cron runtime.
+///
+/// The host owns the one scheduler runtime for the process; a guest registers
+/// through this neutral DTO so it never names the crate that implements it.
 pub trait SchedulerRuntime: Send + Sync {
+    /// Persist `spec` and return the schedule id the runtime assigned.
+    ///
+    /// # Errors
+    ///
+    /// The scheduler's classification when the cron is invalid, a duplicate is
+    /// rejected, or the row cannot be persisted.
+    fn add_schedule<'a>(&'a self, spec: &'a ScheduleSpec) -> BoxResultFuture<'a, String>;
+
+    /// Remove `schedule_id`. Removing an unknown id is not an error.
+    ///
+    /// # Errors
+    ///
+    /// The scheduler's classification when the row cannot be deleted.
+    fn remove_schedule<'a>(&'a self, schedule_id: &'a str) -> BoxResultFuture<'a, ()>;
+
+    /// Every registered schedule.
+    ///
+    /// # Errors
+    ///
+    /// The scheduler's classification when the read model cannot be read.
+    fn list_schedules(&self) -> BoxResultFuture<'_, Vec<ScheduleSummary>>;
+
     /// Run `schedule_id` now, outside its cadence.
     ///
     /// # Errors

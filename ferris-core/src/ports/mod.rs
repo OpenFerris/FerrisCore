@@ -26,5 +26,6 @@ pub use mailer::{EmailMessage, MailerPort};
 pub use notify::{NoopNotifier, Notifier};
 pub use queue::{JobRequest, QueuePort};
 pub use runtime::{
-    BoxResultFuture, Clock, JobRuntime, Payload, QueueSnapshot, SchedulerRuntime, SystemClock,
+    BoxResultFuture, Clock, JobRuntime, Payload, QueueSnapshot, ScheduleSpec, ScheduleSummary,
+    SchedulerRuntime, SystemClock,
 };
