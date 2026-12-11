@@ -92,9 +92,7 @@ use ferris_auth::login::{
 };
 use ferris_auth::middleware::account_lockout;
 use ferris_auth::user_store::LoginRecord;
-use ferris_auth::{
-    DbSessionStore, MfaConfig, MfaManager, RateLimiter, StoredUser, UserStore,
-};
+use ferris_auth::{DbSessionStore, MfaConfig, MfaManager, RateLimiter, StoredUser, UserStore};
 use ferris_core::Error;
 use ferris_db::Db;
 

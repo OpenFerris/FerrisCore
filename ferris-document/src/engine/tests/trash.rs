@@ -319,10 +319,7 @@ async fn restore_requires_write_on_the_document() {
 
     // The refusal left the document in the trash: no partial row was written.
     assert!(
-        engine
-            .get(&denied_ctx, &name)
-            .await
-            .is_err(),
+        engine.get(&denied_ctx, &name).await.is_err(),
         "the refused restore must not resurrect the row"
     );
 

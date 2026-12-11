@@ -805,8 +805,7 @@ pub async fn bulk_update(
     Path(doctype): Path<String>,
     Json(req): Json<BulkUpdateRequest>,
 ) -> Response {
-    if let Err(error) =
-        authorize_data_action(&state.pool, &user, &doctype, Permission::Write).await
+    if let Err(error) = authorize_data_action(&state.pool, &user, &doctype, Permission::Write).await
     {
         return error_response(error);
     }

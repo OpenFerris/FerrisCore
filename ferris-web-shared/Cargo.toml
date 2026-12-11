@@ -17,6 +17,7 @@ crate-type = ["rlib"]
 workspace = true
 
 [dependencies]
+ferris-core = { path = "../ferris-core" }
 # `default-features = false` keeps `ferris-schema/native` (registry, sqlx) out:
 # this crate is the browser-neutral leaf and never reads the registry.
 ferris-schema = { path = "../ferris-schema", default-features = false }

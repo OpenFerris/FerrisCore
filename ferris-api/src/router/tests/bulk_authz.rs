@@ -64,9 +64,13 @@ async fn seed(state: &super::harness::TestState, names: &[&str]) {
             let mut doc = ferris_core::Map::new();
             doc.insert("name".to_string(), ferris_core::Value::from(*name));
             doc.insert("title".to_string(), ferris_core::Value::from("seed"));
-            crate::store::DocStore::create(&state.api.pool, DOCTYPE, ferris_core::Value::Object(doc))
-                .await
-                .expect("seed as admin");
+            crate::store::DocStore::create(
+                &state.api.pool,
+                DOCTYPE,
+                ferris_core::Value::Object(doc),
+            )
+            .await
+            .expect("seed as admin");
         }
     })
     .await;

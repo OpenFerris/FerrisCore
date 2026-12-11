@@ -977,6 +977,7 @@ dependencies = [
 name = "ferris-web-shared"
 version = "0.4.5"
 dependencies = [
+ "ferris-core",
  "ferris-schema",
  "serde",
  "serde_json",
