@@ -61,25 +61,13 @@ const CLEANUP: &[Cleanup] = &[
         condition: "parent = ?",
         label: "DocField rows",
     },
-    // Customizations that target the DocType. There are two storage shapes:
-    // the engine's customization tables (`tab_custom_field`/
-    // `tab_property_setter`, the rows `effective_meta` merges) and the DocType
-    // tables the Desk can browse (`tabCustomField`/`tabPropertySetter`). Their
-    // parent columns are named differently (`doctype`, `dt`, `doc_type`).
-    Cleanup {
-        table: "tab_custom_field",
-        condition: "doctype = ?",
-        label: "custom fields",
-    },
+    // Customizations that target the DocType. `Custom Field`/`Property
+    // Setter` are ordinary documents now, so each has one storage location and
+    // one parent column (`dt`/`doc_type`).
     Cleanup {
         table: "tabCustomField",
         condition: "dt = ?",
         label: "Custom Field documents",
-    },
-    Cleanup {
-        table: "tab_property_setter",
-        condition: "doctype = ?",
-        label: "property setters",
     },
     Cleanup {
         table: "tabPropertySetter",
@@ -249,30 +237,26 @@ fn registry_references(target: &str) -> Vec<String> {
     references
 }
 
-/// Collect custom fields that point at `target` from either storage shape.
+/// Collect custom fields that point at `target`.
 async fn custom_field_references(pool: &Db, target: &str) -> Result<Vec<String>> {
+    let table = "tabCustomField";
+    if !pool.table_exists(table).await? {
+        return Ok(Vec::new());
+    }
+    let quoted = Ident::new(table)?.quote(pool.dialect());
+    let rows = pool
+        .fetch_all(&Stmt::raw(format!(
+            "SELECT dt AS doctype, fieldname, fieldtype, options FROM {quoted}"
+        )))
+        .await?;
     let mut references = Vec::new();
-    // The engine's customization store and the browsable `Custom Field`
-    // DocType name their parent differently (`doctype` vs `dt`), so each pair
-    // carries its own column.
-    for (table, doctype_column) in [("tab_custom_field", "doctype"), ("tabCustomField", "dt")] {
-        if !pool.table_exists(table).await? {
-            continue;
-        }
-        let quoted = Ident::new(table)?.quote(pool.dialect());
-        let rows = pool
-            .fetch_all(&Stmt::raw(format!(
-                "SELECT {doctype_column} AS doctype, fieldname, fieldtype, options FROM {quoted}"
-            )))
-            .await?;
-        for row in rows {
-            let fieldtype = row.opt_str("fieldtype").unwrap_or_default();
-            let options = row.opt_str("options");
-            if is_reference(&fieldtype, options.as_deref(), target) {
-                let doctype = row.opt_str("doctype").unwrap_or_default();
-                let fieldname = row.opt_str("fieldname").unwrap_or_default();
-                references.push(format!("{doctype}.{fieldname} (custom field)"));
-            }
+    for row in rows {
+        let fieldtype = row.opt_str("fieldtype").unwrap_or_default();
+        let options = row.opt_str("options");
+        if is_reference(&fieldtype, options.as_deref(), target) {
+            let doctype = row.opt_str("doctype").unwrap_or_default();
+            let fieldname = row.opt_str("fieldname").unwrap_or_default();
+            references.push(format!("{doctype}.{fieldname} (custom field)"));
         }
     }
     Ok(references)

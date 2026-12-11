@@ -3,8 +3,8 @@
 //!
 //! These read and write the persisted customizations that
 //! `ferris_schema::CustomizationStore` applies to a `DocType`'s effective
-//! metadata: custom fields (`tab_custom_field`) and property setters
-//! (`tab_property_setter`). A change here is visible on the next request without
+//! metadata: custom fields (`tabCustomField`) and property setters
+//! (`tabPropertySetter`). A change here is visible on the next request without
 //! a recompilation, which is what "customizable at runtime, persisted on the
 //! server" means.
 //!

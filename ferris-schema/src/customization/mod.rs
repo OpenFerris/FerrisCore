@@ -1,21 +1,22 @@
 //! Runtime metadata customization: Custom Fields and Property Setters.
 //!
 //! Mirrors Frappe's `Custom Field` / `Property Setter` doctypes. Customizations
-//! are persisted (`tab_custom_field`, `tab_property_setter`) and applied to a
-//! [`DoctypeMeta`] to produce the *effective* metadata used by validation, forms
-//! and the runtime document engine — no recompilation needed.
+//! are persisted as those DocTypes' own rows (`tabCustomField`,
+//! `tabPropertySetter`) and applied to a [`DoctypeMeta`] to produce the
+//! *effective* metadata used by validation, forms and the runtime document
+//! engine — no recompilation needed. Reading and writing the same table the
+//! generic document path uses is what makes `/api/resource/Custom Field` and
+//! `/api/customization/*` one storage location instead of two.
 
 use ferris_core::{Error, Result, SchemaError, ValidationError, Value};
-use ferris_db::{
-    Db, Row, Stmt,
-    sql::{Column, Ident, UpsertBuilder, UpsertSet},
-};
+use ferris_db::{Db, Row, Stmt, sql::Ident};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     OnceLock, RwLock,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::{SystemTime, UNIX_EPOCH};
 
 mod properties;
 mod view_config;
@@ -26,8 +27,15 @@ pub use properties::MAX_EXPANDED_LEVELS;
 use properties::{apply_doctype_property, apply_field_order, apply_field_property};
 use view_config::validate_doctype_view_property;
 
-const CUSTOM_FIELD: &str = "tab_custom_field";
-const PROPERTY_SETTER: &str = "tab_property_setter";
+/// The `DocType` table that now holds every custom field.
+const CUSTOM_FIELD: &str = "tabCustomField";
+/// The `DocType` table that now holds every property setter.
+const PROPERTY_SETTER: &str = "tabPropertySetter";
+/// The pre-unification table, kept only so [`CustomizationStore::init`] can
+/// migrate its rows and drop it.
+const LEGACY_CUSTOM_FIELD: &str = "tab_custom_field";
+/// The pre-unification table, kept only for the one-time migration.
+const LEGACY_PROPERTY_SETTER: &str = "tab_property_setter";
 
 /// One cached effective metadata document.
 struct CachedMeta {
@@ -221,35 +229,264 @@ pub(crate) fn meta_loads(doctype: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn custom_field_table() -> Vec<Column> {
-    vec![
-        Column::new("doctype", "VARCHAR(255)")
-            .not_null()
-            .primary_key(),
-        Column::new("fieldname", "VARCHAR(255)")
-            .not_null()
-            .primary_key(),
-        Column::new("label", "VARCHAR(255)"),
-        Column::new("fieldtype", "VARCHAR(64)").not_null(),
-        Column::new("options", "TEXT"),
-        Column::new("insert_after", "VARCHAR(255)"),
-        Column::new("reqd", "INTEGER").not_null().default("0"),
-        // `default` is a reserved word: quoted per dialect, a bare `"default"`
-        // is a string literal on MySQL.
-        Column::new("default", "TEXT"),
-        Column::new("hidden", "INTEGER").not_null().default("0"),
-        Column::new("read_only", "INTEGER").not_null().default("0"),
-    ]
+/// Epoch seconds, the on-disk spelling of `creation`/`modified`.
+fn now_epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        })
 }
 
-fn property_setter_table() -> Vec<Column> {
-    vec![
-        Column::new("id", "INTEGER").auto_increment(),
-        Column::new("doctype", "VARCHAR(255)").not_null(),
-        Column::new("fieldname", "VARCHAR(255)"),
-        Column::new("property", "VARCHAR(64)").not_null(),
-        Column::new("value", "TEXT").not_null(),
-    ]
+/// FNV-1a, used only to keep a deterministic name inside its column width.
+fn name_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Keep a document `name` within `VARCHAR(255)`, deterministically.
+fn bounded_name(mut name: String) -> String {
+    use std::fmt::Write as _;
+
+    const MAX: usize = 255;
+    if name.len() <= MAX {
+        return name;
+    }
+    let hash = name_hash(name.as_bytes());
+    let mut end = MAX - 17;
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name.truncate(end);
+    let _ = write!(name, "-{hash:016x}");
+    name
+}
+
+/// The `name` of a store-written `Custom Field` row.
+///
+/// A row created through the generic document path keeps the name it was born
+/// with: the writers update it in place when the `(dt, fieldname)` key already
+/// exists, and only mint this deterministic name for a new row.
+fn custom_field_name(doctype: &str, fieldname: &str) -> String {
+    bounded_name(format!("{doctype}-{fieldname}"))
+}
+
+/// The `name` of a store-written `Property Setter` row.
+fn property_setter_name(doctype: &str, fieldname: Option<&str>, property: &str) -> String {
+    bounded_name(format!(
+        "{doctype}-{}-{property}",
+        fieldname.unwrap_or_default()
+    ))
+}
+
+/// Number of rows in `table`; a table that does not exist counts as empty.
+#[allow(clippy::result_large_err)] // the crate-wide error taxonomy
+async fn row_count(db: &Db, table: &str) -> Result<u64> {
+    if !db.table_exists(table).await? {
+        return Ok(0);
+    }
+    let quoted = q(db.dialect(), table)?;
+    db.count(&Stmt::raw(format!("SELECT 1 FROM {quoted}")))
+        .await
+}
+
+/// Write one custom field as a real `Custom Field` document row.
+///
+/// The update runs first so a row the generic document path created keeps its
+/// name (a UUID, a client-chosen id) instead of being deleted and re-created
+/// under a different one.
+#[allow(clippy::result_large_err)] // the crate-wide error taxonomy
+async fn upsert_custom_field_row(db: &Db, field: &CustomField) -> Result<()> {
+    let dialect = db.dialect();
+    let quoted = q(dialect, CUSTOM_FIELD)?;
+    let now = now_epoch();
+    let update = format!(
+        "UPDATE {quoted} SET label = ?, fieldtype = ?, options = ?, insert_after = ?, \
+         reqd = ?, {default} = ?, hidden = ?, read_only = ?, is_custom_field = ?, \
+         modified = ?, modified_by = ? WHERE dt = ? AND fieldname = ?",
+        default = q(dialect, "default")?,
+    );
+    let affected = db
+        .execute(&Stmt::new(
+            update,
+            vec![
+                Value::from(field.label.clone()),
+                Value::from(field.fieldtype.as_str()),
+                Value::from(field.options.clone()),
+                Value::from(field.insert_after.clone()),
+                Value::from(field.reqd),
+                Value::from(field.default.clone()),
+                Value::from(field.hidden),
+                Value::from(field.read_only),
+                Value::from(true),
+                Value::from(now),
+                Value::from("Administrator"),
+                Value::from(field.doctype.as_str()),
+                Value::from(field.fieldname.as_str()),
+            ],
+        ))
+        .await?;
+    if affected.rows() > 0 {
+        return Ok(());
+    }
+    let name = custom_field_name(&field.doctype, &field.fieldname);
+    db.execute(&Stmt::new(
+        format!(
+            "INSERT INTO {quoted} \
+             (name, owner, docstatus, creation, modified, modified_by, dt, label, \
+              fieldname, fieldtype, options, insert_after, reqd, {default}, hidden, \
+              read_only, in_list_view, in_standard_filter, is_custom_field) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            default = q(dialect, "default")?,
+        ),
+        vec![
+            Value::from(name),
+            Value::from("Administrator"),
+            Value::from(0_i64),
+            Value::from(now),
+            Value::from(now),
+            Value::from("Administrator"),
+            Value::from(field.doctype.as_str()),
+            Value::from(field.label.clone()),
+            Value::from(field.fieldname.as_str()),
+            Value::from(field.fieldtype.as_str()),
+            Value::from(field.options.clone()),
+            Value::from(field.insert_after.clone()),
+            Value::from(field.reqd),
+            Value::from(field.default.clone()),
+            Value::from(field.hidden),
+            Value::from(field.read_only),
+            Value::from(false),
+            Value::from(false),
+            Value::from(true),
+        ],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Write one property setter as a real `Property Setter` document row.
+#[allow(clippy::result_large_err)] // the crate-wide error taxonomy
+async fn upsert_property_setter_row(db: &Db, setter: &PropertySetter) -> Result<()> {
+    let dialect = db.dialect();
+    let quoted = q(dialect, PROPERTY_SETTER)?;
+    let now = now_epoch();
+    // A `DocType`-level setter has no field: a row the generic path wrote may
+    // hold `NULL` or the empty string, and both mean the same thing.
+    let where_clause = if setter.fieldname.is_some() {
+        "doc_type = ? AND field_name = ? AND property = ?"
+    } else {
+        "doc_type = ? AND (field_name IS NULL OR field_name = '') AND property = ?"
+    };
+    let mut params = vec![
+        Value::from(setter.value.as_str()),
+        Value::from(now),
+        Value::from("Administrator"),
+        Value::from(setter.doctype.as_str()),
+    ];
+    if let Some(fieldname) = &setter.fieldname {
+        params.push(Value::from(fieldname.as_str()));
+    }
+    params.push(Value::from(setter.property.as_str()));
+    let affected = db
+        .execute(&Stmt::new(
+            format!(
+                "UPDATE {quoted} SET value = ?, modified = ?, modified_by = ? WHERE {where_clause}"
+            ),
+            params,
+        ))
+        .await?;
+    if affected.rows() > 0 {
+        return Ok(());
+    }
+    let name = property_setter_name(
+        &setter.doctype,
+        setter.fieldname.as_deref(),
+        &setter.property,
+    );
+    db.execute(&Stmt::new(
+        format!(
+            "INSERT INTO {quoted} \
+             (name, owner, docstatus, creation, modified, modified_by, doc_type, \
+              doc_name, field_name, property, value) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        ),
+        vec![
+            Value::from(name),
+            Value::from("Administrator"),
+            Value::from(0_i64),
+            Value::from(now),
+            Value::from(now),
+            Value::from("Administrator"),
+            Value::from(setter.doctype.as_str()),
+            Value::Null,
+            Value::from(setter.fieldname.clone()),
+            Value::from(setter.property.as_str()),
+            Value::from(setter.value.as_str()),
+        ],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Copy the pre-unification rows into the `DocType` tables, once.
+///
+/// The store used to own `tab_custom_field`/`tab_property_setter`; those tables
+/// are dropped after this runs. The copy only happens when the legacy table
+/// exists and its replacement is still empty, so a failure or a partial boot
+/// can be retried on the next one without overwriting documents the operator
+/// has created since.
+#[allow(clippy::result_large_err)] // the crate-wide error taxonomy
+async fn migrate_legacy_rows(db: &Db) -> Result<()> {
+    if row_count(db, LEGACY_CUSTOM_FIELD).await? > 0 && row_count(db, CUSTOM_FIELD).await? == 0 {
+        let quoted = q(db.dialect(), LEGACY_CUSTOM_FIELD)?;
+        let rows = db
+            .fetch_all(&Stmt::raw(format!("SELECT * FROM {quoted}")))
+            .await?;
+        for row in &rows {
+            let field = CustomField {
+                doctype: row.str("doctype").unwrap_or_default(),
+                fieldname: row.str("fieldname").unwrap_or_default(),
+                label: row.opt_str("label"),
+                fieldtype: row.str("fieldtype").unwrap_or_default(),
+                options: row.opt_str("options"),
+                insert_after: row.opt_str("insert_after"),
+                reqd: row.opt_bool("reqd").unwrap_or(false),
+                default: row.opt_str("default"),
+                hidden: row.opt_bool("hidden").unwrap_or(false),
+                read_only: row.opt_bool("read_only").unwrap_or(false),
+            };
+            if field.doctype.is_empty() || field.fieldname.is_empty() {
+                continue;
+            }
+            upsert_custom_field_row(db, &field).await?;
+        }
+    }
+    if row_count(db, LEGACY_PROPERTY_SETTER).await? > 0
+        && row_count(db, PROPERTY_SETTER).await? == 0
+    {
+        let quoted = q(db.dialect(), LEGACY_PROPERTY_SETTER)?;
+        let rows = db
+            .fetch_all(&Stmt::raw(format!("SELECT * FROM {quoted}")))
+            .await?;
+        for row in &rows {
+            let setter = PropertySetter {
+                doctype: row.str("doctype").unwrap_or_default(),
+                fieldname: row.opt_str("fieldname").filter(|name| !name.is_empty()),
+                property: row.str("property").unwrap_or_default(),
+                value: row.str("value").unwrap_or_default(),
+            };
+            if setter.doctype.is_empty() || setter.property.is_empty() {
+                continue;
+            }
+            upsert_property_setter_row(db, &setter).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Quote a compile-time-known identifier for the dialect in play.
@@ -351,21 +588,57 @@ impl CustomizationStore {
         }
     }
 
-    /// Create the backing tables.
+    /// Create the backing `DocType` tables and absorb the pre-unification ones.
+    ///
+    /// `Custom Field`/`Property Setter` are ordinary documents now: the tables
+    /// come from their declarations (system columns included), so a row this
+    /// store writes is a document row the generic engine can read, update and
+    /// delete. The old store-only tables are copied once and then dropped.
+    ///
+    /// # Errors
+    ///
+    /// A column/statement the `DocType` declaration cannot render, or a
+    /// database error from the DDL or the one-time copy.
+    #[allow(clippy::result_large_err)] // the crate-wide error taxonomy
     pub async fn init(&self) -> Result<()> {
         let Some(db) = &self.db else {
             return Ok(());
         };
-        db.ensure_table(CUSTOM_FIELD, &custom_field_table()).await?;
-        db.ensure_table(PROPERTY_SETTER, &property_setter_table())
-            .await?;
-        db.ensure_index(
-            "idx_property_setter_doctype",
-            PROPERTY_SETTER,
-            &["doctype"],
-            false,
-        )
-        .await
+        for (name, declared) in [
+            ("Custom Field", crate::doctypes::custom_field_meta()),
+            ("Property Setter", crate::doctypes::property_setter_meta()),
+        ] {
+            // The registered declaration (when present) carries the standard
+            // `tags` field, which the engine adds to every DocType table. Using
+            // the bare declaration here would create a table one column short
+            // and the first document write would `ALTER` it.
+            let mut meta =
+                crate::get_doctype(name).map_or(declared, |registered| (*registered).clone());
+            crate::add_standard_fields(&mut meta);
+            for statement in
+                crate::doctype_columns::create_doc_type_statements(&meta, db.dialect())?
+            {
+                // One statement at a time: MySQL has no `CREATE INDEX IF NOT
+                // EXISTS`, and `execute_script_tolerant` is what consumes the
+                // duplicate-index error that makes a re-run a no-op.
+                db.execute_script_tolerant(&statement).await?;
+            }
+        }
+        match migrate_legacy_rows(db).await {
+            Ok(()) => {
+                db.drop_table(LEGACY_CUSTOM_FIELD).await?;
+                db.drop_table(LEGACY_PROPERTY_SETTER).await?;
+            }
+            Err(error) => {
+                // Keep the legacy tables: dropping them after a failed copy
+                // would destroy the only remaining copy of the rows.
+                eprintln!(
+                    "warning: could not migrate legacy customization rows; \
+                     keeping tab_custom_field/tab_property_setter: {error}"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Add (or replace) a custom field.
@@ -393,40 +666,7 @@ impl CustomizationStore {
         field.fieldtype = canonical.to_string();
         let doctype = field.doctype.clone();
         if let Some(db) = &self.db {
-            let label = Value::from(field.label.clone());
-            let fieldtype = Value::from(field.fieldtype.as_str());
-            let options = Value::from(field.options.clone());
-            let insert_after = Value::from(field.insert_after.clone());
-            let reqd = Value::from(i64::from(field.reqd));
-            let default = Value::from(field.default.clone());
-            let hidden = Value::from(i64::from(field.hidden));
-            let read_only = Value::from(i64::from(field.read_only));
-            db.upsert(
-                UpsertBuilder::new(db.dialect(), CUSTOM_FIELD)
-                    .values(vec![
-                        ("doctype", Value::from(field.doctype.as_str())),
-                        ("fieldname", Value::from(field.fieldname.as_str())),
-                        ("label", label.clone()),
-                        ("fieldtype", fieldtype.clone()),
-                        ("options", options.clone()),
-                        ("insert_after", insert_after.clone()),
-                        ("reqd", reqd.clone()),
-                        ("default", default.clone()),
-                        ("hidden", hidden.clone()),
-                        ("read_only", read_only.clone()),
-                    ])
-                    .conflict_on(["doctype", "fieldname"])
-                    .on_update("label", UpsertSet::Value(label))
-                    .on_update("fieldtype", UpsertSet::Value(fieldtype))
-                    .on_update("options", UpsertSet::Value(options))
-                    .on_update("insert_after", UpsertSet::Value(insert_after))
-                    .on_update("reqd", UpsertSet::Value(reqd))
-                    .on_update("default", UpsertSet::Value(default))
-                    .on_update("hidden", UpsertSet::Value(hidden))
-                    .on_update("read_only", UpsertSet::Value(read_only))
-                    .build()?,
-            )
-            .await?;
+            upsert_custom_field_row(db, &field).await?;
         }
         let mut fields = self
             .custom_fields
@@ -499,37 +739,24 @@ impl CustomizationStore {
             )?;
         }
         // A property has one value: replace the previous row instead of
-        // appending. The table is append-only and `apply` honours the last
-        // insert, so every re-edit used to leave a dead row behind — visible in
-        // the exported fixture and in the advanced dialog, and deleted as a
-        // group by the undo endpoint.
-        self.delete_property_setter(
-            &setter.doctype,
-            setter.fieldname.as_deref(),
-            &setter.property,
-        )
-        .await?;
+        // appending. The table is keyed by `(doc_type, field_name, property)`
+        // logically, so every re-edit updates that row — keeping the document
+        // `name` the generic path may have minted — instead of leaving a dead
+        // row behind.
         if let Some(db) = &self.db {
-            // The `id` is assigned by the database. Computing `MAX(id) + 1` here
-            // would race two concurrent setters onto the same value.
-            db.execute(&Stmt::new(
-                format!(
-                    "INSERT INTO {} (doctype, fieldname, property, value) VALUES (?, ?, ?, ?)",
-                    q(db.dialect(), PROPERTY_SETTER)?
-                ),
-                vec![
-                    Value::from(setter.doctype.as_str()),
-                    Value::from(setter.fieldname.clone()),
-                    Value::from(setter.property.as_str()),
-                    Value::from(setter.value.as_str()),
-                ],
-            ))
-            .await?;
+            upsert_property_setter_row(db, &setter).await?;
         }
-        self.property_setters
+        let mut setters = self
+            .property_setters
             .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(setter);
+            .unwrap_or_else(|e| e.into_inner());
+        setters.retain(|s| {
+            !(s.doctype == setter.doctype
+                && s.fieldname == setter.fieldname
+                && s.property == setter.property)
+        });
+        setters.push(setter);
+        drop(setters);
         Self::invalidate_meta(&doctype);
         Ok(())
     }
@@ -538,8 +765,8 @@ impl CustomizationStore {
     /// nothing and succeeds, so undoing a customization twice is safe.
     ///
     /// Removing a *compiled* field's customization would restore the field to
-    /// its registry definition, not delete the field: only rows in
-    /// `tab_custom_field` are removed.
+    /// its registry definition, not delete the field: only `Custom Field` rows
+    /// are removed.
     ///
     /// # Errors
     ///
@@ -548,7 +775,7 @@ impl CustomizationStore {
         if let Some(db) = &self.db {
             db.execute(&Stmt::new(
                 format!(
-                    "DELETE FROM {} WHERE doctype = ? AND fieldname = ?",
+                    "DELETE FROM {} WHERE dt = ? AND fieldname = ?",
                     q(db.dialect(), CUSTOM_FIELD)?
                 ),
                 vec![Value::from(doctype), Value::from(fieldname)],
@@ -579,15 +806,17 @@ impl CustomizationStore {
         property: &str,
     ) -> Result<()> {
         if let Some(db) = &self.db {
-            // `fieldname IS NULL` rather than `= NULL`, which matches nothing in
-            // every dialect: a DocType-level setter has a NULL `fieldname`.
+            // `field_name IS NULL` rather than `= NULL`, which matches nothing in
+            // every dialect: a DocType-level setter has no `field_name`. The
+            // generic document path may also have written the empty string.
             let sql = match fieldname {
                 Some(_) => format!(
-                    "DELETE FROM {} WHERE doctype = ? AND fieldname = ? AND property = ?",
+                    "DELETE FROM {} WHERE doc_type = ? AND field_name = ? AND property = ?",
                     q(db.dialect(), PROPERTY_SETTER)?
                 ),
                 None => format!(
-                    "DELETE FROM {} WHERE doctype = ? AND fieldname IS NULL AND property = ?",
+                    "DELETE FROM {} WHERE doc_type = ? AND \
+                     (field_name IS NULL OR field_name = '') AND property = ?",
                     q(db.dialect(), PROPERTY_SETTER)?
                 ),
             };
@@ -615,13 +844,13 @@ impl CustomizationStore {
         Ok(())
     }
 
-    /// Custom fields for a `DocType`.
+    /// Custom fields for a `DocType`, read from its `Custom Field` documents.
     pub async fn custom_fields(&self, doctype: &str) -> Result<Vec<CustomField>> {
         if let Some(db) = &self.db {
             let rows = db
                 .fetch_all(&Stmt::new(
                     format!(
-                        "SELECT * FROM {} WHERE doctype = ? ORDER BY fieldname",
+                        "SELECT * FROM {} WHERE dt = ? ORDER BY fieldname",
                         q(db.dialect(), CUSTOM_FIELD)?
                     ),
                     vec![Value::from(doctype)],
@@ -640,13 +869,14 @@ impl CustomizationStore {
         }
     }
 
-    /// Property setters for a `DocType`.
+    /// Property setters for a `DocType`, read from its `Property Setter`
+    /// documents.
     pub async fn property_setters(&self, doctype: &str) -> Result<Vec<PropertySetter>> {
         if let Some(db) = &self.db {
             let rows = db
                 .fetch_all(&Stmt::new(
                     format!(
-                        "SELECT * FROM {} WHERE doctype = ? ORDER BY id",
+                        "SELECT * FROM {} WHERE doc_type = ? ORDER BY name",
                         q(db.dialect(), PROPERTY_SETTER)?
                     ),
                     vec![Value::from(doctype)],
@@ -655,8 +885,11 @@ impl CustomizationStore {
             Ok(rows
                 .iter()
                 .map(|row| PropertySetter {
-                    doctype: row.str("doctype").unwrap_or_default(),
-                    fieldname: row.opt_str("fieldname"),
+                    doctype: row.str("doc_type").unwrap_or_default(),
+                    // The generic document path may store the empty string for
+                    // a `DocType`-level setter; the merge treats it as "no
+                    // field", the same as `NULL`.
+                    fieldname: row.opt_str("field_name").filter(|name| !name.is_empty()),
                     property: row.str("property").unwrap_or_default(),
                     value: row.str("value").unwrap_or_default(),
                 })
@@ -793,7 +1026,7 @@ async fn normalize_setter_link_filters(
 
 fn row_to_custom_field(row: &Row) -> CustomField {
     CustomField {
-        doctype: row.str("doctype").unwrap_or_default(),
+        doctype: row.str("dt").unwrap_or_default(),
         fieldname: row.str("fieldname").unwrap_or_default(),
         label: row.opt_str("label"),
         fieldtype: row.str("fieldtype").unwrap_or_default(),

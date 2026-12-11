@@ -3,7 +3,7 @@
 //! These are the payloads of `GET/POST/DELETE /api/customization/{doctype}`:
 //! the Desk's "Customize Form" surface reads the current custom fields and
 //! property setters, adds or replaces one, and removes one — all persisted in
-//! `tab_custom_field` / `tab_property_setter` and applied to a `DocType`'s
+//! `tabCustomField` / `tabPropertySetter` and applied to a `DocType`'s
 //! effective metadata on the next request.
 //!
 //! They mirror `ferris_schema::customization::{CustomField, PropertySetter}`

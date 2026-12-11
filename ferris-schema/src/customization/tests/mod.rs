@@ -199,8 +199,14 @@ async fn test_persistence_roundtrip() {
     }
     let setters = store.property_setters("ToDo").await.unwrap();
     assert_eq!(setters.len(), 2);
-    assert_eq!(setters[0].property, "reqd");
-    assert_eq!(setters[1].property, "label");
+    assert!(
+        setters.iter().any(|setter| setter.property == "reqd"),
+        "{setters:?}"
+    );
+    assert!(
+        setters.iter().any(|setter| setter.property == "label"),
+        "{setters:?}"
+    );
 }
 
 /// A `link_filters` setter is validated at write time and lands on the field
