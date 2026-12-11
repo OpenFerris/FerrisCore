@@ -287,19 +287,14 @@ impl AuthnBackend for Backend {
             if code.is_empty() {
                 return Ok(None);
             }
-            match crate::totp::verify(secret, code, 6, 30, 1, totp_rs::Algorithm::SHA1) {
-                Ok(Some(step)) => {
-                    // Persisted, so the step is spent for every replica, not
-                    // just this process: the atomic conditional `UPDATE` is
-                    // what makes a code single-use cluster-wide.
-                    if !self.store.claim_totp_step(&record.user.id, step).await? {
-                        tracing::warn!(user.id = %record.user.id, "replayed TOTP code refused");
-                        return Ok(None);
-                    }
-                }
-                Ok(None) => return Ok(None),
+            match crate::MfaManager::default()
+                .verify_and_claim(&self.store, &record.user.id, secret, code)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => return Ok(None),
                 Err(error) => {
-                    tracing::warn!(%error, user.id = %record.user.id, "stored TOTP secret is unusable; refusing the login");
+                    tracing::warn!(%error, user.id = %record.user.id, "TOTP verification failed; refusing the login");
                     return Ok(None);
                 }
             }

@@ -407,9 +407,9 @@ async fn verify_mfa(
 /// Wait until the current TOTP step has at least two seconds left.
 ///
 /// The replay assertion compares two verifications of the same code, and the
-/// handler claims the **current** step: if the clock crossed a boundary between
-/// them, the second verify would legitimately claim the next step. Aligning to
-/// the start of a step keeps the test deterministic without freezing the clock.
+/// handler claims the **matched** step: aligning to the start of a step keeps
+/// both verifications on the same step, so the test does not depend on where the
+/// clock sits relative to the boundary.
 fn align_to_fresh_step(period: u64) {
     let period = period.max(1);
     while u64::try_from(chrono::Utc::now().timestamp().max(0)).unwrap_or(0) % period + 2 > period {
@@ -461,7 +461,7 @@ async fn a_used_totp_step_is_refused_on_the_next_challenge() {
     assert_eq!(status, StatusCode::OK, "{text}");
     let (status, _, text) = verify_mfa(&state, &challenges[1].0, &challenges[1].1, &code).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
-    assert!(text.contains("already used"), "{text}");
+    assert!(text.contains("invalid MFA code"), "{text}");
 }
 
 /// `logout` flushes the record and clears the cookie; the old cookie no longer

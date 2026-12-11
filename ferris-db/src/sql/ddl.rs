@@ -243,7 +243,7 @@ fn fit_index_name(name: &str) -> String {
     if name.chars().count() <= MAX_INDEX_NAME {
         return name.to_string();
     }
-    let hash = crate::exec::sha256_hex(name);
+    let hash = ferris_core::crypto::sha256_hex(name.as_bytes());
     let suffix = &hash[..8];
     // One character for the joining underscore.
     let keep = MAX_INDEX_NAME - suffix.len() - 1;

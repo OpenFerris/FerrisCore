@@ -24,6 +24,8 @@ dirs = { version = "5.0" }
 # not in the wasm32 hydrate graph (see `ferris-schema`'s `native` feature).
 ring = { workspace = true }
 base64 = { workspace = true }
+# SHA-256 for the workspace-wide `crypto` helpers.
+sha2 = { workspace = true }
 # Reads `apps/<app>/plugin.toml` and writes each instance's `config.toml`. The
 # crate is already in `Cargo.lock` (0.8.23, through `figment`'s `toml` feature),
 # so this is a direct edge to an already-compiled parser, not a new crate, TLS
