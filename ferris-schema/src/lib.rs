@@ -39,7 +39,7 @@ pub mod doctypes;
 #[cfg(feature = "native")]
 pub mod migration;
 #[cfg(feature = "native")]
-pub mod registry;
+mod registry;
 #[cfg(feature = "native")]
 pub mod report_filters;
 #[cfg(feature = "native")]
@@ -63,7 +63,7 @@ pub use migration::MigrationRunner;
 pub use registry::{
     DoctypeMeta, FieldMeta, IndexMeta, PermissionRule, SchemaRegistry, TAGS_FIELD,
     add_standard_fields, doc_actions, doc_links, dyn_meta, dyn_meta_json, effective_meta,
-    get_doctype, is_reserved_doctype_name, list_doctypes, list_doctypes_metas,
+    get_doctype, global_actions, is_reserved_doctype_name, list_doctypes, list_doctypes_metas,
     normalize_link_filters, permission_types, register_doctype, standard_fields, tags_field,
     try_register_app_doctype, unregister_doctype, validate_app_doctype, validate_link_filters,
 };

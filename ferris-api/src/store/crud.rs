@@ -18,7 +18,7 @@ use super::{effective_meta, ensure_readable, validate_doctype, validate_name};
 /// merge that no longer matches the rows (PERF-03).
 ///
 /// `DocType Action`, `DocType Link` and `Permission Type` are folded into
-/// `dyn_meta` by `ferris_schema::registry::dyn_meta`, whose cache is keyed by
+/// `dyn_meta` by `ferris_schema::dyn_meta`, whose cache is keyed by
 /// the same generation. Editing one of those rows here must drop that payload
 /// too, or the next request would serve the actions/links/permissions read
 /// before the write.

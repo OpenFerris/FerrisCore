@@ -93,7 +93,7 @@ impl DocumentEngine {
         let (tracked, submittable) = match ctx.meta {
             Some(meta) => (meta.tracks_changes(), meta.is_submittable),
             None => {
-                let meta = ferris_schema::registry::get_doctype(&ctx.doctype);
+                let meta = ferris_schema::get_doctype(&ctx.doctype);
                 (
                     meta.as_ref().map(|m| m.tracks_changes()).unwrap_or(true),
                     meta.as_ref().map(|m| m.is_submittable).unwrap_or(false),

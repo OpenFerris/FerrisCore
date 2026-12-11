@@ -17,7 +17,7 @@ use ferris_schema::rules::{RuleContext, evaluate_with as evaluate_rule_with, rul
 pub fn validate_field(
     field_name: &str,
     value: &Value,
-    field_meta: &ferris_schema::registry::FieldMeta,
+    field_meta: &ferris_schema::FieldMeta,
 ) -> Result<()> {
     // Required check. The Desk sends `""` for a cleared input, not `null`, so
     // testing only `is_null` let an empty required field through.

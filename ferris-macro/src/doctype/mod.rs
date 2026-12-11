@@ -458,7 +458,7 @@ pub fn expand(args: DoctypeArgs, input: syn::ItemStruct) -> syn::Result<TokenStr
                     #in_flags
                     ..ferris_schema::DoctypeMeta::default()
                 };
-                ferris_schema::registry::register_doctype(meta.clone());
+                ferris_schema::register_doctype(meta.clone());
                 meta
             })
         }

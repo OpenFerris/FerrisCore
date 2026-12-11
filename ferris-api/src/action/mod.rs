@@ -441,7 +441,7 @@ fn method_params(row: &DynDocAction, request: &Dispatch<'_>) -> Value {
 async fn resolve(pool: &Db, doctype: Option<&str>, action_name: &str) -> Result<DynDocAction> {
     let rows = match doctype {
         Some(doctype) => crate::doc_meta::doc_actions(pool, doctype).await?,
-        None => ferris_schema::registry::global_actions(pool).await?,
+        None => ferris_schema::global_actions(pool).await?,
     };
     rows.into_iter()
         .find(|row| row.name == action_name)
