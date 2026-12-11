@@ -11,7 +11,7 @@ use ferris_db::Db;
 use ferris_document::DocumentEngine;
 use ferris_schema::contract::{DashboardConfig, WidgetInstance};
 
-use crate::core_doctypes::DASHBOARD_LAYOUT;
+use crate::doctypes::DASHBOARD_LAYOUT;
 use crate::panel::panel_context;
 use crate::store::effective_meta;
 

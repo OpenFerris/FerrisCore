@@ -62,7 +62,7 @@ pub(super) fn with_engine<R>(f: impl FnOnce() -> R) -> R {
 ///
 /// `list_doctypes_metas` walks the process-wide registry, which has no
 /// deregister and which other tests in this binary write to concurrently — the
-/// `panel` and `store` tests call `register_core_doctypes` on every request path
+/// `panel` and `store` tests call `register_doctypes` on every request path
 /// they exercise. So an absolute count is meaningless here, and even a
 /// before/after delta over *every* DocType races with another thread's
 /// registration.

@@ -11,7 +11,7 @@ use ferris_document::DocumentEngine;
 
 use super::context::{caller_context, panel_context, settings_view};
 use crate::ApiState;
-use crate::core_doctypes::NOTIFICATION_SETTINGS;
+use crate::doctypes::NOTIFICATION_SETTINGS;
 use crate::store::{document_exists, effective_meta};
 
 /// `GET /api/notification-settings` — the signed-in user's settings, or the

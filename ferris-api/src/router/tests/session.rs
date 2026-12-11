@@ -149,7 +149,7 @@ async fn a_login_opens_a_session_that_authenticates_the_next_request() {
 /// does not repeat it.
 #[tokio::test]
 async fn the_welcome_is_a_one_shot_toast_and_not_a_notification() {
-    crate::core_doctypes::register_core_doctypes();
+    crate::doctypes::register_doctypes();
     let state = test_state().await;
     let email = "welcome@harness.local";
     seed_account(&state, email).await;

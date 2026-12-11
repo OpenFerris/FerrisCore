@@ -16,8 +16,8 @@
 //! §16.6). A link is not a declaration.
 //!
 //! This is the canonical module the host's `register_doctype_catalog()` calls
-//!. [`crate::core_doctypes`] is kept as a
-//! compatibility alias for the older `register_core_doctypes` naming; new code
+//! `register_doctypes` is the only registration entry point; the older
+//! `register_core_doctypes` naming is gone, and new code
 //! should use [`register_doctypes`] here.
 //!
 //! The declarations themselves are split by family — [`system`] for the hidden

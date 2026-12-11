@@ -8,7 +8,6 @@ pub mod app_metadata;
 pub mod auth_sessions;
 pub mod authz;
 pub mod collab;
-pub mod core_doctypes;
 pub mod custom_docperm;
 pub mod customization;
 pub mod dashboard_layout;
@@ -64,7 +63,6 @@ pub use collab::{
     add_assignment, add_attachment, add_share, list_assignments, list_attachments, list_shares,
     remove_assignment, remove_attachment, remove_share,
 };
-pub use core_doctypes::register_core_doctypes;
 pub use customization::{
     delete_custom_field, delete_property_setter, ensure_can_customize, export_customization,
     get_customization, put_custom_field, put_property_setter, read_customization,
@@ -72,6 +70,7 @@ pub use customization::{
 };
 pub use desired_state::{DesiredState, DesiredStateStore, PublishOutcome};
 pub use desk::{modules, search};
+pub use doctypes::register_doctypes;
 pub use engagement::{add_comment, engagement, list_comments, toggle_like};
 pub use graphql::{GraphQlError, GraphQlRequest, GraphQlResponse, execute_query};
 pub use invitation::{accept_invitation, create_invitation, delete_invitation, list_invitations};

@@ -20,7 +20,7 @@
 //! first call to its metadata accessor (`ferris-macro/src/doctype.rs:281`), so a
 //! boot-time install sees nothing but whatever has been registered eagerly. The
 //! core DocTypes are registered eagerly by
-//! [`register_core_doctypes`](crate::core_doctypes::register_core_doctypes),
+//! [`register_doctypes`](crate::doctypes::register_doctypes),
 //! and a WASM plugin's DocTypes arrive when `PluginStore::register_doctypes`
 //! runs. Callers therefore install *after* registration, and must call again
 //! after adding DocTypes — this function is a full rebuild, not an append, so

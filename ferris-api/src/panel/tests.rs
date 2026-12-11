@@ -11,7 +11,7 @@ use ferris_schema::contract::DeskIconPlacement;
 use super::context::{SERVICE_ID, panel_context, str_field, subject_context};
 use super::layout::{save_layout, stored_layout};
 use super::{notify_on_login, push_notification};
-use crate::core_doctypes::{DESK_LAYOUT, NOTIFICATION, NOTIFICATION_SETTINGS};
+use crate::doctypes::{DESK_LAYOUT, NOTIFICATION, NOTIFICATION_SETTINGS};
 
 async fn pool() -> Db {
     ferris_db::memory_db().await.unwrap()
@@ -25,7 +25,7 @@ async fn admin() -> ferris_auth::User {
 
 #[tokio::test]
 async fn push_notification_creates_a_notification_the_feed_can_find() {
-    crate::core_doctypes::register_core_doctypes();
+    crate::doctypes::register_doctypes();
     let pool = pool().await;
     let _ = admin().await;
     push_notification(&pool, "ada@example.com", "Hello", "Desc", "/desk")
@@ -54,7 +54,7 @@ async fn push_notification_creates_a_notification_the_feed_can_find() {
 
 #[tokio::test]
 async fn feed_is_scoped_to_the_recipient() {
-    crate::core_doctypes::register_core_doctypes();
+    crate::doctypes::register_doctypes();
     let pool = pool().await;
     let _ = admin().await;
     push_notification(&pool, "ada@example.com", "For Ada", "", "/desk")
@@ -82,7 +82,7 @@ async fn feed_is_scoped_to_the_recipient() {
 
 #[tokio::test]
 async fn settings_round_trip_and_default_to_enabled() {
-    crate::core_doctypes::register_core_doctypes();
+    crate::doctypes::register_doctypes();
     let pool = pool().await;
     let _ = admin().await;
 
@@ -112,7 +112,7 @@ async fn settings_round_trip_and_default_to_enabled() {
 /// was stored, or the desk silently reshuffles itself on every reload.
 #[tokio::test]
 async fn a_saved_arrangement_comes_back_on_the_next_load() {
-    crate::core_doctypes::register_core_doctypes();
+    crate::doctypes::register_doctypes();
     let pool = pool().await;
     let _ = admin().await;
     ferris_core::workspaces::register_app_workspaces(
@@ -180,7 +180,7 @@ async fn a_saved_arrangement_comes_back_on_the_next_load() {
 /// other's icons.
 #[tokio::test]
 async fn one_users_desk_is_not_anothers() {
-    crate::core_doctypes::register_core_doctypes();
+    crate::doctypes::register_doctypes();
     let pool = pool().await;
     let _ = admin().await;
     ferris_core::workspaces::register_app_workspaces(
@@ -218,7 +218,7 @@ async fn one_users_desk_is_not_anothers() {
 /// apps' seed is a working desk, and it is what the user gets back.
 #[tokio::test]
 async fn an_unreadable_layout_falls_back_to_the_seed() {
-    crate::core_doctypes::register_core_doctypes();
+    crate::doctypes::register_doctypes();
     let pool = pool().await;
     let _ = admin().await;
 

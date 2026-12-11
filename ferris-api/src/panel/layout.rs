@@ -14,7 +14,7 @@ use ferris_schema::contract::{DeskIconPlacement, DeskLayout};
 
 use super::context::{panel_context, subject_context};
 use crate::ApiState;
-use crate::core_doctypes::DESK_LAYOUT;
+use crate::doctypes::DESK_LAYOUT;
 use crate::router::RequestLocale;
 use crate::store::{document_exists, effective_meta};
 
