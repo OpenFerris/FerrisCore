@@ -49,6 +49,7 @@ pub use sharing::{DocShare, ShareAuthorizer, ShareManager, SharePermission};
 pub use validation::{is_valid_email, is_valid_phone, is_valid_url, validate_field};
 pub use versioning::{
     ChangeType, DocumentVersion, RetentionAnchor, VersionManager, purge_expired_versions,
+    row_to_version,
 };
 pub use workflow::{
     StateStyle, TransitionOutcome, Workflow, WorkflowCondition, WorkflowEngine, WorkflowEvent,

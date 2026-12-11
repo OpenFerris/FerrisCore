@@ -170,7 +170,7 @@ async fn load_versions_page(
             ],
         ))
         .await?;
-    Ok(rows.iter().map(row_to_version).collect())
+    Ok(rows.iter().map(ferris_document::row_to_version).collect())
 }
 
 /// The one requested version row, without loading the rest of the history.
@@ -194,7 +194,7 @@ async fn load_version(
             ],
         ))
         .await?;
-    Ok(row.as_ref().map(row_to_version))
+    Ok(row.as_ref().map(ferris_document::row_to_version))
 }
 
 /// The version immediately older than `version`, for the first diff on a page.
@@ -219,7 +219,7 @@ async fn version_before(
             ],
         ))
         .await?;
-    Ok(row.as_ref().map(row_to_version))
+    Ok(row.as_ref().map(ferris_document::row_to_version))
 }
 
 /// The greatest stored version number, or `None` for a document with no history.
@@ -237,34 +237,6 @@ async fn latest_version(pool: &Db, doctype: &str, name: &str) -> Result<Option<u
     Ok(row
         .and_then(|row| row.opt_i64("version"))
         .and_then(|version| u32::try_from(version).ok()))
-}
-
-/// Decode one `tab_version` row.
-///
-/// Mirrors `ferris_document`'s private decoder so this module can page the
-/// table without a second `get_versions` that loads every row first. The two
-/// must agree on the tolerant defaults (`u32::MAX` saturation, a missing hash
-/// meaning "written before the chain existed").
-fn row_to_version(row: &Row) -> DocumentVersion {
-    DocumentVersion {
-        version: u32::try_from(row.opt_i64("version").unwrap_or(0)).unwrap_or(u32::MAX),
-        doctype: row.opt_str("doctype").unwrap_or_default(),
-        docname: row.opt_str("docname").unwrap_or_default(),
-        data: row.json_object("data").unwrap_or_default(),
-        changed_by: row.opt_str("changed_by").unwrap_or_default(),
-        changed_at: row
-            .opt_str("changed_at")
-            .and_then(|text| DateTime::parse_from_rfc3339(&text).ok())
-            .map(|value| value.with_timezone(&Utc))
-            .unwrap_or_else(Utc::now),
-        change_type: row
-            .opt_str("change_type")
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or(ChangeType::Update),
-        comment: row.opt_str("comment"),
-        hash: row.opt_str("hash").unwrap_or_default(),
-        prev_hash: row.opt_str("prev_hash").unwrap_or_default(),
-    }
 }
 
 /// `GET /api/resource/{doctype}/{name}/versions` — one document's write log,
