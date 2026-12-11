@@ -25,7 +25,7 @@ use std::collections::HashMap;
 /// The variant is the backend that produced it; keeping it concrete is what
 /// lets a native `BOOLEAN`, `SMALLINT` or later `DATE`/`DECIMAL` decode instead
 /// of being erased by `sqlx::Any`.
-pub enum DbRow {
+pub(crate) enum DbRow {
     Sqlite(SqliteRow),
     Postgres(PgRow),
     MySql(MySqlRow),

@@ -259,7 +259,7 @@ impl Db {
     ///
     /// Prefer the methods on this type: reaching past it is how SQL escaped
     /// the abstraction in the first place.
-    pub fn pool(&self) -> &DbPool {
+    pub(crate) fn pool(&self) -> &DbPool {
         &self.pool
     }
 
