@@ -31,6 +31,7 @@ pub mod permissions;
 pub mod plugins;
 pub mod ports;
 mod registry;
+pub mod retry;
 pub mod secret;
 pub mod site;
 pub mod tenant;
