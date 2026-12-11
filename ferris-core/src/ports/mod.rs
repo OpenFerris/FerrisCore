@@ -13,6 +13,7 @@
 
 mod egress;
 mod handles;
+mod jobs;
 mod mailer;
 mod notify;
 mod queue;
@@ -20,6 +21,7 @@ mod runtime;
 
 pub use egress::EgressPolicy;
 pub use handles::ServiceHandles;
+pub use jobs::{JobContext, JobHandler, JobPriority};
 pub use mailer::{EmailMessage, MailerPort};
 pub use notify::{NoopNotifier, Notifier};
 pub use queue::{JobRequest, QueuePort};

@@ -52,6 +52,23 @@ pub trait JobRuntime: Send + Sync {
     ///
     /// The host's classification when the counters cannot be read.
     fn snapshot<'a>(&'a self, queue: &'a str) -> BoxResultFuture<'a, QueueSnapshot>;
+
+    /// The queue a request without an explicit one lands on.
+    fn default_queue(&self) -> &str;
+
+    /// Delete the terminal (`success`/`failed`/`dead`) jobs finished before
+    /// `before`, returning how many rows were removed.
+    ///
+    /// Retention is a platform duty the cron crate already schedules; the port
+    /// exposes it so that crate does not have to know the job store.
+    ///
+    /// # Errors
+    ///
+    /// The host's classification when the store cannot be pruned.
+    fn purge_terminal<'a>(
+        &'a self,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> BoxResultFuture<'a, usize>;
 }
 
 /// Trigger and inspect the cron runtime.

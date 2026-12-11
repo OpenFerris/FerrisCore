@@ -14,6 +14,10 @@ workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+# `ports::JobHandler::handle` is boxed by this macro so the trait stays object
+# safe for `Arc<dyn JobHandler<..>>` (the same dependency every impl already
+# uses), instead of a native `async fn` that no trait object could hold.
+async-trait = { workspace = true }
 rust_decimal = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true }

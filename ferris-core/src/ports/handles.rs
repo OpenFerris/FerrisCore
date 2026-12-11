@@ -3,9 +3,7 @@
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use super::{
-    Clock, EgressPolicy, JobRuntime, MailerPort, Notifier, QueuePort, SchedulerRuntime,
-};
+use super::{Clock, EgressPolicy, JobRuntime, MailerPort, Notifier, QueuePort, SchedulerRuntime};
 
 /// Services a module may consume without knowing which crate implements them.
 ///
@@ -60,7 +58,13 @@ impl ServiceHandles {
         scheduler,
         dyn SchedulerRuntime
     );
-    slot!(install_notifier, notifier, has_notifier, notifier, dyn Notifier);
+    slot!(
+        install_notifier,
+        notifier,
+        has_notifier,
+        notifier,
+        dyn Notifier
+    );
     slot!(install_egress, egress, has_egress, egress, dyn EgressPolicy);
     slot!(install_clock, clock, has_clock, clock, dyn Clock);
 }
