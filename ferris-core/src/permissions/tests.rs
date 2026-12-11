@@ -619,3 +619,52 @@ fn resource_display_is_type_name_and_optional_owner() {
         "doctype:ToDo:alice"
     );
 }
+
+/// `check_permission` is `check_decision == Allow`: the two cannot disagree,
+/// and the tri-state keeps `NotApplicable` distinct from an explicit `Deny` so
+/// the share path can grant over "no opinion" but never over a revocation.
+#[test]
+fn the_tri_state_agrees_with_the_boolean() {
+    let alice = user_with_roles(&[]);
+    let owned = Resource::new("ToDo", "TODO-1").with_owner(alice.id.clone());
+
+    // The owner shortcut: a row-level action is `Allow`, an elevated one is
+    // "nothing said", never a denial.
+    assert_eq!(
+        check_decision(Some(&alice), &owned, Permission::Read, false),
+        Decision::Allow
+    );
+    assert_eq!(
+        check_decision(Some(&alice), &owned, Permission::Delete, false),
+        Decision::NotApplicable
+    );
+    assert!(check_permission(&alice, &owned, Permission::Read));
+    assert!(!check_permission(&alice, &owned, Permission::Delete));
+
+    // No caller and no anonymous bypass is a denial, not an absence.
+    assert_eq!(
+        check_decision(None, &owned, Permission::Read, false),
+        Decision::Deny
+    );
+    assert_eq!(
+        check_decision(None, &owned, Permission::Read, true),
+        Decision::Allow
+    );
+
+    // The invariant, over every action: the boolean is exactly `Allow`.
+    for action in [
+        Permission::Read,
+        Permission::Write,
+        Permission::Create,
+        Permission::Delete,
+        Permission::Submit,
+        Permission::Export,
+        Permission::Report,
+    ] {
+        assert_eq!(
+            check_permission(&alice, &owned, action),
+            check_decision(Some(&alice), &owned, action, false) == Decision::Allow,
+            "{action:?}"
+        );
+    }
+}

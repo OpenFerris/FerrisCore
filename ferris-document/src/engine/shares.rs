@@ -21,11 +21,9 @@
 
 use ferris_core::Result;
 use ferris_core::Value;
-use ferris_core::permissions::{
-    Decision, OWNER_CONDITION, Permission, caller_principals, global_engine_ref,
-};
+use ferris_core::permissions::Permission;
 use ferris_db::Stmt;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 
 use super::support::WriteSink;
@@ -352,47 +350,21 @@ fn role_decision(
     trusted_owner: Option<&str>,
     action: Permission,
 ) -> RoleDecision {
-    let Some(user) = ctx.user.as_ref() else {
-        // The anonymous default-deny is not an operator revocation, but a share
-        // is granted *to* someone, so it cannot rescue it either.
-        return if ctx.allow_anonymous {
-            RoleDecision::Allow
-        } else {
-            RoleDecision::Deny
-        };
-    };
-    if ferris_core::permissions::is_superuser(user) {
-        return RoleDecision::Allow;
-    }
+    // The decision itself — superuser, the `User Permission` narrowing, the
+    // statement evaluation and the owner shortcut — belongs to `ferris-core`.
+    // This function only maps its tri-state onto the one the share path needs;
+    // it must not re-derive the shortcut or take its own engine lock.
     let resource = ferris_core::permissions::Resource::new(&ctx.doctype, name)
         .with_owner(trusted_owner.unwrap_or(""));
-    let is_owner = matches!(
-        &resource.owner,
-        Some(owner) if !owner.is_empty() && *owner == user.id
-    );
-    let context = HashMap::from([(OWNER_CONDITION.to_string(), Value::Bool(is_owner))]);
-    let decision = {
-        let engine = global_engine_ref()
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        engine.check_principals(&caller_principals(user), action, &resource, &context)
-    };
-    match decision {
-        Decision::Allow => RoleDecision::Allow,
-        Decision::Deny => RoleDecision::Deny,
-        Decision::NotApplicable => {
-            // The owner shortcut, exactly as in `ferris_core::permissions`: the
-            // document's owner may read/write/amend it and gains nothing else.
-            if matches!(
-                action,
-                Permission::Read | Permission::Write | Permission::Amend
-            ) && is_owner
-            {
-                RoleDecision::Allow
-            } else {
-                RoleDecision::NoOpinion
-            }
-        }
+    match ferris_core::permissions::check_decision(
+        ctx.user.as_ref(),
+        &resource,
+        action,
+        ctx.allow_anonymous,
+    ) {
+        ferris_core::permissions::Decision::Allow => RoleDecision::Allow,
+        ferris_core::permissions::Decision::Deny => RoleDecision::Deny,
+        ferris_core::permissions::Decision::NotApplicable => RoleDecision::NoOpinion,
     }
 }
 
@@ -400,7 +372,8 @@ fn role_decision(
 mod tests {
     use super::*;
     use ferris_core::permissions::{
-        PermissionEngine, Policy, PolicyStatement, Principal, Resource, set_global_engine,
+        PermissionEngine, Policy, PolicyStatement, Principal, Resource, global_engine_ref,
+        set_global_engine,
     };
     use ferris_core::{Result as CoreResult, Value};
 
