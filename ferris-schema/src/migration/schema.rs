@@ -5,6 +5,8 @@
 //! from here, so the two can never disagree about what a DocType table is.
 
 use ferris_core::Result;
+
+use crate::registry::DoctypeMeta;
 use ferris_db::sql::{Column, Ident};
 
 /// The physical table backing a DocType.
@@ -99,12 +101,30 @@ pub fn document_indexes() -> Vec<(&'static str, &'static [&'static str], bool)> 
     ]
 }
 
-/// Whether `field` is backed by a real column of a `tab<DocType>` table *and*
-/// holds one document field, so a declared index may name it as a column.
+/// Whether `field` is one document field of `meta` stored in a real column.
 ///
-/// Derived from [`document_columns`] so the system half has one definition.
-pub fn is_indexable_column(field: &str) -> bool {
-    document_columns().iter().any(|c| c.name == field)
+/// A declared field has a column unless it is virtual or its type is not stored
+/// in the row (a layout break, a child table). This is the declared half of the
+/// column question; [`document_columns`] answers the system half.
+pub fn is_declared_column(meta: &DoctypeMeta, field: &str) -> bool {
+    meta.fields.iter().any(|declared| {
+        declared.fieldname == field
+            && !declared.r#virtual
+            && !crate::fieldtype::NON_STORED_FIELDTYPES.contains(&declared.fieldtype.trim())
+    })
+}
+
+/// Whether `field` is backed by a real column of `meta`'s `tab<DocType>` table,
+/// so a declared index may name it as a column.
+///
+/// The system columns come from [`document_columns`] and the declared ones from
+/// [`is_declared_column`], so a table created by the lazy engine and one created
+/// by a migration agree on which names exist. Before this took `meta`, a declared
+/// column (`device_id`, say) was classified `Unsupported` and its index was
+/// silently never created.
+#[must_use]
+pub fn is_indexable_column(meta: &DoctypeMeta, field: &str) -> bool {
+    document_columns().iter().any(|c| c.name == field) || is_declared_column(meta, field)
 }
 
 /// How a [`crate::registry::IndexMeta`] entry materializes.
@@ -130,11 +150,14 @@ pub enum DeclaredIndex<'a> {
 }
 
 /// Classify one declared index. See [`DeclaredIndex`].
-pub fn classify_index(index: &crate::registry::IndexMeta) -> DeclaredIndex<'_> {
+pub fn classify_index<'a>(
+    index: &'a crate::registry::IndexMeta,
+    meta: &DoctypeMeta,
+) -> DeclaredIndex<'a> {
     if index.fields.is_empty() {
         return DeclaredIndex::Unsupported;
     }
-    if index.fields.iter().all(|f| is_indexable_column(f)) {
+    if index.fields.iter().all(|f| is_indexable_column(meta, f)) {
         return DeclaredIndex::Columns;
     }
     DeclaredIndex::Unsupported
