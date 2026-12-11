@@ -3,7 +3,9 @@
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use super::{Clock, EgressPolicy, JobRuntime, MailerPort, Notifier, QueuePort, SchedulerRuntime};
+use super::{
+    Clock, EgressPolicy, JobRegistry, JobRuntime, MailerPort, Notifier, QueuePort, SchedulerRuntime,
+};
 
 /// Services a module may consume without knowing which crate implements them.
 ///
@@ -18,6 +20,7 @@ pub struct ServiceHandles {
     notifier: Arc<OnceLock<Arc<dyn Notifier>>>,
     egress: Arc<OnceLock<Arc<dyn EgressPolicy>>>,
     clock: Arc<OnceLock<Arc<dyn Clock>>>,
+    registry: Arc<OnceLock<Arc<dyn JobRegistry>>>,
 }
 
 macro_rules! slot {
@@ -67,6 +70,13 @@ impl ServiceHandles {
     );
     slot!(install_egress, egress, has_egress, egress, dyn EgressPolicy);
     slot!(install_clock, clock, has_clock, clock, dyn Clock);
+    slot!(
+        install_job_registry,
+        job_registry,
+        has_job_registry,
+        registry,
+        dyn JobRegistry
+    );
 }
 
 impl fmt::Debug for ServiceHandles {
@@ -79,6 +89,7 @@ impl fmt::Debug for ServiceHandles {
             .field("notifier", &self.has_notifier())
             .field("egress", &self.has_egress())
             .field("clock", &self.has_clock())
+            .field("job_registry", &self.has_job_registry())
             .finish()
     }
 }

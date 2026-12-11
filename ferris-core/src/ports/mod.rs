@@ -21,7 +21,7 @@ mod runtime;
 
 pub use egress::EgressPolicy;
 pub use handles::ServiceHandles;
-pub use jobs::{JobContext, JobHandler, JobPriority};
+pub use jobs::{JobContext, JobHandler, JobPriority, JobRegistry, ValueHandler};
 pub use mailer::{EmailMessage, MailerPort};
 pub use notify::{NoopNotifier, Notifier};
 pub use queue::{JobRequest, QueuePort};

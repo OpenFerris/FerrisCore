@@ -143,3 +143,25 @@ mod tests {
         assert!(ctx.metadata.is_empty());
     }
 }
+
+/// A handler whose payload and output are the neutral [`Value`].
+///
+/// Every dispatcher in the host normalises to this shape, so one registry can
+/// hold the handlers of every vertical without a generic parameter.
+pub type ValueHandler =
+    std::sync::Arc<dyn JobHandler<Payload = Value, Output = Value> + Send + Sync>;
+
+/// Where a vertical registers the job types it owns.
+///
+/// The composition root installs one registry in `ServiceHandles`, boots the
+/// modules and only then starts the worker, so a module never has to know the
+/// concrete dispatcher (or the crate that defines it).
+pub trait JobRegistry: Send + Sync {
+    /// Register `handler` under [`JobHandler::job_name`]. A later registration
+    /// of the same name replaces the earlier one.
+    fn register(&self, handler: ValueHandler);
+
+    /// Install the handler tried when no exact name matches. There is one per
+    /// process; the composition root is its only writer.
+    fn set_fallback(&self, handler: ValueHandler);
+}
