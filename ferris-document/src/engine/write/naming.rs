@@ -115,6 +115,51 @@ pub(crate) async fn mint_name(
     }
 }
 
+/// Reject an update that would split a `Field`-named document's identifier.
+///
+/// `name` is minted from `naming_field` **once**, at insert. While the stored
+/// `name` still equals the stored field value the two are the same identifier,
+/// so changing the field would leave the document with two identities: the key
+/// in the URL/Links and the value in the field. A rename is the supported way
+/// to move it (and [`DocumentEngine::rename`] keeps the field in step).
+///
+/// A legacy row whose `name` is not the field value (for example a UUID minted
+/// before the DocType declared `Field`) is left alone: there the field is
+/// ordinary data, not the current key, and changing it is allowed.
+///
+/// With any other naming type this is a no-op.
+pub(crate) fn ensure_naming_field_stable(
+    ctx: &EngineContext<'_>,
+    name: &str,
+    stored: &HashMap<String, Value>,
+    document: &Value,
+) -> Result<()> {
+    if ctx.naming_type != NamingType::Field {
+        return Ok(());
+    }
+    let Some(field) = ctx.naming_field.as_deref() else {
+        return Ok(());
+    };
+    let previous = stored
+        .get(field)
+        .map(crate::naming::text)
+        .unwrap_or_default();
+    if previous.is_empty() || previous != name {
+        return Ok(());
+    }
+    let current = document
+        .get(field)
+        .map(crate::naming::text)
+        .unwrap_or_default();
+    if current != previous {
+        return Err(Error::Validation(ValidationError::Invalid(format!(
+            "`{field}` is the identifier of `{}` (`{name}`); rename the document instead of editing it",
+            ctx.doctype
+        ))));
+    }
+    Ok(())
+}
+
 /// The pattern of an Expression naming method.
 ///
 /// An Expression is declared either on the DocType (`naming_series`) or, like

@@ -236,7 +236,7 @@ async fn a_custom_link_field_blocks_deletion_and_its_rows_are_cleared_with_the_t
     assert_eq!(
         scalar(
             &pool,
-            "SELECT COUNT(*) FROM tab_custom_field WHERE doctype = ?",
+            "SELECT COUNT(*) FROM tabCustomField WHERE dt = ?",
             "DeleteCustomTarget",
         )
         .await,
@@ -249,7 +249,7 @@ async fn a_custom_link_field_blocks_deletion_and_its_rows_are_cleared_with_the_t
     assert_eq!(
         scalar(
             &pool,
-            "SELECT COUNT(*) FROM tab_custom_field WHERE doctype = ?",
+            "SELECT COUNT(*) FROM tabCustomField WHERE dt = ?",
             "DeleteCustomTarget",
         )
         .await,

@@ -904,6 +904,7 @@ dependencies = [
 name = "ferris-core"
 version = "0.4.5"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "chrono",
  "dirs",
@@ -912,6 +913,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "toml 0.8.23",
@@ -976,6 +978,7 @@ dependencies = [
 name = "ferris-web-shared"
 version = "0.4.5"
 dependencies = [
+ "ferris-core",
  "ferris-schema",
  "serde",
  "serde_json",

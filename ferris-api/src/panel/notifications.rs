@@ -19,7 +19,7 @@ use super::context::{
     FEED_LIMIT, caller_context, panel_context, str_field, subject_context, to_notif,
 };
 use crate::ApiState;
-use crate::core_doctypes::{NOTIFICATION, NOTIFICATION_SETTINGS};
+use crate::doctypes::{NOTIFICATION, NOTIFICATION_SETTINGS};
 use crate::store::effective_meta;
 
 /// Whether the user wants the login notification. A missing settings document
@@ -270,7 +270,7 @@ mod tests {
     /// and the handler never passes a foreign id.
     #[tokio::test]
     async fn mark_all_read_updates_only_the_recipients_unread_rows() {
-        crate::core_doctypes::register_core_doctypes();
+        crate::doctypes::register_doctypes();
         let pool = ferris_db::memory_db().await.unwrap();
         for (recipient, title) in [
             ("ada@example.com", "one"),

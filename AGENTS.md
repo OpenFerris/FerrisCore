@@ -18,7 +18,7 @@ with the host toolchain.
 | Image | `ferris-dev`, built from `Dockerfile` |
 | Orchestration | `compose.yaml` (service `ferris`, PostgreSQL, Redis) |
 | Workspace | bind-mounted at `/workspace` |
-| Toolchain | `rust-toolchain.toml` pins **1.98.1** |
+| Toolchain | `rust-toolchain.toml` pins **1.100.0** |
 | Targets | `wasm32-unknown-unknown`, `wasm32-wasip2` |
 | Also inside | Node 24, `wasm-bindgen-cli` 0.2.128, `cargo-leptos`, `wasm-tools` |
 | User | non-root `ferris`; `USER_ID`/`GROUP_ID` are build args (default 1000) |
@@ -52,7 +52,7 @@ docker run --rm -it -v "$PWD:/workspace" -w /workspace ferris-dev cargo check
 docker compose run --rm ferris sh -lc 'rustc -V && cargo -V && rustup target list --installed'
 ```
 
-Must print `1.98.1` for both `rustc` and `cargo` and both WASM targets.
+Must print `1.100.0` for both `rustc` and `cargo` and both WASM targets.
 
 ### Build cache: one target dir, incremental always on
 
@@ -120,7 +120,7 @@ vertical, no host wasm, no server, no CLI and no Desk application**.
 | `ferris-web-shared` | Wire contract + metadata helpers for the browser. **No Leptos, no `web-sys`.** |
 | `ferris-web-ui` | ~90 UI components (`components/ui`), hooks (`components/hooks`), style helpers. **No routing, no fetching, no engine bridge.** |
 
-Workspace: `resolver = "2"`, edition 2024, version **0.3.0**, Rust **1.98.1**,
+Workspace: `resolver = "2"`, edition 2024, version **0.4.5**, Rust **1.100.0**,
 MIT. All 9 members are `default-members`, so a plain `cargo check` compiles the
 whole base.
 
@@ -144,6 +144,17 @@ One taxonomy in `ferris-core/src/error.rs`. Domain errors are `thiserror`.
 `anyhow` stays at the binary/orchestration layer (it does not belong in this
 repository). Classify each external failure exactly once at the boundary;
 `ferris-db/src/error.rs::classify` is the model.
+
+### The public app contract has a skill
+
+The metadata and engine semantics in this workspace — `FIELDTYPES`,
+`DoctypeMeta`/`FieldMeta`, naming, permissions, validation and the document/data
+operations — are what Ferris apps program against. They are documented under
+`../FerrisDocs/src/content/docs/` and summarised for agents in
+`../FerrisDocs/skills/ferris-apps/`. A change to any of those semantics updates
+the matching page **and** the skill in the same change. The skill is never
+allowed to drift from this code: if it does, the code wins and the skill is
+corrected.
 
 ### File size and modular layout
 
@@ -218,6 +229,7 @@ Run everything inside the dev container.
 | Typecheck | `cargo check --workspace --all-targets` | always |
 | Tests | `cargo test --workspace -j 2` | always |
 | Crate lint | `cargo clippy -p <crate> --all-targets -- -D warnings` | when touching one crate |
+| App skill | reread `../FerrisDocs/skills/ferris-apps/` against the changed semantics | when metadata, naming, permissions, validation or data semantics change |
 | Diff review | `git diff` | always — reread your own diff |
 
 Notes:
@@ -326,13 +338,14 @@ container and their result, and anything left unverified or knowingly skipped.
 | `../FerrisFramework/AGENTS.md` | Contract for Desk, verticals, wasm host, server and CLI. |
 | `../FerrisFramework/VERSIONING.md` | One-version policy and release checklist. |
 | `../FerrisDocs/` | Public documentation site (Astro + Starlight, Spanish prose). |
+| `../FerrisDocs/skills/ferris-apps/` | Agent skill for building Ferris apps; it mirrors the metadata, naming, permissions and data semantics of this workspace. |
 
 ---
 
 ## 9. One-page checklist
 
 - [ ] Everything ran inside the dev container (or was read-only on the host).
-- [ ] Sanity check printed `1.98.1`.
+- [ ] Sanity check printed `1.100.0`.
 - [ ] `cargo fmt --all -- --check` clean.
 - [ ] `cargo clippy --workspace --all-targets` adds no new warnings.
 - [ ] `cargo check --workspace --all-targets` passes.
@@ -345,6 +358,9 @@ container and their result, and anything left unverified or knowingly skipped.
       split).
 - [ ] If the API manifest or a vertical seam changed, the Framework PR exists
       and its CI checks out this branch.
+- [ ] If the metadata, naming, permissions, validation or data semantics
+      changed, `../FerrisDocs/skills/ferris-apps/` was updated in the same
+      change.
 - [ ] `git diff` reread; no `cargo clean`, no host artifacts, no `target/` noise.
 - [ ] If context was compacted: the summary keeps the task, the no-re-exploration
 - [ ] No legacy shim, alias or "keep the old name" field: what the change

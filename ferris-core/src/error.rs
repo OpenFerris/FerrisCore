@@ -456,6 +456,8 @@ pub enum WorkflowError {
     ApprovalRequired,
     #[error("workflow already exists: {0}")]
     AlreadyExists(String),
+    #[error("invalid workflow definition: {0}")]
+    InvalidDefinition(String),
 }
 
 /// Failures of *encoding/decoding* our own data.

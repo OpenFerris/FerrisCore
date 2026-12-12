@@ -344,11 +344,14 @@ fn version_hash_parts(
     changed_at: DateTime<Utc>,
     change_type: ChangeType,
 ) -> String {
-    ferris_db::exec::sha256_hex(&format!(
-        "{prev_hash}{doctype}{docname}{version}{data_json}{changed_by}{}{}",
-        changed_at.to_rfc3339(),
-        change_type_json(change_type),
-    ))
+    ferris_core::crypto::sha256_hex(
+        format!(
+            "{prev_hash}{doctype}{docname}{version}{data_json}{changed_by}{}{}",
+            changed_at.to_rfc3339(),
+            change_type_json(change_type),
+        )
+        .as_bytes(),
+    )
 }
 
 #[cfg(test)]

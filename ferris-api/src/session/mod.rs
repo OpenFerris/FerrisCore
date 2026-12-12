@@ -92,10 +92,7 @@ use ferris_auth::login::{
 };
 use ferris_auth::middleware::account_lockout;
 use ferris_auth::user_store::LoginRecord;
-use ferris_auth::{
-    DbSessionStore, MfaConfig, MfaManager, RateLimiter, StoredUser, TotpAlgorithm, TotpConfig,
-    UserStore,
-};
+use ferris_auth::{DbSessionStore, MfaConfig, MfaManager, RateLimiter, StoredUser, UserStore};
 use ferris_core::Error;
 use ferris_db::Db;
 
@@ -261,10 +258,6 @@ pub struct MfaVerifyRequest {
 
 /// How long a `mfa_required` challenge stays valid.
 const MFA_GRACE_SECONDS: i64 = 5 * 60;
-
-/// The TOTP verification window, in time steps either side of now. Mirrors the
-/// `window` handed to [`MfaManager::verify_totp`].
-const TOTP_WINDOW: i64 = 1;
 
 /// Whether the opt-in policy refuses `user` for an unverified email.
 ///
@@ -614,40 +607,20 @@ pub async fn verify_mfa(
         Err(e) => return internal(e),
     };
     let user = &record.user;
-    // TOTP first, then a single-use backup code (hashed at rest).
+    // TOTP first, then a single-use backup code (hashed at rest). The manager
+    // owns both halves of the second factor: verify the code and spend its
+    // step against the persisted single-use guard (AUTH-04).
     let totp_ok = match record.mfa_secret.as_deref() {
-        Some(secret) => {
-            let totp = TotpConfig {
-                secret: secret.to_string(),
-                digits: h.mfa.totp_digits(),
-                period: h.mfa.totp_period(),
-                algorithm: TotpAlgorithm::Sha1,
-            };
-            match h.mfa.verify_totp(&totp, &req.code, TOTP_WINDOW) {
-                Ok(ok) => ok,
-                Err(e) => return internal(e),
-            }
-        }
+        Some(secret) => match h
+            .mfa
+            .verify_and_claim(&h.user_store, &user.id, secret, &req.code)
+            .await
+        {
+            Ok(ok) => ok,
+            Err(e) => return internal(e),
+        },
         None => false,
     };
-    if totp_ok {
-        // A code stays valid for a whole step (and one step either side), so a
-        // code observed once could be replayed until the clock leaves the
-        // window. `claim_totp_step` is an atomic conditional `UPDATE` on the
-        // account row: the second use is refused here *and* on every other
-        // process or replica (AUTH-04), with nothing kept in memory.
-        let step =
-            u64::try_from(Utc::now().timestamp().max(0)).unwrap_or(0) / h.mfa.totp_period().max(1);
-        match h.user_store.claim_totp_step(&user.id, step).await {
-            Ok(true) => {}
-            Ok(false) => {
-                refuse_login(&h, Some(&user.id), ip.as_deref()).await;
-                record_failure(&h, &keys);
-                return unauthorized("MFA code already used");
-            }
-            Err(e) => return internal(e),
-        }
-    }
     let ok = totp_ok
         || match h
             .user_store

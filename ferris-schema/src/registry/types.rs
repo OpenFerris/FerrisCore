@@ -292,7 +292,7 @@ impl DoctypeMeta {
         let mut out = Vec::new();
         for index in &self.indexes {
             if let crate::migration::DeclaredIndex::JsonField(field) =
-                crate::migration::classify_index(index)
+                crate::migration::classify_index(index, self)
             {
                 if seen.insert(field.to_string()) {
                     out.push(field.to_string());

@@ -118,7 +118,13 @@ pub(crate) async fn ensure_version_schema(db: &Db) -> Result<()> {
     Ok(())
 }
 
-fn row_to_version(row: &Row) -> DocumentVersion {
+/// Decode one `tab_version` row.
+///
+/// This is the crate's storage contract: a caller that pages the table must not
+/// re-implement the tolerant defaults (`u32::MAX` saturation, a missing hash
+/// meaning "written before the chain existed"), or the two decoders drift.
+#[must_use]
+pub fn row_to_version(row: &Row) -> DocumentVersion {
     DocumentVersion {
         // DOC15: a truncating `as u32` would wrap a version past `u32::MAX` to a
         // small number, so a corrupt/overflowed column would silently look like

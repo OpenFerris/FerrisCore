@@ -44,7 +44,7 @@ mod driver;
 mod test_support;
 
 pub use dialect::Dialect;
-pub use driver::DbPool;
+pub(crate) use driver::DbPool;
 pub use error::map as map_error;
 pub use exec::{Affected, Db, Stmt, Tx, doctype_of, is_slow};
 pub use migration::{
@@ -54,5 +54,5 @@ pub use pool::{
     create_pool, database_url, effective_max_connections, memory_db, open_unmanaged,
     validate as validate_pool,
 };
-pub use row::{DbRow, Row};
+pub use row::Row;
 pub use sql::{Column, Ident, Upsert, UpsertBuilder, UpsertSet};

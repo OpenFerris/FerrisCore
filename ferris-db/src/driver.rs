@@ -32,7 +32,7 @@ use std::str::FromStr;
 /// The variant is chosen from [`DatabaseType`] when the pool is opened; the
 /// dialect used to spell SQL still lives on [`crate::Db`], next to it.
 #[derive(Clone, Debug)]
-pub enum DbPool {
+pub(crate) enum DbPool {
     Sqlite(sqlx::SqlitePool),
     Postgres(sqlx::PgPool),
     MySql(sqlx::MySqlPool),

@@ -157,6 +157,23 @@ impl DocumentEngine {
             )));
         }
 
+        // B1: a workflow state without the `delete` capability refuses the
+        // delete, but the base Submitted block above is absolute and is never
+        // overridden by a capability.
+        if let Some(workflow) = crate::workflow::global_workflow_engine().get(&ctx.doctype) {
+            let state_name = existing
+                .get("workflow_state")
+                .and_then(Value::as_str)
+                .filter(|state| !state.is_empty())
+                .unwrap_or(workflow.initial_state.as_str());
+            if !workflow.allows(state_name, "delete") {
+                return Err(Error::Validation(ValidationError::Invalid(format!(
+                    "`{}` is not deletable from workflow state `{}`",
+                    ctx.doctype, state_name
+                ))));
+            }
+        }
+
         self.authorize(
             ctx,
             name,

@@ -5,7 +5,6 @@ use ferris_schema::contract::Neighbors;
 
 use crate::types::{ListParams, ListRequest, ListResponse};
 
-use super::customization_bridge::{is_customization_doctype, sync_after_write};
 use super::meta::context;
 use super::query::{neighbor, normalize_order_by};
 use super::{effective_meta, ensure_readable, validate_doctype, validate_name};
@@ -19,7 +18,7 @@ use super::{effective_meta, ensure_readable, validate_doctype, validate_name};
 /// merge that no longer matches the rows (PERF-03).
 ///
 /// `DocType Action`, `DocType Link` and `Permission Type` are folded into
-/// `dyn_meta` by `ferris_schema::registry::dyn_meta`, whose cache is keyed by
+/// `dyn_meta` by `ferris_schema::dyn_meta`, whose cache is keyed by
 /// the same generation. Editing one of those rows here must drop that payload
 /// too, or the next request would serve the actions/links/permissions read
 /// before the write.
@@ -278,13 +277,10 @@ impl DocStore {
         let value = DocumentEngine::new(pool.clone())
             .create(&context(doctype, &naming_series, meta.as_ref()), data)
             .await?;
-        // A DocType row is a projection for the operator; the store is what the
-        // engine actually reads. Mirror it so `/api/resource/Custom Field` is
-        // not a silent no-op (H1/A13).
-        if is_customization_doctype(doctype) {
-            sync_after_write(pool, doctype, None, Some(&value)).await?;
-        }
         invalidate_meta_after_write(doctype);
+        if doctype == "Workflow" {
+            ferris_document::reload_workflows(pool).await?;
+        }
         if let Some(name) = value.get("name").and_then(Value::as_str) {
             crate::notify::notify_doc_insert(doctype, name, &value);
         }
@@ -313,13 +309,6 @@ impl DocStore {
         if doctype == crate::workspace_store::WORKSPACE {
             crate::workspace_store::prepare_write(pool, name, &mut data).await?;
         }
-        // The customization bridge needs the row as it was to remove a field
-        // that moved (`dt`/`fieldname`) or to see a property that disappeared.
-        let before = if is_customization_doctype(doctype) {
-            Some(Self::get(pool, doctype, name).await?)
-        } else {
-            None
-        };
         let meta = effective_meta(pool, doctype).await?;
         let mut ctx = context(doctype, "", meta.as_ref());
         if let Some(expected) = expected_version {
@@ -328,10 +317,10 @@ impl DocStore {
         let value = DocumentEngine::new(pool.clone())
             .update(&ctx, name, data)
             .await?;
-        if is_customization_doctype(doctype) {
-            sync_after_write(pool, doctype, before.as_ref(), Some(&value)).await?;
-        }
         invalidate_meta_after_write(doctype);
+        if doctype == "Workflow" {
+            ferris_document::reload_workflows(pool).await?;
+        }
         // The changed-field diff is not available here; the emitted event still
         // carries the full new document so subscribers can re-render.
         crate::notify::notify_doc_update(doctype, name, &value, &Value::Null, &Value::Null);
@@ -402,23 +391,16 @@ impl DocStore {
             // exists for undoing an edit without removing the row.
             crate::workspace_store::ensure_deletable(pool, name).await?;
         }
-        let before = if is_customization_doctype(doctype) {
-            Some(Self::get(pool, doctype, name).await?)
-        } else {
-            None
-        };
         let meta = effective_meta(pool, doctype).await?;
         let mut ctx = context(doctype, "", meta.as_ref());
         if let Some(expected) = expected_version {
             ctx = ctx.with_expected_version(expected);
         }
         DocumentEngine::new(pool.clone()).delete(&ctx, name).await?;
-        // Removing the DocType row removes the customization it projected; a
-        // deleted field must disappear from `effective_meta` on the next read.
-        if is_customization_doctype(doctype) {
-            sync_after_write(pool, doctype, before.as_ref(), None).await?;
-        }
         invalidate_meta_after_write(doctype);
+        if doctype == "Workflow" {
+            ferris_document::reload_workflows(pool).await?;
+        }
         // The document is gone, so its own activity feed is no longer readable
         // (the endpoint gates on `Read`); the engine recorded the tombstone in
         // the delete transaction, so a later re-creation keeps a continuous

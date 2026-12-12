@@ -47,6 +47,19 @@ impl DocumentEngine {
                 "only a cancelled document can be amended (got {status:?})"
             ))));
         }
+        if let Some(workflow) = crate::workflow::global_workflow_engine().get(&ctx.doctype) {
+            let state_name = stored
+                .get("workflow_state")
+                .and_then(Value::as_str)
+                .filter(|state| !state.is_empty())
+                .unwrap_or(workflow.initial_state.as_str());
+            if !workflow.allows(state_name, "amend") {
+                return Err(Error::Validation(ValidationError::Invalid(format!(
+                    "`{}` is not amendable from workflow state `{}`",
+                    ctx.doctype, state_name
+                ))));
+            }
+        }
         let mut doc = stored.as_object().cloned().unwrap_or_default();
         doc.remove("name");
         doc.insert("docstatus".into(), Value::from(0i64));
@@ -75,7 +88,19 @@ impl DocumentEngine {
         let mut attempt = 0_u32;
         loop {
             let amended_name = crate::naming::next_amend_name(&self.db, &ctx.doctype, name).await?;
-            doc.insert("name".into(), Value::from(amended_name));
+            doc.insert("name".into(), Value::from(amended_name.clone()));
+            // An amended `Field`-named copy is a new identity: keep its naming
+            // field in step with the `NAME-<n>` key instead of carrying the
+            // source's code and ending up with two identifiers.
+            if ctx.naming_type == NamingType::Field
+                && let Some(field) = ctx.naming_field.as_deref()
+                && doc
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| value == name)
+            {
+                doc.insert(field.to_string(), Value::from(amended_name.clone()));
+            }
             match self
                 .insert_with_explicit_name(ctx, Value::Object(doc.clone()))
                 .await

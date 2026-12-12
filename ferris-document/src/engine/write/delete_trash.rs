@@ -378,6 +378,20 @@ impl DocumentEngine {
             }));
         }
         let snapshot = Value::Object(tombstone.data.clone());
+        // Restoring writes a live row back, so it is a write on the document:
+        // the role rules must allow it and a `User Permission` that scopes the
+        // caller to other values must refuse it. Authorizing after the insert
+        // would be too late, and authorizing on the pool would deadlock the
+        // transaction this path already holds (SQLite has one writer).
+        self.authorize_via(
+            sink,
+            ctx,
+            &tombstone.docname,
+            authz_owner(ctx, snapshot.get("owner").and_then(Value::as_str)),
+            Permission::Write,
+        )
+        .await?;
+        enforce_user_permission(ctx, &snapshot, Permission::Write)?;
         let now = Utc::now().timestamp();
         let creation = snapshot_timestamp(&snapshot, "creation", now);
         let owner = snapshot.get("owner").and_then(Value::as_str);

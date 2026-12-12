@@ -1,9 +1,10 @@
 //! Applying a validated bundle to the database.
 //!
 //! Order is fixed by the contract: `doctypes/` (register and create tables),
-//! then `fixtures/`, then `reports/`, `print_formats/`, `server_scripts/`,
-//! `client_scripts/` and `actions/`. Hooks are parsed and validated but not
-//! registered: the host owns the runtime `HookRegistry` and the scheduler.
+//! then `fixtures/` (including `Workflow` DocType rows), then `reports/`,
+//! `print_formats/`, `server_scripts/`, `client_scripts/` and `actions/`. Hooks
+//! are parsed and validated but not registered: the host owns the runtime
+//! `HookRegistry` and the scheduler.
 //!
 //! The whole bundle is validated again before the first write, so a malformed
 //! file cannot leave half the metadata applied. The document engine does not
@@ -58,6 +59,14 @@ pub async fn apply(db: &Db, bundle: &MetadataBundle) -> Result<ApplyReport, Meta
     let mut report = ApplyReport::new(bundle.app.clone());
     Box::pin(ferris_document::with_user(Some(system.clone()), async {
         apply_doctypes(db, bundle, &mut report.doctypes).await?;
+        // Seed the capability catalogue before fixtures: a `Workflow` fixture
+        // references capability names, and the base catalogue must exist before
+        // the engine validates those Link columns.
+        ferris_document::ensure_base_capabilities(db)
+            .await
+            .map_err(|error| {
+                MetadataError::new(&bundle.root, MetadataErrorKind::Storage, error.to_string())
+            })?;
         let engine = DocumentEngine::new(db.clone());
         apply_fixtures(db, &engine, bundle, &system, &mut report.fixtures).await?;
         apply_records(
@@ -97,6 +106,14 @@ pub async fn apply(db: &Db, bundle: &MetadataBundle) -> Result<ApplyReport, Meta
         )
         .await?;
         apply_actions(db, &engine, bundle, &system, &mut report.actions).await?;
+        // Workflows are now stored as `Workflow` DocType rows (fixtures or
+        // native syncs); re-read them into the process-wide engine so the
+        // freshly applied rows take effect.
+        ferris_document::reload_workflows(db)
+            .await
+            .map_err(|error| {
+                MetadataError::new(&bundle.root, MetadataErrorKind::Storage, error.to_string())
+            })?;
         Ok(report)
     }))
     .await

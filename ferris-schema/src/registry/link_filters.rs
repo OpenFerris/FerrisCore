@@ -34,14 +34,7 @@ fn invalid(message: impl Into<String>) -> Error {
 /// always filterable; a declared field is only filterable when it has a real
 /// column, which excludes layout breaks and child tables.
 fn filterable_field(meta: &DoctypeMeta, field: &str) -> bool {
-    if crate::migration::is_indexable_column(field) {
-        return true;
-    }
-    meta.fields.iter().any(|declared| {
-        declared.fieldname == field
-            && !declared.r#virtual
-            && !crate::fieldtype::NON_STORED_FIELDTYPES.contains(&declared.fieldtype.trim())
-    })
+    crate::migration::is_indexable_column(meta, field)
 }
 
 /// The scalar spelling of a filter value, or `None` when the JSON is a shape a

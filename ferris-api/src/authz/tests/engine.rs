@@ -12,7 +12,7 @@ use crate::authz::*;
 /// panel says so at `panel.rs:301` — but `owner` is stamped to whoever
 /// created it, so the owner rule alone showed a shared event to its creator
 /// and to nobody else. Declaring `All` read on `Event` in
-/// `core_doctypes::event_meta` is what restores it.
+/// `doctypes::event_meta` is what restores it.
 ///
 /// The grant does **not** separate a private event from a shared one, and the
 /// test pins that rather than asserting something kinder: `All` read means any
@@ -31,19 +31,19 @@ use crate::authz::*;
 async fn a_shared_event_reaches_a_user_who_did_not_create_it() {
     let _scope = engine_scope();
     {
-        crate::core_doctypes::register_core_doctypes();
+        crate::doctypes::register_doctypes();
         install_policies(&PolicySource::default());
 
         let pool = ferris_db::memory_db().await.unwrap();
         let engine = ferris_document::DocumentEngine::new(pool);
-        let meta = get_doctype(crate::core_doctypes::EVENT).unwrap();
+        let meta = get_doctype(crate::doctypes::EVENT).unwrap();
 
         // Posted by the service identity, as the desk's own notification path
         // does. `Event` grants `All` read but not create, so a plain user
         // cannot invent an event — the correct reading, since nothing in the
         // workspace writes `Event` today.
         let author = service_user();
-        let as_author = ferris_document::EngineContext::new(crate::core_doctypes::EVENT, "")
+        let as_author = ferris_document::EngineContext::new(crate::doctypes::EVENT, "")
             .with_meta(&meta)
             .with_user(&author)
             .with_explicit_name();
@@ -56,7 +56,7 @@ async fn a_shared_event_reaches_a_user_who_did_not_create_it() {
         // Without the `All` grant this list comes back empty: the row belongs
         // to the service identity and `grace` is not it.
         let grace = user("grace@example.com", &[]);
-        let as_grace = ferris_document::EngineContext::new(crate::core_doctypes::EVENT, "")
+        let as_grace = ferris_document::EngineContext::new(crate::doctypes::EVENT, "")
             .with_meta(&meta)
             .with_user(&grace);
         let (docs, total) = engine
@@ -81,15 +81,15 @@ async fn a_shared_event_reaches_a_user_who_did_not_create_it() {
 async fn an_undeclared_doctype_stays_closed_to_a_role_less_user() {
     let _scope = engine_scope();
     {
-        crate::core_doctypes::register_core_doctypes();
+        crate::doctypes::register_doctypes();
         install_policies(&PolicySource::default());
 
         let pool = ferris_db::memory_db().await.unwrap();
         let engine = ferris_document::DocumentEngine::new(pool);
-        let meta = get_doctype(crate::core_doctypes::NOTIFICATION).unwrap();
+        let meta = get_doctype(crate::doctypes::NOTIFICATION).unwrap();
 
         let author = service_user();
-        let as_author = ferris_document::EngineContext::new(crate::core_doctypes::NOTIFICATION, "")
+        let as_author = ferris_document::EngineContext::new(crate::doctypes::NOTIFICATION, "")
             .with_meta(&meta)
             .with_user(&author)
             .with_explicit_name();
@@ -109,7 +109,7 @@ async fn an_undeclared_doctype_stays_closed_to_a_role_less_user() {
         // when every row is unreadable (§C2), so the refusal shows up as the
         // absence of the row and `total` recomputed over what survived.
         let grace = user("grace@example.com", &[]);
-        let as_grace = ferris_document::EngineContext::new(crate::core_doctypes::NOTIFICATION, "")
+        let as_grace = ferris_document::EngineContext::new(crate::doctypes::NOTIFICATION, "")
             .with_meta(&meta)
             .with_user(&grace);
         let (leaked, total) = engine
@@ -123,7 +123,7 @@ async fn an_undeclared_doctype_stays_closed_to_a_role_less_user() {
         );
 
         let ada = user("ada@example.com", &[]);
-        let as_ada = ferris_document::EngineContext::new(crate::core_doctypes::NOTIFICATION, "")
+        let as_ada = ferris_document::EngineContext::new(crate::doctypes::NOTIFICATION, "")
             .with_meta(&meta)
             .with_user(&ada);
         let (docs, total) = engine

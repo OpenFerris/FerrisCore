@@ -35,8 +35,8 @@ fn test_is_valid_url() {
     assert!(!is_valid_url("not-a-url"));
 }
 
-fn meta(fieldtype: &str) -> ferris_schema::registry::FieldMeta {
-    ferris_schema::registry::FieldMeta {
+fn meta(fieldtype: &str) -> ferris_schema::FieldMeta {
+    ferris_schema::FieldMeta {
         fieldname: "amount".to_string(),
         fieldtype: fieldtype.to_string(),
         ..Default::default()

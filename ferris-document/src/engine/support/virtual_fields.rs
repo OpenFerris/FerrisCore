@@ -348,7 +348,7 @@ pub(in crate::engine) fn virtual_doctype_provider(
 /// empty table instead of calling its provider (audit A9).
 pub(in crate::engine) fn is_virtual(ctx: &EngineContext<'_>) -> bool {
     ctx.meta.map(|meta| meta.is_virtual).unwrap_or_else(|| {
-        ferris_schema::registry::get_doctype(&ctx.doctype).is_some_and(|meta| meta.is_virtual)
+        ferris_schema::get_doctype(&ctx.doctype).is_some_and(|meta| meta.is_virtual)
     })
 }
 

@@ -1,12 +1,12 @@
 //! Ferris Auth - Authentication and authorization
 
-pub mod api_key;
+mod api_key;
 pub mod crypto;
 pub mod docperm;
 pub mod doctypes;
-pub mod invitation;
+mod invitation;
 pub mod login;
-pub mod mfa;
+mod mfa;
 pub mod middleware;
 #[cfg(feature = "oauth")]
 pub mod oauth;

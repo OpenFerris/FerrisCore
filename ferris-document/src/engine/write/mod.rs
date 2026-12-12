@@ -19,6 +19,7 @@ mod naming;
 mod rename;
 mod update;
 mod workflow;
+mod workflow_action;
 
 // `mint_name` and `enforce_workflow` are free functions used by another file in
 // this folder; re-export them at the folder root so `use super::naming::mint_name`

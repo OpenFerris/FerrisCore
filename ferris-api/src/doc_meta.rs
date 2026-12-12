@@ -31,18 +31,20 @@ use crate::types::ListParams;
 ///
 /// Both the REST handler and the SSR bridge call this one function, so the
 /// hydrated and the server-rendered Desk receive byte-identical metadata. The
-/// projection itself lives in `ferris_schema::registry::dyn_meta`, which the
+/// projection itself lives in `ferris_schema::dyn_meta`, which the
 /// WASM `data` import also uses.
 pub async fn effective_dyn_meta(pool: &Db, doctype: &str) -> Result<Option<DynMeta>> {
     let Some(meta) = effective_meta(pool, doctype).await? else {
         return Ok(None);
     };
-    ferris_schema::registry::dyn_meta(pool, &meta)
-        .await
-        .map(Some)
+    let mut payload = ferris_schema::dyn_meta(pool, &meta).await?;
+    payload.workflow_spec = ferris_document::global_workflow_engine()
+        .get(doctype)
+        .map(|workflow| workflow.to_spec());
+    Ok(Some(payload))
 }
 
-pub use ferris_schema::registry::{doc_actions, doc_links, permission_types};
+pub use ferris_schema::{doc_actions, doc_links, permission_types};
 
 /// [`effective_dyn_meta`], with every label resolved for `locale`.
 ///

@@ -17,7 +17,7 @@
 #![allow(clippy::doc_markdown)]
 
 use ferris_schema::builders::system_manager;
-use ferris_schema::registry::{DoctypeMeta, FieldMeta};
+use ferris_schema::{DoctypeMeta, FieldMeta};
 
 mod store;
 

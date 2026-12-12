@@ -63,6 +63,32 @@ impl DocStore {
         Ok(value)
     }
 
+    /// Execute a named workflow transition against a stored document.
+    pub async fn apply_workflow_action(
+        pool: &Db,
+        doctype: &str,
+        name: &str,
+        action: &str,
+        expected_version: Option<&str>,
+    ) -> Result<Value> {
+        validate_doctype(doctype)?;
+        validate_name(name)?;
+        let meta = effective_meta(pool, doctype).await?;
+        let naming_series = meta
+            .as_ref()
+            .map(|m| m.naming_series.clone())
+            .unwrap_or_default();
+        let mut ctx = context(doctype, &naming_series, meta.as_ref());
+        if let Some(expected) = expected_version {
+            ctx = ctx.with_expected_version(expected);
+        }
+        let value = DocumentEngine::new(pool.clone())
+            .apply_workflow_action(&ctx, name, action)
+            .await?;
+        crate::notify::notify_doc_update(doctype, name, &value, &Value::Null, &Value::Null);
+        Ok(value)
+    }
+
     /// Amend a submitted/cancelled document: clone it into a fresh draft with
     /// a new name (the engine re-runs naming, validation and lifecycle hooks).
     ///

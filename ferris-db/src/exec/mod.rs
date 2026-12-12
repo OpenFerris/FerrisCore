@@ -259,7 +259,7 @@ impl Db {
     ///
     /// Prefer the methods on this type: reaching past it is how SQL escaped
     /// the abstraction in the first place.
-    pub fn pool(&self) -> &DbPool {
+    pub(crate) fn pool(&self) -> &DbPool {
         &self.pool
     }
 
@@ -752,20 +752,4 @@ pub(crate) async fn open_pool(config: &ferris_core::DatabaseConfig) -> Result<Db
 /// Column names of a row, in order.
 pub fn column_names(row: &DbRow) -> Vec<&str> {
     row.columns()
-}
-
-/// SHA-256 of `input`, lowercase hexadecimal.
-///
-/// The hash-chain primitive the document layer needs for `tab_version`; it
-/// lives here because `sha2` is already a dependency of this crate and adding it
-/// to `ferris-document` for one call would widen that crate's surface. The
-/// migration checksum ([`crate::migration::calculate_checksum`]) is the same
-/// digest over a different input.
-#[must_use]
-pub fn sha256_hex(input: &str) -> String {
-    use sha2::{Digest, Sha256};
-
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    format!("{:x}", hasher.finalize())
 }

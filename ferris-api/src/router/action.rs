@@ -30,7 +30,7 @@ pub(super) async fn list_global(
     State(state): State<Arc<ApiState>>,
     RequestLocale(locale): RequestLocale,
 ) -> Response {
-    match ferris_schema::registry::global_actions(&state.pool).await {
+    match ferris_schema::global_actions(&state.pool).await {
         Ok(mut actions) => {
             crate::action::localize_actions(&mut actions, &state.i18n, &locale);
             Json(serde_json::json!({ "actions": actions })).into_response()

@@ -10,6 +10,12 @@ use ferris_core::{AuthError, Error, Result};
 use rand::{Rng, thread_rng};
 use serde::{Deserialize, Serialize};
 
+use crate::user_store::UserStore;
+
+/// Time steps either side of now that a login gate accepts. One step absorbs
+/// ordinary clock skew without widening the replay window.
+const TOTP_VERIFY_WINDOW: i64 = 1;
+
 /// MFA configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MfaConfig {
@@ -175,6 +181,21 @@ impl MfaManager {
     /// [`AuthError::TokenInvalid`] for an undecodable secret, or when the
     /// system clock is before the Unix epoch.
     pub fn verify_totp(&self, config: &TotpConfig, code: &str, window: i64) -> Result<bool> {
+        self.verify_totp_step(config, code, window)
+            .map(|matched| matched.is_some())
+    }
+
+    /// Verify a code and return the time step it matched, or `None`.
+    ///
+    /// The single place that translates a [`TotpConfig`] into the generator's
+    /// parameters; [`Self::verify_totp`] and [`Self::verify_and_claim`] both go
+    /// through it.
+    fn verify_totp_step(
+        &self,
+        config: &TotpConfig,
+        code: &str,
+        window: i64,
+    ) -> Result<Option<u64>> {
         let skew = u16::try_from(window.max(0)).unwrap_or(u16::MAX);
         crate::totp::verify(
             &config.secret,
@@ -184,8 +205,59 @@ impl MfaManager {
             skew,
             algorithm(config.algorithm),
         )
-        .map(|matched| matched.is_some())
         .map_err(|error| Error::Auth(AuthError::TokenInvalid(error)))
+    }
+
+    /// Verify a TOTP `code` for `secret` and spend the step it matched.
+    ///
+    /// This is the one owner of the login second factor: both the login backend
+    /// and the Desk's `/api/auth/mfa/verify` call it, so they cannot drift on
+    /// digits, period, algorithm or window. The parameters come from this
+    /// manager's own [`MfaConfig`].
+    ///
+    /// The claim is a persisted atomic `UPDATE` on the account row, so the code
+    /// is single-use cluster-wide (AUTH-04); the step claimed is the *matched*
+    /// one, which refuses a replay for as long as the window would accept it.
+    ///
+    /// A wrong or replayed code, an unusable secret and a failed claim all
+    /// answer `Ok(false)`: a login is refused, never failed with a 500.
+    ///
+    /// # Errors
+    ///
+    /// Currently never returns an error; the signature keeps the store's
+    /// failure mode available to callers that want to distinguish it later.
+    pub async fn verify_and_claim(
+        &self,
+        store: &UserStore,
+        user_id: &str,
+        secret: &str,
+        code: &str,
+    ) -> Result<bool> {
+        let config = TotpConfig {
+            secret: secret.to_string(),
+            digits: self.config.totp_digits,
+            period: self.config.totp_period,
+            algorithm: TotpAlgorithm::Sha1,
+        };
+        let step = match self.verify_totp_step(&config, code, TOTP_VERIFY_WINDOW) {
+            Ok(Some(step)) => step,
+            Ok(None) => return Ok(false),
+            Err(error) => {
+                tracing::warn!(%error, "stored TOTP secret is unusable; refusing the login");
+                return Ok(false);
+            }
+        };
+        match store.claim_totp_step(user_id, step).await {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                tracing::warn!(user_id, "replayed TOTP code refused");
+                Ok(false)
+            }
+            Err(error) => {
+                tracing::warn!(%error, user_id, "could not claim the TOTP step; refusing the login");
+                Ok(false)
+            }
+        }
     }
 
     /// Generate backup codes

@@ -185,7 +185,7 @@ pub(super) fn create_table_statements(
     }
     for index in &meta.indexes {
         let unique = index.unique;
-        match classify_index(index) {
+        match classify_index(index, meta) {
             DeclaredIndex::Columns => {
                 let columns: Vec<&str> = index.fields.iter().map(String::as_str).collect();
                 statements.push(ferris_db::sql::ensure_index(
@@ -224,7 +224,7 @@ pub(super) fn create_table_statements(
             continue;
         }
         let name = format!("{}_unique", field.fieldname);
-        if is_indexable_column(&field.fieldname) {
+        if is_indexable_column(meta, &field.fieldname) {
             statements.push(ferris_db::sql::ensure_index(
                 dialect,
                 &name,

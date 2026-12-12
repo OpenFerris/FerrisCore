@@ -16,17 +16,22 @@
 
 pub mod audit;
 pub mod config;
+pub mod crypto;
 pub mod error;
 pub mod hooks;
 pub mod host_features;
+pub mod html;
 pub mod i18n;
 pub mod identity;
+pub mod markdown;
+pub mod net;
 pub mod notifications;
 pub mod password;
 pub mod permissions;
 pub mod plugins;
 pub mod ports;
 mod registry;
+pub mod retry;
 pub mod secret;
 pub mod site;
 pub mod tenant;

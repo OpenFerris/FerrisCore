@@ -288,7 +288,13 @@ fn fixture_record(
         error.kind = MetadataErrorKind::MissingName;
         error
     })?;
-    object.remove("doctype");
+    // `doctype` is the fixture's own wrapper in the flat form, but it is also a
+    // real field of the `Workflow` DocType (the DocType the workflow binds to).
+    // Only strip it when it repeats the fixture's target DocType, so a Workflow
+    // fixture keeps its binding.
+    if object.get("doctype").and_then(serde_json::Value::as_str) == Some(doctype) {
+        object.remove("doctype");
+    }
     strip_system_fields(object);
     Ok(FixtureRecord {
         path: path.to_path_buf(),

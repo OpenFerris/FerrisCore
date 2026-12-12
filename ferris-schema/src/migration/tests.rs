@@ -153,7 +153,7 @@ fn unique_fields_on_real_columns_generate_per_table_unique_indexes() {
 /// generated column on MySQL. The uniqueness flag and the per-table name must
 /// survive on all three.
 #[test]
-fn unique_blob_fields_generate_unique_expression_indexes() {
+fn a_unique_declared_field_gets_its_column_index() {
     for dialect in [Dialect::Postgres, Dialect::MySQL, Dialect::SQLite] {
         let alpha =
             create_table_statements(dialect, "tabAlpha", &unique_meta("Unique Alpha", "code"))
@@ -169,30 +169,26 @@ fn unique_blob_fields_generate_unique_expression_indexes() {
                 joined.contains("CREATE UNIQUE INDEX"),
                 "{dialect:?}: {joined}"
             );
+            // There is no `data` blob to index (ADR 0001): the declaration names
+            // a real column, so the index is over that column.
+            assert!(!joined.contains("json_extract"), "{dialect:?}: {joined}");
+            assert!(
+                !joined.contains("->>"),
+                "{dialect:?}: the JSON expression index is gone: {joined}"
+            );
             match dialect {
-                Dialect::SQLite => assert!(
+                Dialect::SQLite | Dialect::Postgres => assert!(
                     joined.contains(&format!(
-                        "CREATE UNIQUE INDEX IF NOT EXISTS \"{name}\" ON \"{table}\" \
-                         (json_extract(\"data\", '$.code'))"
+                        "CREATE UNIQUE INDEX IF NOT EXISTS \"{name}\" ON \"{table}\" (\"code\")"
                     )),
-                    "{joined}"
+                    "{dialect:?}: {joined}"
                 ),
-                Dialect::Postgres => assert!(
+                Dialect::MySQL => assert!(
                     joined.contains(&format!(
-                        "CREATE UNIQUE INDEX IF NOT EXISTS \"{name}\" ON \"{table}\" \
-                         ((\"data\"::jsonb ->> 'code'))"
+                        "CREATE UNIQUE INDEX `{name}` ON `{table}` (`code`)"
                     )),
-                    "{joined}"
+                    "{dialect:?}: {joined}"
                 ),
-                Dialect::MySQL => {
-                    assert!(joined.contains("ADD COLUMN `g_code`"), "{joined}");
-                    assert!(
-                        joined.contains(&format!(
-                            "CREATE UNIQUE INDEX `{name}` ON `{table}` (`g_code`)"
-                        )),
-                        "{joined}"
-                    );
-                }
             }
         }
     }
@@ -331,6 +327,11 @@ fn a_migration_creates_exactly_the_engines_table() {
 
 #[test]
 fn every_system_column_is_indexable_and_other_names_are_not() {
+    let meta = DoctypeMeta {
+        name: "Probe".to_string(),
+        fields: vec![FieldMeta::data("device_id")],
+        ..Default::default()
+    };
     for field in [
         "name",
         "owner",
@@ -341,14 +342,15 @@ fn every_system_column_is_indexable_and_other_names_are_not() {
         "amended_from",
         "workflow_state",
     ] {
-        assert!(is_indexable_column(field), "{field} is a column");
+        assert!(is_indexable_column(&meta, field), "{field} is a column");
     }
-    // A declared field has a column only when the DocType declares it, which
-    // this fixed list cannot know; an unknown name is not a system column.
-    for field in ["data", "device_id", "title", ""] {
+    // A declared field is a column because this DocType declares it; a name the
+    // DocType does not declare is not.
+    assert!(is_indexable_column(&meta, "device_id"));
+    for field in ["data", "title", ""] {
         assert!(
-            !is_indexable_column(field),
-            "{field} is not a system column"
+            !is_indexable_column(&meta, field),
+            "{field} is not a column of this DocType"
         );
     }
 }
@@ -367,33 +369,59 @@ fn classify_index_splits_columns_from_unsupported_shapes() {
         index_type: 0,
     };
 
+    let plain = DoctypeMeta {
+        name: "Probe".to_string(),
+        ..Default::default()
+    };
     assert!(matches!(
-        classify_index(&index(&["owner"])),
+        classify_index(&index(&["owner"]), &plain),
         DeclaredIndex::Columns
     ));
     assert!(matches!(
-        classify_index(&index(&["owner", "modified"])),
+        classify_index(&index(&["owner", "modified"]), &plain),
         DeclaredIndex::Columns
     ));
-    // `device_id` is not a system column: the runner cannot classify a
-    // declared field here, so it stays unsupported rather than inventing a
-    // JSON expression over a column that does not exist.
+    // `device_id` is not a system column and this DocType does not declare it:
+    // the declaration names a phantom column and is skipped.
     assert!(matches!(
-        classify_index(&index(&["device_id"])),
+        classify_index(&index(&["device_id"]), &plain),
         DeclaredIndex::Unsupported
     ));
     assert!(matches!(
-        classify_index(&index(&["owner", "device_id"])),
+        classify_index(&index(&["owner", "device_id"]), &plain),
         DeclaredIndex::Unsupported
     ));
     assert!(matches!(
-        classify_index(&index(&["device_id", "status"])),
+        classify_index(&index(&[]), &plain),
         DeclaredIndex::Unsupported
+    ));
+
+    // The same declaration against a DocType that *does* declare the field is a
+    // real column index — the regression this change fixes.
+    let declared = DoctypeMeta {
+        name: "Probe".to_string(),
+        fields: vec![FieldMeta::data("device_id"), FieldMeta::data("status")],
+        ..Default::default()
+    };
+    assert!(matches!(
+        classify_index(&index(&["device_id"]), &declared),
+        DeclaredIndex::Columns
     ));
     assert!(matches!(
-        classify_index(&index(&[])),
-        DeclaredIndex::Unsupported
+        classify_index(&index(&["device_id", "status"]), &declared),
+        DeclaredIndex::Columns
     ));
+    // A virtual or non-stored field still has no column.
+    let unbacked = DoctypeMeta {
+        name: "Probe".to_string(),
+        fields: vec![
+            FieldMeta::section_break("section"),
+            FieldMeta::data("device_id"),
+        ],
+        ..Default::default()
+    };
+    assert!(!is_indexable_column(&unbacked, "section"));
+    assert!(is_indexable_column(&unbacked, "device_id"));
 }
 
 /// A declaration that names a field with no column is skipped now that there

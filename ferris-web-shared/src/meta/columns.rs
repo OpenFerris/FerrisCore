@@ -3,7 +3,7 @@
 //! Everything here is a pure function of the metadata the server already sent,
 //! so the Desk never hardcodes a doctype name, field list or label.
 
-use crate::meta_types::{DynField, DynMeta};
+use crate::meta_types::{DynField, DynMeta, NamingType};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -97,7 +97,15 @@ pub fn list_columns(meta: &DynMeta) -> Vec<Column> {
         push_extra(fieldname, fieldname, "Data");
     }
 
-    if !seen.contains("name") {
+    // A `Field`-named doctype already shows its identifier through the field
+    // that mints it. Adding the implicit `name` column would paint the same
+    // value twice, so only fall back to `name` when that field is not visible.
+    let naming_field_is_the_id = meta.naming() == NamingType::Field
+        && meta
+            .naming_field
+            .as_deref()
+            .is_some_and(|field| seen.contains(field));
+    if !seen.contains("name") && !naming_field_is_the_id {
         cols.insert(
             0,
             Column {

@@ -446,8 +446,41 @@ fn check_context(user: &crate::user::User, resource: &Resource) -> HashMap<Strin
 /// every read and write, which is why it lives in `ferris-core` next to the
 /// engine it drives: `ferris-document` cannot depend on `ferris-auth`.
 pub fn check_permission(user: &crate::user::User, resource: &Resource, action: Permission) -> bool {
+    matches!(
+        check_decision(Some(user), resource, action, false),
+        Decision::Allow
+    )
+}
+
+/// The tri-state decision for `user`, with the owner shortcut already applied.
+///
+/// [`check_permission`] is this function collapsed to "is it `Allow`". Two
+/// callers need the middle state: the engine's share path distinguishes "no
+/// statement matched" (a share may grant the action) from "a statement denied
+/// it" (nothing may). Re-deriving the owner shortcut and the engine lock
+/// there was how the two could disagree about who is allowed.
+///
+/// `allow_anonymous` is the engine context's bypass for an unauthenticated
+/// caller; `None` is that caller.
+#[must_use]
+pub fn check_decision(
+    user: Option<&crate::user::User>,
+    resource: &Resource,
+    action: Permission,
+    allow_anonymous: bool,
+) -> Decision {
+    let Some(user) = user else {
+        // The anonymous default-deny is not an operator revocation; the
+        // context's explicit bypass is the one way through.
+        return if allow_anonymous {
+            Decision::Allow
+        } else {
+            Decision::Deny
+        };
+    };
+
     if is_superuser(user) {
-        return true;
+        return Decision::Allow;
     }
 
     // `User Permission` narrows *which values* a user reaches; the role rules
@@ -456,47 +489,38 @@ pub fn check_permission(user: &crate::user::User, resource: &Resource, action: P
     // is the value. Link fields elsewhere are enforced by the document engine
     // (`ferris_document`), which can see the field list.
     if value_denied_by_user_permissions(&user.id, &resource.resource_type, &resource.name) {
-        return false;
+        return Decision::Deny;
     }
 
     // Explicit policy evaluation. Deny always wins over allow; absence of a
-    // matching statement means no access (default-deny).
-    let mut allowed = false;
-    let mut denied = false;
-    {
+    // matching statement means no opinion, and the owner shortcut below may
+    // still allow a row-level action.
+    let decision = {
         let engine = global_engine_ref()
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let principals = caller_principals(user);
         let context = check_context(user, resource);
-        match engine.check_principals(&principals, action, resource, &context) {
-            Decision::Allow => allowed = true,
-            Decision::Deny => denied = true,
-            Decision::NotApplicable => {}
-        }
-    }
-
-    if denied {
-        return false;
-    }
-    if allowed {
-        return true;
-    }
-
-    // Owners may read and write their own document, but never gain elevated
-    // actions (delete/submit/cancel/import/export/…).
-    if matches!(
-        action,
-        Permission::Read | Permission::Write | Permission::Amend
-    ) {
-        if let Some(owner) = &resource.owner {
-            if user.id == *owner {
-                return true;
+        engine.check_principals(&principals, action, resource, &context)
+    };
+    match decision {
+        Decision::Allow | Decision::Deny => decision,
+        Decision::NotApplicable => {
+            // Owners may read and write their own document, but never gain
+            // elevated actions (delete/submit/cancel/import/export/…).
+            if matches!(
+                action,
+                Permission::Read | Permission::Write | Permission::Amend
+            ) && matches!(
+                &resource.owner,
+                Some(owner) if !owner.is_empty() && *owner == user.id
+            ) {
+                Decision::Allow
+            } else {
+                Decision::NotApplicable
             }
         }
     }
-
-    false
 }
 
 /// Which rows of `doctype` this user can `Read`, as a `WHERE`-able shape.

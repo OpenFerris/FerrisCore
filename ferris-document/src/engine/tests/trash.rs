@@ -269,3 +269,64 @@ async fn retention_does_not_purge_before_the_window() {
         "expiring the trash keeps the audit chain"
     );
 }
+
+/// Wave 0 regression: `restore` is a write on the document, so a caller who
+/// may not write it must be refused *before* the row comes back.
+///
+/// The admin creates and trashes the document; a registered user with no grant
+/// holds the (unpredictable) restore token and still cannot use it.
+#[tokio::test]
+async fn restore_requires_write_on_the_document() {
+    let engine = engine().await;
+    let admin = sysadmin();
+    let admin_ctx = EngineContext::new("ToDo", "TODO-.#####").with_user(&admin);
+
+    let name = engine
+        .create(&admin_ctx, ferris_core::value!({ "title": "guarded" }))
+        .await
+        .unwrap()
+        .get("name")
+        .and_then(|value| value.as_str())
+        .unwrap()
+        .to_string();
+    engine
+        .set_docstatus(&admin_ctx, &name, DocStatus::Submitted)
+        .await
+        .unwrap();
+    engine
+        .set_docstatus(&admin_ctx, &name, DocStatus::Cancelled)
+        .await
+        .unwrap();
+    engine
+        .delete_with(&admin_ctx, &name, Some("trashed"))
+        .await
+        .unwrap();
+
+    let token = engine
+        .deleted_documents(&admin_ctx.doctype, &name)
+        .await
+        .unwrap()[0]
+        .restore_token
+        .clone();
+
+    let alice = plain_user();
+    let denied_ctx = EngineContext::new("ToDo", "TODO-.#####").with_user(&alice);
+    let err = engine.restore(&denied_ctx, &token).await.unwrap_err();
+    assert!(
+        denied(&err),
+        "an unauthorized restore must be refused, got {err:?}"
+    );
+
+    // The refusal left the document in the trash: no partial row was written.
+    assert!(
+        engine.get(&denied_ctx, &name).await.is_err(),
+        "the refused restore must not resurrect the row"
+    );
+
+    // The admin keeps the right the engine always granted.
+    let restored = engine.restore(&admin_ctx, &token).await.unwrap();
+    assert_eq!(
+        restored.get("title").and_then(|value| value.as_str()),
+        Some("guarded")
+    );
+}

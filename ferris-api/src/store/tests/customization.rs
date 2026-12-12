@@ -1,10 +1,11 @@
 //! A13/H1: a `Custom Field`/`Property Setter` written through the generic
 //! DocType path must change the effective metadata the engine reads.
 //!
-//! The engine merges `tab_custom_field`/`tab_property_setter`; the DocTypes are
-//! stored in `tabCustomField`/`tabPropertySetter`. The store bridges the two, and
-//! these tests drive the bridge end-to-end (create, edit, delete) through
-//! [`DocStore`], the same functions the `/api/resource` routes call.
+//! The store and the `DocTypes` share one storage location now: the rows live
+//! in `tabCustomField`/`tabPropertySetter`, which is exactly what
+//! [`ferris_schema::CustomizationStore`] reads. There is no bridge, so these
+//! tests drive create, edit and delete through [`DocStore`] — the same
+//! functions the `/api/resource` routes call — and observe the merge.
 
 use ferris_core::Value;
 
@@ -25,6 +26,7 @@ async fn priority_field(pool: &ferris_db::Db) -> Option<ferris_schema::FieldMeta
 
 #[tokio::test]
 async fn a_custom_field_written_through_the_doctype_reaches_effective_meta() {
+    let _lock = crate::test_support::process_lock();
     register_probe();
     ferris_schema::doctypes::register_doctypes();
     let pool = pool().await;
@@ -49,6 +51,20 @@ async fn a_custom_field_written_through_the_doctype_reaches_effective_meta() {
             .and_then(Value::as_str)
             .expect("the row has a name")
             .to_string();
+
+        // No bridge: the store reads the very row the document path wrote.
+        let store = ferris_schema::CustomizationStore::with_db(pool.clone());
+        let stored = store
+            .custom_fields("Probe")
+            .await
+            .expect("the DocType table is readable");
+        assert_eq!(
+            stored.len(),
+            1,
+            "the generic write must be the store's row: {stored:?}"
+        );
+        assert_eq!(stored[0].fieldname, "priority");
+        assert_eq!(stored[0].label.as_deref(), Some("Priority"));
 
         let field = priority_field(&pool).await.expect("the field is effective");
         assert_eq!(field.label.as_deref(), Some("Priority"));
@@ -79,12 +95,17 @@ async fn a_custom_field_written_through_the_doctype_reaches_effective_meta() {
             priority_field(&pool).await.is_none(),
             "a deleted Custom Field must disappear from effective_meta"
         );
+        assert!(
+            store.custom_fields("Probe").await.unwrap().is_empty(),
+            "the store reads the same table, so the row is gone there too"
+        );
     })
     .await;
 }
 
 #[tokio::test]
 async fn a_property_setter_written_through_the_doctype_reaches_effective_meta() {
+    let _lock = crate::test_support::process_lock();
     register_probe();
     ferris_schema::doctypes::register_doctypes();
     let pool = pool().await;
@@ -149,99 +170,6 @@ async fn a_property_setter_written_through_the_doctype_reaches_effective_meta() 
     .await;
 }
 
-/// A `Custom Field` row also drives the DocType's own `in_list_view` column:
-/// the bridge writes it as the property setter the merge already understands.
-#[tokio::test]
-async fn the_doctype_list_flag_is_mirrored_as_a_property_setter() {
-    register_probe();
-    ferris_schema::doctypes::register_doctypes();
-    let pool = pool().await;
-    DocStore::init(&pool).unwrap();
-
-    ferris_document::with_user(Some(admin()), async {
-        DocStore::create(
-            &pool,
-            "Custom Field",
-            ferris_core::value!({
-                "dt": "Probe",
-                "fieldname": "priority",
-                "label": "Priority",
-                "fieldtype": "Data",
-                "in_list_view": true
-            }),
-        )
-        .await
-        .unwrap();
-
-        let field = priority_field(&pool).await.expect("the field is effective");
-        assert!(
-            field.in_list_view,
-            "the DocType's In List View check box must have an effect"
-        );
-    })
-    .await;
-}
-
-/// A custom `Link` field carries its `link_filters` through the `Custom Field`
-/// DocType: the bridge writes it as the property setter the merge applies, and
-/// an expression the engine cannot parse is refused instead of stored.
-#[tokio::test]
-async fn a_custom_link_field_link_filters_reaches_effective_meta() {
-    register_probe();
-    ferris_schema::doctypes::register_doctypes();
-    let pool = pool().await;
-    DocStore::init(&pool).unwrap();
-
-    ferris_document::with_user(Some(admin()), async {
-        DocStore::create(
-            &pool,
-            "Custom Field",
-            ferris_core::value!({
-                "dt": "Probe",
-                "fieldname": "related",
-                "label": "Related",
-                "fieldtype": "Link",
-                "options": "Probe",
-                "link_filters": r#"[["status","equals","Open"]]"#
-            }),
-        )
-        .await
-        .expect("a Link custom field with filters is accepted");
-
-        let meta = ferris_schema::effective_meta(&pool, "Probe")
-            .await
-            .unwrap()
-            .expect("Probe is registered");
-        let field = meta
-            .fields
-            .iter()
-            .find(|field| field.fieldname == "related")
-            .expect("the custom field is effective");
-        assert_eq!(
-            field.link_filters.as_deref(),
-            Some(r#"[["status","equals","Open",false]]"#)
-        );
-
-        let refused = DocStore::create(
-            &pool,
-            "Custom Field",
-            ferris_core::value!({
-                "dt": "Probe",
-                "fieldname": "broken_link",
-                "fieldtype": "Link",
-                "options": "Probe",
-                "link_filters": r#"[["status","=","Open"]]"#
-            }),
-        )
-        .await;
-        assert!(
-            refused.is_err(),
-            "an operator the engine does not know must be refused"
-        );
-    })
-    .await;
-}
-
 /// A `DocType Action` written through the generic resource path must drop the
 /// cached `/api/doctype/meta` payload, not only the effective-metadata merge.
 ///
@@ -249,6 +177,7 @@ async fn a_custom_link_field_link_filters_reaches_effective_meta() {
 /// it carries no actions, so a stale cache would keep the new row invisible.
 #[tokio::test]
 async fn an_action_written_through_the_doctype_invalidates_the_dyn_meta_cache() {
+    let _lock = crate::test_support::process_lock();
     register_probe();
     ferris_schema::doctypes::register_doctypes();
     let pool = pool().await;

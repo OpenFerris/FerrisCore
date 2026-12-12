@@ -31,6 +31,7 @@ mod permissions;
 mod scripting;
 mod system;
 mod views;
+mod workflows;
 mod workspace;
 mod workspace_assets;
 
@@ -52,6 +53,9 @@ pub use system::deleted_document_meta;
 pub use views::{
     calendar_view_meta, dashboard_meta, dashboard_widget_meta, kanban_board_meta, list_filter_meta,
     page_meta, report_meta, widget_meta, widget_param_meta,
+};
+pub use workflows::{
+    workflow_capability_meta, workflow_meta, workflow_state_meta, workflow_transition_meta,
 };
 pub use workspace::{
     workspace_chart_meta, workspace_custom_block_meta, workspace_link_meta, workspace_meta,

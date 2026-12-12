@@ -1,17 +1,17 @@
 //! Ferris Document - Document model, lifecycle, and validation
 
-pub mod activity;
-pub mod assignments;
-pub mod attachments;
-pub mod auth;
+mod activity;
+mod assignments;
+mod attachments;
+mod auth;
 pub mod crud;
-pub mod cursor;
+mod cursor;
 pub mod doctypes;
-pub mod document;
-pub mod engagement;
+mod document;
+mod engagement;
 pub mod engine;
 pub mod filters;
-pub mod list_sql;
+mod list_sql;
 pub mod naming;
 pub(crate) mod runtime;
 pub mod sharing;
@@ -49,10 +49,12 @@ pub use sharing::{DocShare, ShareAuthorizer, ShareManager, SharePermission};
 pub use validation::{is_valid_email, is_valid_phone, is_valid_url, validate_field};
 pub use versioning::{
     ChangeType, DocumentVersion, RetentionAnchor, VersionManager, purge_expired_versions,
+    row_to_version,
 };
 pub use workflow::{
     StateStyle, TransitionOutcome, Workflow, WorkflowCondition, WorkflowEngine, WorkflowEvent,
-    WorkflowState, WorkflowTransition, global_workflow_engine,
+    WorkflowState, WorkflowStore, WorkflowTransition, base_workflow, ensure_base_capabilities,
+    global_workflow_engine, reload as reload_workflows, save as save_workflow,
 };
 
 /// The schema-of-schema DocTypes (`DocType`, `DocField`), owned by the document

@@ -215,6 +215,50 @@ pub(super) async fn amend(
     }
 }
 
+pub(super) async fn workflow_action(
+    State(state): State<Arc<ApiState>>,
+    Path((doctype, name, action)): Path<(String, String, String)>,
+    Query(version): Query<VersionQuery>,
+    Json(_body): Json<Value>,
+) -> Response {
+    match DocStore::apply_workflow_action(
+        &state.pool,
+        &doctype,
+        &name,
+        &action,
+        version.expected_version.as_deref(),
+    )
+    .await
+    {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => match &e {
+            ferris_core::Error::Workflow(wf) => {
+                let status = match wf {
+                    ferris_core::WorkflowError::NotFound(_) => axum::http::StatusCode::NOT_FOUND,
+                    ferris_core::WorkflowError::AlreadyExists(_)
+                    | ferris_core::WorkflowError::InvalidTransition { .. } => {
+                        axum::http::StatusCode::CONFLICT
+                    }
+                    _ => axum::http::StatusCode::BAD_REQUEST,
+                };
+                (
+                    status,
+                    Json(crate::types::ApiError::new(
+                        status
+                            .canonical_reason()
+                            .unwrap_or("error")
+                            .to_lowercase()
+                            .replace(' ', "_"),
+                        e.to_string(),
+                    )),
+                )
+                    .into_response()
+            }
+            _ => error_response(e),
+        },
+    }
+}
+
 /// `POST /api/resource/{doctype}/restore/{token}` — restore a soft-deleted
 /// document from `Deleted Document` while its original name is free.
 pub(super) async fn restore(

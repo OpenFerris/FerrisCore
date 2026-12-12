@@ -1,58 +1,57 @@
 //! Ferris API - generic REST layer over the JSON document store.
 
-pub mod action;
+mod action;
 pub mod activity;
-pub mod aggregate;
-pub mod api_keys;
+mod aggregate;
+mod api_keys;
 pub mod app_metadata;
-pub mod auth_sessions;
+mod auth_sessions;
 pub mod authz;
-pub mod collab;
-pub mod core_doctypes;
-pub mod custom_docperm;
-pub mod customization;
-pub mod dashboard_layout;
-pub mod dashboard_layout_doc;
-pub mod dashboard_settings;
+mod collab;
+mod custom_docperm;
+mod customization;
+mod dashboard_layout;
+mod dashboard_layout_doc;
+mod dashboard_settings;
 pub mod dashboards;
 pub mod data;
-pub mod desired_state;
+mod desired_state;
 pub mod desk;
-pub mod doc_meta;
-pub mod doctype_admin;
+mod doc_meta;
+mod doctype_admin;
 pub mod doctypes;
-pub mod engagement;
+mod engagement;
 pub mod form_tours;
-pub mod graphql;
-pub mod invitation;
-pub mod log;
+mod graphql;
+mod invitation;
+mod log;
 pub mod method;
-pub mod mfa;
-pub mod module;
+mod mfa;
+mod module;
 pub mod notifications;
 pub mod notify;
 pub mod oauth;
-pub mod openapi;
+mod openapi;
 pub mod panel;
-pub mod password_policy;
-pub mod permission_admin;
-pub mod preferences;
-pub mod recovery;
+mod password_policy;
+mod permission_admin;
+mod preferences;
+mod recovery;
 pub mod report_filters;
 pub mod router;
-pub mod rpc;
-pub mod seed;
+mod rpc;
+mod seed;
 pub(crate) mod service;
-pub mod session;
+mod session;
 pub mod shutdown;
-pub mod site;
+mod site;
 pub mod store;
 pub mod tags;
-pub mod themes;
+mod themes;
 pub mod types;
-pub mod ui;
+mod ui;
 pub mod widgets;
-pub mod workspace_pages;
+mod workspace_pages;
 pub mod workspace_store;
 pub mod workspaces;
 
@@ -64,7 +63,6 @@ pub use collab::{
     add_assignment, add_attachment, add_share, list_assignments, list_attachments, list_shares,
     remove_assignment, remove_attachment, remove_share,
 };
-pub use core_doctypes::register_core_doctypes;
 pub use customization::{
     delete_custom_field, delete_property_setter, ensure_can_customize, export_customization,
     get_customization, put_custom_field, put_property_setter, read_customization,
@@ -72,6 +70,7 @@ pub use customization::{
 };
 pub use desired_state::{DesiredState, DesiredStateStore, PublishOutcome};
 pub use desk::{modules, search};
+pub use doctypes::register_doctypes;
 pub use engagement::{add_comment, engagement, list_comments, toggle_like};
 pub use graphql::{GraphQlError, GraphQlRequest, GraphQlResponse, execute_query};
 pub use invitation::{accept_invitation, create_invitation, delete_invitation, list_invitations};

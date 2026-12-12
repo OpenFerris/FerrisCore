@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ferris_core::{DocStatus, Result as CoreResult, Value};
 use ferris_db::Db;
-use ferris_schema::registry::get_doctype;
+use ferris_schema::get_doctype;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 
@@ -91,7 +91,7 @@ pub trait Document: Send + Sync + Debug + Serialize + for<'de> Deserialize<'de> 
 /// Extension trait for Document with convenience methods
 pub trait DocumentExt: Document {
     /// Get the DocType metadata
-    fn meta() -> Option<std::sync::Arc<ferris_schema::registry::DoctypeMeta>> {
+    fn meta() -> Option<std::sync::Arc<ferris_schema::DoctypeMeta>> {
         get_doctype(Self::DOCTYPE)
     }
 

@@ -22,7 +22,7 @@
 
 use ferris_core::{Error, Result, SchemaError, SerializationError, Value};
 use ferris_db::Db;
-use ferris_schema::registry::DoctypeMeta;
+use ferris_schema::DoctypeMeta;
 
 use crate::engine::{DocumentEngine, EngineContext};
 

@@ -12,7 +12,7 @@ use std::str::FromStr;
 pub(super) fn validate_currency(
     field_name: &str,
     value: &Value,
-    field_meta: &ferris_schema::registry::FieldMeta,
+    field_meta: &ferris_schema::FieldMeta,
 ) -> Result<()> {
     let num = decimal_value(field_name, value)?;
 
@@ -62,7 +62,7 @@ fn decimal_value(field_name: &str, value: &Value) -> Result<Decimal> {
 pub(super) fn validate_link(
     field_name: &str,
     value: &Value,
-    field_meta: &ferris_schema::registry::FieldMeta,
+    field_meta: &ferris_schema::FieldMeta,
 ) -> Result<()> {
     // Existence is a database fact, so it is checked by the engine after the
     // synchronous field rules (`engine::support::links::validate_links`), once
@@ -79,7 +79,7 @@ pub(super) fn validate_link(
 pub(super) fn validate_select(
     field_name: &str,
     value: &Value,
-    field_meta: &ferris_schema::registry::FieldMeta,
+    field_meta: &ferris_schema::FieldMeta,
 ) -> Result<()> {
     if let Some(select_value) = value.as_str() {
         if let Some(options) = &field_meta.options {
@@ -151,7 +151,7 @@ pub(super) fn validate_url(field_name: &str, value: &Value) -> Result<()> {
 pub(super) fn validate_number(
     field_name: &str,
     value: &Value,
-    field_meta: &ferris_schema::registry::FieldMeta,
+    field_meta: &ferris_schema::FieldMeta,
 ) -> Result<()> {
     // A7: this used to be a no-op once a value parsed as f64 — `min_value`,
     // `max_value` and `precision` were never checked, so a `Float` with
@@ -263,7 +263,7 @@ fn check_range(field_name: &str, num: f64, min: Option<f64>, max: Option<f64>) -
 
 /// The field's declared `min_value`/`max_value` as numbers. An absent or
 /// unparsable declaration yields `None` and never invents a bound.
-fn declared_bounds(field_meta: &ferris_schema::registry::FieldMeta) -> (Option<f64>, Option<f64>) {
+fn declared_bounds(field_meta: &ferris_schema::FieldMeta) -> (Option<f64>, Option<f64>) {
     let parse = |raw: &Option<String>| {
         raw.as_deref()
             .and_then(|raw| raw.trim().parse::<f64>().ok())
@@ -274,7 +274,7 @@ fn declared_bounds(field_meta: &ferris_schema::registry::FieldMeta) -> (Option<f
 pub(super) fn validate_integer(
     field_name: &str,
     value: &Value,
-    field_meta: &ferris_schema::registry::FieldMeta,
+    field_meta: &ferris_schema::FieldMeta,
 ) -> Result<()> {
     // DOC3: this used to do range checks *inside* `if let Some(num) =
     // value.as_i64()`, so anything `as_i64` could not read — `"abc"`, `true`,
@@ -422,7 +422,7 @@ fn approximately_equal(a: f64, b: f64) -> bool {
 pub(super) fn validate_percent(
     field_name: &str,
     value: &Value,
-    field_meta: &ferris_schema::registry::FieldMeta,
+    field_meta: &ferris_schema::FieldMeta,
 ) -> Result<()> {
     validate_number(field_name, value, field_meta)
 }
@@ -436,7 +436,7 @@ pub(super) fn validate_percent(
 pub(super) fn validate_rating(
     field_name: &str,
     value: &Value,
-    field_meta: &ferris_schema::registry::FieldMeta,
+    field_meta: &ferris_schema::FieldMeta,
 ) -> Result<()> {
     let num = number_value(field_name, value)?;
     let (min, max) = declared_bounds(field_meta);
@@ -450,7 +450,7 @@ pub(super) fn validate_rating(
 pub(super) fn validate_duration(
     field_name: &str,
     value: &Value,
-    field_meta: &ferris_schema::registry::FieldMeta,
+    field_meta: &ferris_schema::FieldMeta,
 ) -> Result<()> {
     // `as f64` is the only conversion Rust offers from `i64`, and it is
     // exact here: a duration beyond 2^53 seconds (≈285 million years) would

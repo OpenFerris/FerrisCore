@@ -1,6 +1,7 @@
 use super::super::support::*;
 use super::super::*;
-use super::workflow::{enforce_state_edit, resolve_workflow_update};
+use super::naming::ensure_naming_field_stable;
+use super::workflow::{enforce_state_edit, enforce_write_capability, resolve_workflow_update};
 use ferris_core::hooks::HookPoint;
 use ferris_core::permissions::Permission;
 use ferris_core::{Result, Value};
@@ -237,6 +238,9 @@ impl DocumentEngine {
         // DOC-09: a state whose `allow_edit` does not name one of the caller's
         // roles locks the document's data; only the workflow move is accepted.
         enforce_state_edit(ctx, &stored, &incoming_fields)?;
+        // B1: a state without the `write` capability locks data edits unless the
+        // field is `allow_on_submit` (or the body only moves the workflow).
+        enforce_write_capability(ctx, ctx.meta, &stored, &incoming_fields)?;
         reject_system_overrides(
             &incoming_fields,
             &stored,
@@ -352,6 +356,12 @@ impl DocumentEngine {
 
         run_hooks(ctx, name, &mut document, false, HookPoint::Validate).await?;
         run_hooks(ctx, name, &mut document, false, HookPoint::BeforeSave).await?;
+
+        // A `Field`-named document has one identifier: its primary key is the
+        // value of the naming field. While the two still coincide, editing the
+        // field would split them into two identities; a rename is the supported
+        // way to move it (and `rename` keeps the field in step).
+        ensure_naming_field_stable(ctx, name, &stored, &document)?;
 
         // Update-only metadata rules: a `set_only_once` value and a field made
         // read-only by `read_only_depends_on` are compared against the stored
@@ -674,6 +684,8 @@ mod tests {
             allow_edit: allow_edit.iter().map(|role| (*role).to_string()).collect(),
             allowed_actions: Vec::new(),
             auto_assign: None,
+            capabilities: Vec::new(),
+            color: None,
         }
     }
 
@@ -700,6 +712,8 @@ mod tests {
                 condition: None,
                 required_fields: Vec::new(),
                 notify: false,
+                label: None,
+                capability: None,
             }],
         });
     }
