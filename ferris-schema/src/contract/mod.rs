@@ -37,6 +37,7 @@ pub mod site;
 pub mod style;
 pub mod theme;
 pub mod ui;
+pub mod workflow;
 
 pub use activity::{ActivityEntry, ActivityKind};
 pub use collaboration::{Assignment, Attachment, Share};
@@ -72,6 +73,7 @@ pub use ui::{
     UiExtension, UiFeed, Website, WebsiteRoute, WidgetDef, WidgetInstance, WidgetParam,
     revision_of,
 };
+pub use workflow::{WorkflowSpec, WorkflowStateSpec, WorkflowTransitionSpec};
 
 /// Humanize an underscore/kebab identifier ("sales_order" -> "Sales Order").
 ///

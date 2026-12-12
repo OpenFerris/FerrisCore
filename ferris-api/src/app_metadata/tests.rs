@@ -759,3 +759,60 @@ async fn create_site_action(db: &Db, name: &str, doctype: &str) {
         .await
         .expect("the site action is inserted");
 }
+
+#[tokio::test]
+async fn a_workflow_fixture_registers_after_apply() {
+    let _lock = crate::test_support::process_lock();
+    register_framework_doctypes();
+
+    let world = TempWorld::new("workflow-fixture");
+    let doctype = unique("Workflow Probe");
+    world.write("doctypes/probe.json", &doctype_json(&doctype, ""));
+    world.write(
+        "fixtures/workflows.json",
+        &format!(
+            r#"{{
+                "doctype": "Workflow",
+                "records": [
+                    {{
+                        "name": "Probe Flow",
+                        "doctype": "{doctype}",
+                        "initial_state": "Draft",
+                        "is_active": 1,
+                        "states": [
+                            {{ "state": "Draft", "doc_status": "draft",
+                               "capabilities": ["write", "submit"] }},
+                            {{ "state": "Approved", "doc_status": "submitted" }}
+                        ],
+                        "transitions": [
+                            {{ "action": "Approve", "from_state": "Draft", "to_state": "Approved" }}
+                        ]
+                    }}
+                ]
+            }}"#
+        ),
+    );
+
+    let db = ferris_db::memory_db().await.expect("open the database");
+    let bundle = load(&world.root).expect("the workflow fixture tree loads");
+    validate(&bundle).expect("the bundle is valid");
+    apply(&db, &bundle)
+        .await
+        .expect("the workflow fixture applies");
+
+    let registered = ferris_document::global_workflow_engine()
+        .get(&doctype)
+        .expect("the workflow is registered after apply");
+    assert_eq!(registered.name, "Probe Flow");
+
+    let meta = crate::doc_meta::effective_dyn_meta(&db, &doctype)
+        .await
+        .expect("the metadata reads")
+        .expect("the doctype is registered");
+    assert_eq!(
+        meta.workflow_spec
+            .expect("the Desk receives the workflow")
+            .name,
+        "Probe Flow"
+    );
+}

@@ -37,7 +37,11 @@ pub async fn effective_dyn_meta(pool: &Db, doctype: &str) -> Result<Option<DynMe
     let Some(meta) = effective_meta(pool, doctype).await? else {
         return Ok(None);
     };
-    ferris_schema::dyn_meta(pool, &meta).await.map(Some)
+    let mut payload = ferris_schema::dyn_meta(pool, &meta).await?;
+    payload.workflow_spec = ferris_document::global_workflow_engine()
+        .get(doctype)
+        .map(|workflow| workflow.to_spec());
+    Ok(Some(payload))
 }
 
 pub use ferris_schema::{doc_actions, doc_links, permission_types};

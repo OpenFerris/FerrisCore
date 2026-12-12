@@ -263,3 +263,6 @@
 "desk.website.flag_multiple" = "multiple"
 "desk.website.flag_edit" = "editable"
 "desk.website.flag_list" = "list"
+
+# Workflow
+"components.form.workflow.group" = "Workflow"

@@ -18,6 +18,18 @@ fn test_format_series_with_date() {
     assert!(name.ends_with("00007"), "{name}");
 }
 
+/// The year plus a four-digit counter is the shape an app can use for a
+/// human-facing order number: `PT-2026-0001`. The dots are separators; the
+/// hyphens are literal.
+#[test]
+fn test_format_series_with_full_year_and_four_digits() {
+    let year = Utc::now().format("%Y").to_string();
+    assert_eq!(
+        format_series("PT-.YYYY-.####", 1),
+        format!("PT-{year}-0001")
+    );
+}
+
 /// A dot-separated Expression concatenates its parts without an extra
 /// separator (Frappe's `parse_naming_series` appends each part directly);
 /// the literal hyphens in the pattern are what produce the final dashes.

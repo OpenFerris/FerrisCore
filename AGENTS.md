@@ -145,6 +145,17 @@ One taxonomy in `ferris-core/src/error.rs`. Domain errors are `thiserror`.
 repository). Classify each external failure exactly once at the boundary;
 `ferris-db/src/error.rs::classify` is the model.
 
+### The public app contract has a skill
+
+The metadata and engine semantics in this workspace — `FIELDTYPES`,
+`DoctypeMeta`/`FieldMeta`, naming, permissions, validation and the document/data
+operations — are what Ferris apps program against. They are documented under
+`../FerrisDocs/src/content/docs/` and summarised for agents in
+`../FerrisDocs/skills/ferris-apps/`. A change to any of those semantics updates
+the matching page **and** the skill in the same change. The skill is never
+allowed to drift from this code: if it does, the code wins and the skill is
+corrected.
+
 ### File size and modular layout
 
 - Any hand-written source file above **600 lines** must be split in the same
@@ -218,6 +229,7 @@ Run everything inside the dev container.
 | Typecheck | `cargo check --workspace --all-targets` | always |
 | Tests | `cargo test --workspace -j 2` | always |
 | Crate lint | `cargo clippy -p <crate> --all-targets -- -D warnings` | when touching one crate |
+| App skill | reread `../FerrisDocs/skills/ferris-apps/` against the changed semantics | when metadata, naming, permissions, validation or data semantics change |
 | Diff review | `git diff` | always — reread your own diff |
 
 Notes:
@@ -326,6 +338,7 @@ container and their result, and anything left unverified or knowingly skipped.
 | `../FerrisFramework/AGENTS.md` | Contract for Desk, verticals, wasm host, server and CLI. |
 | `../FerrisFramework/VERSIONING.md` | One-version policy and release checklist. |
 | `../FerrisDocs/` | Public documentation site (Astro + Starlight, Spanish prose). |
+| `../FerrisDocs/skills/ferris-apps/` | Agent skill for building Ferris apps; it mirrors the metadata, naming, permissions and data semantics of this workspace. |
 
 ---
 
@@ -345,6 +358,9 @@ container and their result, and anything left unverified or knowingly skipped.
       split).
 - [ ] If the API manifest or a vertical seam changed, the Framework PR exists
       and its CI checks out this branch.
+- [ ] If the metadata, naming, permissions, validation or data semantics
+      changed, `../FerrisDocs/skills/ferris-apps/` was updated in the same
+      change.
 - [ ] `git diff` reread; no `cargo clean`, no host artifacts, no `target/` noise.
 - [ ] If context was compacted: the summary keeps the task, the no-re-exploration
 - [ ] No legacy shim, alias or "keep the old name" field: what the change

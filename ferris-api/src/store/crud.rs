@@ -278,6 +278,9 @@ impl DocStore {
             .create(&context(doctype, &naming_series, meta.as_ref()), data)
             .await?;
         invalidate_meta_after_write(doctype);
+        if doctype == "Workflow" {
+            ferris_document::reload_workflows(pool).await?;
+        }
         if let Some(name) = value.get("name").and_then(Value::as_str) {
             crate::notify::notify_doc_insert(doctype, name, &value);
         }
@@ -315,6 +318,9 @@ impl DocStore {
             .update(&ctx, name, data)
             .await?;
         invalidate_meta_after_write(doctype);
+        if doctype == "Workflow" {
+            ferris_document::reload_workflows(pool).await?;
+        }
         // The changed-field diff is not available here; the emitted event still
         // carries the full new document so subscribers can re-render.
         crate::notify::notify_doc_update(doctype, name, &value, &Value::Null, &Value::Null);
@@ -392,6 +398,9 @@ impl DocStore {
         }
         DocumentEngine::new(pool.clone()).delete(&ctx, name).await?;
         invalidate_meta_after_write(doctype);
+        if doctype == "Workflow" {
+            ferris_document::reload_workflows(pool).await?;
+        }
         // The document is gone, so its own activity feed is no longer readable
         // (the endpoint gates on `Read`); the engine recorded the tombstone in
         // the delete transaction, so a later re-creation keeps a continuous

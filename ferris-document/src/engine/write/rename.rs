@@ -94,6 +94,19 @@ impl DocumentEngine {
                 "only a draft document can be renamed".to_string(),
             )));
         }
+        if let Some(workflow) = crate::workflow::global_workflow_engine().get(&ctx.doctype) {
+            let state_name = existing
+                .get("workflow_state")
+                .and_then(Value::as_str)
+                .filter(|state| !state.is_empty())
+                .unwrap_or(workflow.initial_state.as_str());
+            if !workflow.allows(state_name, "rename") {
+                return Err(Error::Validation(ValidationError::Invalid(format!(
+                    "`{}` is not renamable from workflow state `{}`",
+                    ctx.doctype, state_name
+                ))));
+            }
+        }
         // A no-op rename still authorizes: the caller is reading a document it
         // asked to rename, and pretending otherwise would make `rename` the one
         // read path with no permission check.
@@ -132,6 +145,19 @@ impl DocumentEngine {
 
         let now = chrono::Utc::now().timestamp();
         document.set("name".to_string(), Value::from(new_name));
+        // A `Field`-named document keeps one identifier: its key is the naming
+        // field, so a rename moves both. Only when the stored key was that
+        // field's value; a legacy row whose name is a UUID keeps its business
+        // code untouched.
+        if ctx.naming_type == NamingType::Field
+            && let Some(field) = ctx.naming_field.as_deref()
+            && document
+                .get(field)
+                .and_then(Value::as_str)
+                .is_some_and(|value| value == old)
+        {
+            document.set(field.to_string(), Value::from(new_name));
+        }
         document.set("modified".to_string(), Value::from(rfc3339(now)?));
         if let Some(user) = ctx.user.as_ref() {
             document.set("modified_by".to_string(), Value::from(user.id.clone()));

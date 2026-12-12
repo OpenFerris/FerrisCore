@@ -111,6 +111,158 @@ async fn field_naming_reads_the_declared_field() {
     ));
 }
 
+/// Once a `Field`-named document's key equals its field value, the two are one
+/// identifier: editing the field is refused and a rename is the supported way
+/// to move it. Other fields stay editable.
+#[tokio::test]
+async fn a_field_named_key_cannot_be_edited_away() {
+    let engine = engine().await;
+    let meta = DoctypeMeta {
+        name: "FieldNamedItem".to_string(),
+        fields: vec![
+            field_meta("code", "Data", 0),
+            field_meta("title", "Data", 0),
+        ],
+        ..Default::default()
+    };
+    let ctx = EngineContext::new("FieldNamedItem", "")
+        .with_naming(
+            ferris_schema::contract::NamingType::Field,
+            Some("code".to_string()),
+        )
+        .with_meta(&meta)
+        .allow_anonymous(true);
+    engine
+        .create(&ctx, ferris_core::value!({ "code": "SKU-7", "title": "a" }))
+        .await
+        .unwrap();
+
+    let err = engine
+        .update(&ctx, "SKU-7", ferris_core::value!({ "code": "SKU-8" }))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Validation(_)), "{err:?}");
+    assert!(err.to_string().contains("rename"), "{err}");
+
+    let updated = engine
+        .update(&ctx, "SKU-7", ferris_core::value!({ "title": "b" }))
+        .await
+        .unwrap();
+    assert_eq!(updated.get("title").and_then(Value::as_str), Some("b"));
+    assert_eq!(updated.get("name").and_then(Value::as_str), Some("SKU-7"));
+}
+
+/// A legacy row whose key is a UUID keeps its field as ordinary data: the guard
+/// only applies while `name` is actually the field value.
+#[tokio::test]
+async fn a_legacy_field_named_document_can_still_change_its_field() {
+    let engine = engine().await;
+    let meta = DoctypeMeta {
+        name: "LegacyFieldItem".to_string(),
+        fields: vec![
+            field_meta("code", "Data", 0),
+            field_meta("title", "Data", 0),
+        ],
+        ..Default::default()
+    };
+    let ctx = EngineContext::new("LegacyFieldItem", "")
+        .with_naming(
+            ferris_schema::contract::NamingType::Field,
+            Some("code".to_string()),
+        )
+        .with_meta(&meta)
+        .allow_anonymous(true);
+    engine
+        .create(
+            &ctx,
+            ferris_core::value!({ "name": "uuid-key", "code": "C-1", "title": "a" }),
+        )
+        .await
+        .unwrap();
+
+    let updated = engine
+        .update(&ctx, "uuid-key", ferris_core::value!({ "code": "C-2" }))
+        .await
+        .unwrap();
+    assert_eq!(updated.get("code").and_then(Value::as_str), Some("C-2"));
+}
+
+/// A rename moves both halves of a `Field`-named identity, so the document
+/// never ends up with the new key and the old code.
+#[tokio::test]
+async fn rename_moves_the_field_naming_with_the_key() {
+    let engine = engine().await;
+    let meta = DoctypeMeta {
+        name: "NamingFieldRename".to_string(),
+        allow_rename: true,
+        fields: vec![
+            field_meta("code", "Data", 0),
+            field_meta("title", "Data", 0),
+        ],
+        ..Default::default()
+    };
+    let ctx = EngineContext::new("NamingFieldRename", "")
+        .with_naming(
+            ferris_schema::contract::NamingType::Field,
+            Some("code".to_string()),
+        )
+        .with_meta(&meta)
+        .allow_anonymous(true);
+    engine
+        .create(&ctx, ferris_core::value!({ "code": "C-1", "title": "a" }))
+        .await
+        .unwrap();
+
+    let renamed = engine.rename(&ctx, "C-1", "C-2").await.unwrap();
+    assert_eq!(renamed.get("name").and_then(Value::as_str), Some("C-2"));
+    assert_eq!(renamed.get("code").and_then(Value::as_str), Some("C-2"));
+
+    let err = engine
+        .update(&ctx, "C-2", ferris_core::value!({ "code": "C-3" }))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Validation(_)), "{err:?}");
+}
+
+/// An amended `Field`-named copy is a new identity: its `NAME-<n>` key and the
+/// naming field move together.
+#[tokio::test]
+async fn an_amended_field_named_copy_moves_its_field() {
+    let engine = engine().await;
+    let meta = DoctypeMeta {
+        name: "NamingFieldAmend".to_string(),
+        is_submittable: true,
+        fields: vec![
+            field_meta("code", "Data", 0),
+            field_meta("title", "Data", 0),
+        ],
+        ..Default::default()
+    };
+    let ctx = EngineContext::new("NamingFieldAmend", "")
+        .with_naming(
+            ferris_schema::contract::NamingType::Field,
+            Some("code".to_string()),
+        )
+        .with_meta(&meta)
+        .allow_anonymous(true);
+    engine
+        .create(&ctx, ferris_core::value!({ "code": "A-1", "title": "a" }))
+        .await
+        .unwrap();
+    engine
+        .set_docstatus(&ctx, "A-1", DocStatus::Submitted)
+        .await
+        .unwrap();
+    engine
+        .set_docstatus(&ctx, "A-1", DocStatus::Cancelled)
+        .await
+        .unwrap();
+
+    let copy = engine.amend(&ctx, "A-1").await.unwrap();
+    assert_eq!(copy.get("name").and_then(Value::as_str), Some("A-1-1"));
+    assert_eq!(copy.get("code").and_then(Value::as_str), Some("A-1-1"));
+}
+
 /// "By Naming Series field": the pattern comes from the document itself, so
 /// two documents of the same DocType may follow different series.
 #[tokio::test]

@@ -108,6 +108,7 @@ pub(crate) fn register_common_doctypes() {
         ("AuthorizeFirstProbe", &["title"][..]),
         ("AuthorizeFirstUpdateProbe", &["title"][..]),
         ("SuppressProbe", &["title"][..]),
+        ("WorkflowInsertDoc", &["title"][..]),
     ] {
         ferris_schema::register_doctype(simple(name, fields));
     }

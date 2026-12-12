@@ -133,9 +133,69 @@ fn is_empty_value(value: &Value) -> bool {
 /// `__unsaved` and `parent.<field>` into an explicit
 /// [`ferris_schema::rules::RuleErrorKind::Unsupported`] → `ValidationError::Invalid`,
 /// which is the fail-closed policy, not a silent `false`.
+
+/// Whether `doctype`'s current workflow state (or the absence of a workflow)
+/// advertises `capability`. Mirrors `crate::engine::write::workflow::allows_capability`
+/// without depending on the private `engine::write` module path.
+fn capability_allowed(doctype: &str, document: &Value, capability: &str) -> bool {
+    let Some(workflow) = crate::workflow::global_workflow_engine().get(doctype) else {
+        return true;
+    };
+    let state_name = document
+        .get("workflow_state")
+        .and_then(Value::as_str)
+        .filter(|state| !state.is_empty())
+        .unwrap_or(workflow.initial_state.as_str());
+    workflow.allows(state_name, capability)
+}
+
+/// A source of extra facts for a condition evaluation.
+///
+/// The document's own fields are always consulted first; `extra` only supplies
+/// facts the document does not carry itself (`__cap_write`, `__cap_delete`,
+/// ...). A `HashMap` or any closure returning `Option<Value>` both qualify, so
+/// callers can either pre-build the capability map or compute it lazily.
+pub trait ExtraLookup {
+    fn get_extra(&self, name: &str) -> Option<Value>;
+}
+
+impl ExtraLookup for Option<&HashMap<String, Value>> {
+    fn get_extra(&self, name: &str) -> Option<Value> {
+        self.and_then(|map| map.get(name).cloned())
+    }
+}
+
+impl ExtraLookup for &HashMap<String, Value> {
+    fn get_extra(&self, name: &str) -> Option<Value> {
+        self.get(name).cloned()
+    }
+}
+
+impl<F> ExtraLookup for F
+where
+    F: Fn(&str) -> Option<Value>,
+{
+    fn get_extra(&self, name: &str) -> Option<Value> {
+        self(name)
+    }
+}
+
 #[allow(clippy::result_large_err)] // the crate-wide error taxonomy; boxing it would leak
-fn evaluate_condition(document: &Value, expression: &str, fieldname: &str) -> Result<bool> {
-    let lookup = |name: &str| document.get(name).map(rule_value);
+pub(crate) fn evaluate_condition<E>(
+    document: &Value,
+    expression: &str,
+    fieldname: &str,
+    extra: E,
+) -> Result<bool>
+where
+    E: ExtraLookup,
+{
+    let lookup = |name: &str| {
+        if let Some(value) = document.get(name) {
+            return Some(rule_value(value));
+        }
+        extra.get_extra(name).map(|v| rule_value(&v))
+    };
     evaluate_rule_with(expression, &lookup, &RuleContext::default()).map_err(|error| {
         Error::Validation(ValidationError::Invalid(format!(
             "field `{fieldname}` has an invalid condition `{expression}`: {error}"
@@ -156,6 +216,17 @@ fn evaluate_condition(document: &Value, expression: &str, fieldname: &str) -> Re
 /// and `ValidationError::Invalid` when the expression cannot be parsed.
 #[allow(clippy::result_large_err)] // the crate-wide error taxonomy; boxing it would leak
 pub fn validate_mandatory_conditions(meta: &DoctypeMeta, document: &Value) -> Result<()> {
+    // B1: the capability facts come from the registered workflow (if any).
+    // Without a workflow `allows_capability` is true for every capability, so
+    // the base behaviour is preserved.
+    let extra = |name: &str| -> Option<Value> {
+        if let Some(capability) = name.strip_prefix("__cap_") {
+            return Some(Value::Bool(capability_allowed(
+                &meta.name, document, capability,
+            )));
+        }
+        None
+    };
     for field in &meta.fields {
         let Some(expression) = field
             .mandatory_depends_on
@@ -164,7 +235,7 @@ pub fn validate_mandatory_conditions(meta: &DoctypeMeta, document: &Value) -> Re
         else {
             continue;
         };
-        let active = evaluate_condition(document, expression, &field.fieldname)?;
+        let active = evaluate_condition(document, expression, &field.fieldname, &extra)?;
         if !active {
             continue;
         }
@@ -224,7 +295,15 @@ pub fn validate_update_rules(
         else {
             continue;
         };
-        let active = evaluate_condition(document, expression, &field.fieldname)?;
+        let extra = |name: &str| -> Option<Value> {
+            if let Some(capability) = name.strip_prefix("__cap_") {
+                return Some(Value::Bool(capability_allowed(
+                    &meta.name, document, capability,
+                )));
+            }
+            None
+        };
+        let active = evaluate_condition(document, expression, &field.fieldname, &extra)?;
         if active && changed {
             return Err(Error::Validation(ValidationError::Invalid(format!(
                 "`{}` is read-only while `{expression}` holds \

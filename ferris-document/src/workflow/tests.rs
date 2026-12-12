@@ -14,6 +14,8 @@ fn sample() -> Workflow {
                 allow_edit: vec!["Sales User".into()],
                 allowed_actions: vec![],
                 auto_assign: None,
+                capabilities: Vec::new(),
+                color: None,
             },
             WorkflowState {
                 state: "Approved".into(),
@@ -23,6 +25,8 @@ fn sample() -> Workflow {
                 allow_edit: vec![],
                 allowed_actions: vec![],
                 auto_assign: None,
+                capabilities: Vec::new(),
+                color: None,
             },
             WorkflowState {
                 state: "Rejected".into(),
@@ -32,6 +36,8 @@ fn sample() -> Workflow {
                 allow_edit: vec![],
                 allowed_actions: vec![],
                 auto_assign: None,
+                capabilities: Vec::new(),
+                color: None,
             },
         ],
         transitions: vec![
@@ -44,6 +50,8 @@ fn sample() -> Workflow {
                 condition: None,
                 required_fields: vec![],
                 notify: false,
+                label: None,
+                capability: None,
             },
             WorkflowTransition {
                 name: None,
@@ -57,6 +65,8 @@ fn sample() -> Workflow {
                 }),
                 required_fields: vec![],
                 notify: false,
+                label: None,
+                capability: None,
             },
         ],
     }
@@ -193,13 +203,61 @@ fn a_rejected_registration_keeps_the_first_workflow() {
     let first = sample();
     engine.register(first).unwrap();
 
-    // Same doctype, different name and a different initial state.
+    // Same doctype, different name. The duplicate is rejected before the
+    // incumbent can be replaced.
     let mut clash = sample();
     clash.name = "Shadow".to_string();
-    clash.initial_state = "Approved".to_string();
     assert!(engine.register(clash).is_err());
 
     let stored = engine.get("Sales Order").expect("the first workflow stays");
     assert_eq!(stored.name, "Order Approval");
     assert_eq!(stored.initial_state, "Draft");
+}
+
+#[test]
+fn validation_rejects_unreachable_states_and_a_non_draft_entry() {
+    assert!(sample().validate().is_ok());
+
+    let mut missing = sample();
+    missing.initial_state = "Missing".to_string();
+    assert!(missing.validate().is_err());
+
+    let mut submitted = sample();
+    submitted.initial_state = "Approved".to_string();
+    assert!(submitted.validate().is_err());
+
+    let mut unreachable = sample();
+    unreachable.transitions[0].to_state = "Missing".to_string();
+    assert!(unreachable.validate().is_err());
+
+    let mut duplicate = sample();
+    duplicate.states[1].state = "Draft".to_string();
+    assert!(duplicate.validate().is_err());
+}
+
+#[test]
+fn replace_owner_updates_only_its_own_set() {
+    let engine = WorkflowEngine::new();
+    let mut first = sample();
+    first.name = "First".to_string();
+    engine.replace_owner("app-a", vec![first]).unwrap();
+    assert_eq!(engine.owner_of("Sales Order").as_deref(), Some("app-a"));
+
+    // The same app replaces its own definition.
+    let mut second = sample();
+    second.name = "Second".to_string();
+    engine.replace_owner("app-a", vec![second]).unwrap();
+    assert_eq!(engine.get("Sales Order").unwrap().name, "Second");
+
+    // Another app cannot take the doctype.
+    assert!(engine.replace_owner("app-b", vec![sample()]).is_err());
+    assert_eq!(engine.owner_of("Sales Order").as_deref(), Some("app-a"));
+
+    // Removing the file removes the app's workflow, not the native ones.
+    engine.replace_owner("app-a", Vec::new()).unwrap();
+    assert!(engine.get("Sales Order").is_none());
+
+    engine.register(sample()).unwrap();
+    assert!(engine.replace_owner("app-a", vec![sample()]).is_err());
+    assert_eq!(engine.owner_of("Sales Order"), None);
 }

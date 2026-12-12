@@ -1,18 +1,20 @@
 //! App metadata declared in files.
 //!
 //! A plugin's durable metadata lives in its world, `plugins/<app>/`, not in its
-//! WASM descriptor: `doctypes/`, `fixtures/`, `hooks.json`, `reports/`,
-//! `print_formats/`, `server_scripts/`, `client_scripts/` and `actions/`. This
-//! module is the Core half of that contract:
+//! WASM descriptor: `doctypes/`, `fixtures/` (including `Workflow` DocType
+//! rows), `hooks.json`, `reports/`, `print_formats/`, `server_scripts/`,
+//! `client_scripts/` and `actions/`. This module is the Core half of that
+//! contract:
 //!
 //! * [`load`] parses the tree into a [`MetadataBundle`];
 //! * [`validate`] checks the whole bundle against the contract and the live
 //!   schema registry, returning **every** problem with the file that carries
 //!   it;
 //! * [`apply`] registers the `DocType`s, creates their tables and writes
-//!   fixtures and framework metadata rows, in the fixed order the contract
-//!   requires. Fixtures default to `create` and only touch existing rows when
-//!   the file opts into `upsert`.
+//!   fixtures (including `Workflow` DocType rows) and framework metadata rows,
+//!   in the fixed order
+//!   the contract requires. Fixtures default to `create` and only touch
+//!   existing rows when the file opts into `upsert`.
 //!
 //! The files are the source of truth and re-applying is idempotent. Removing a
 //! file never deletes a `DocType`; `actions/*.json` is the one metadata tree the

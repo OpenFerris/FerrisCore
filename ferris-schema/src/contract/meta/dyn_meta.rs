@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::contract::workflow::WorkflowSpec;
+
 use super::field::{DynField, DynIndex};
 use super::naming::NamingType;
 use super::permissions::{DynCustomPermission, DynPermissionRule};
@@ -139,6 +141,10 @@ pub struct DynMeta {
     /// refused.
     #[serde(default)]
     pub workflow: Option<String>,
+    /// The effective workflow definition for the Desk. The binding `workflow`
+    /// name above remains the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_spec: Option<WorkflowSpec>,
     /// Field roles the framework resolves generically (image, subject, sender,
     /// recipient, content, colour, icon) instead of hardcoding a field name in
     /// a view.

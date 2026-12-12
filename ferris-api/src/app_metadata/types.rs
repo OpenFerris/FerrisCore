@@ -1,10 +1,10 @@
 //! Data types for the on-disk app metadata bundle.
 //!
 //! One [`MetadataBundle`] is the parsed form of a plugin world
-//! (`plugins/<app>/`): its `doctypes/`, `fixtures/`, `hooks.json`, `reports/`,
-//! `print_formats/`, `server_scripts/`, `client_scripts/` and `actions/` trees.
-//! The bundle keeps the source path of every entry so an error can name the file
-//! the operator has to fix.
+//! (`plugins/<app>/`): its `doctypes/`, `fixtures/` (including `Workflow`
+//! DocType rows), `hooks.json`, `reports/`, `print_formats/`, `server_scripts/`,
+//! `client_scripts/` and `actions/` trees. The bundle keeps the source path of
+//! every entry so an error can name the file the operator has to fix.
 
 use std::collections::BTreeMap;
 use std::fmt;

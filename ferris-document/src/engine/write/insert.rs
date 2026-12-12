@@ -1,6 +1,7 @@
 use super::super::support::*;
 use super::super::*;
 use super::mint_name;
+use super::workflow::resolve_workflow_insert;
 use ferris_core::hooks::HookPoint;
 use ferris_core::permissions::Permission;
 use ferris_core::{Error, Result, ValidationError, Value};
@@ -659,11 +660,30 @@ impl DocumentEngine {
             .unwrap_or_default()
             .to_string();
 
+        // A body or a `before_insert` hook may name a workflow state. Validate
+        // it against the registered workflow and persist the state the workflow
+        // declares, never the raw string; a doctype without a workflow refuses
+        // the key, exactly like an update.
+        let workflow_fields = to_fields(&document)?;
+        if let Some(state) = resolve_workflow_insert(ctx, &workflow_fields)? {
+            if let Value::Object(map) = &mut document {
+                map.insert("workflow_state".to_string(), Value::from(state));
+            }
+        }
+
         validate(ctx.meta, &document)?;
 
         // `Validate` stays after the schema check: it is the controller's
         // business validation and never masks an undeclared or ill-typed field.
         run_hooks(ctx, &name, &mut document, true, HookPoint::Validate).await?;
+        // A `Validate` hook may still have written the field; validate the final
+        // value before it reaches the row.
+        let workflow_fields = to_fields(&document)?;
+        if let Some(state) = resolve_workflow_insert(ctx, &workflow_fields)? {
+            if let Value::Object(map) = &mut document {
+                map.insert("workflow_state".to_string(), Value::from(state));
+            }
+        }
         let name = document
             .get("name")
             .and_then(Value::as_str)

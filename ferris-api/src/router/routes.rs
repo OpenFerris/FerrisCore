@@ -22,7 +22,7 @@ use super::doctype_admin::{
 use super::methods::{batch, call_method, jsonrpc, openapi, run_doc_method};
 use super::resource::{
     amend, cancel, create, get_one, get_single, list, list_requested_authed, neighbors, patch,
-    remove, rename, restore, save_single, submit, update,
+    remove, rename, restore, save_single, submit, update, workflow_action,
 };
 use super::role_permissions::{
     delete_role_permission, list_role_permissions, upsert_role_permission,
@@ -150,6 +150,10 @@ where
         .route("/api/resource/{doctype}/{name}/submit", post(submit))
         .route("/api/resource/{doctype}/{name}/cancel", post(cancel))
         .route("/api/resource/{doctype}/{name}/amend", post(amend))
+        .route(
+            "/api/workflow/{doctype}/{name}/{action}",
+            post(workflow_action),
+        )
         .route("/api/resource/{doctype}/{name}/rename", post(rename))
         .route("/api/resource/{doctype}/restore/{token}", post(restore))
         // Bulk data entry points (Frappe's Data Import/Export/Bulk Update).

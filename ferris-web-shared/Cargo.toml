@@ -17,10 +17,16 @@ crate-type = ["rlib"]
 workspace = true
 
 [dependencies]
-ferris-core = { path = "../ferris-core" }
 # `default-features = false` keeps `ferris-schema/native` (registry, sqlx) out:
 # this crate is the browser-neutral leaf and never reads the registry.
 ferris-schema = { path = "../ferris-schema", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 time = "0.3"
+
+# `ferris-core` owns the HTML/Markdown helpers this crate re-exports, but it
+# also carries the native stack (ring, uuid, config, filesystem). The Desk
+# compiles this crate for `wasm32-unknown-unknown`; pulling those crates into
+# that graph breaks the browser artifact.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+ferris-core = { path = "../ferris-core" }

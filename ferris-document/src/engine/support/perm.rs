@@ -108,9 +108,11 @@ pub(in crate::engine) fn apply_field_permissions_write(
     // stored row exists for the metadata to describe; `insert` deliberately
     // keeps accepting them because the framework's own migrations write rows
     // through a partial `ctx.meta` (a legacy password written while the field
-    // was undeclared, a runtime table with no declared fields). The keys that
-    // matter — `idx`, `parent*`, `amended_from`, `workflow_state`,
-    // `modified_by` — are refused on both paths, right here.
+    // was undeclared, a runtime table with no declared fields). The structural
+    // keys (`idx`, `parent*`, `amended_from`) and `modified_by` are refused on
+    // both paths here; `workflow_state` is validated separately by the
+    // workflow resolver on insert and update, because a declared transition is
+    // the only way it may move.
     reject_engine_field_writes(ctx, fields)?;
     // `User Permission`: a `Link` to a value outside the caller's rules is a
     // denial, before the field rules drop anything (a dropped field would
@@ -492,8 +494,8 @@ pub const SYSTEM_FIELDS: [&str; 10] = [
 /// `owner`/`creation`/`modified`/`modified_by`/`docstatus`/`amended_from` accept
 /// the value the engine already stores (a read-modify-write round trip is
 /// legitimate); these carry no such meaning and are refused outright.
-/// `workflow_state` is excluded here because the update path validates and then
-/// strips it before this check, and an insert must not name one.
+/// `workflow_state` is excluded here because the workflow resolver validates it
+/// separately on insert and update before the row is written.
 const STRUCTURAL_FIELDS: [&str; 4] = ["idx", "parent", "parenttype", "parentfield"];
 
 /// Reject the keys that are never document data, and refute a caller-chosen
