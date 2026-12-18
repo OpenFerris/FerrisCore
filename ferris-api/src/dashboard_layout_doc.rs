@@ -40,7 +40,7 @@ use ferris_core::{Error, Result, ValidationError, Value};
 use ferris_db::Db;
 use ferris_schema::DoctypeMeta;
 use ferris_schema::contract::{
-    DashboardLayout, DashboardLayoutPayload, DocView, DocumentFormat, layout,
+    DashboardLayout, DashboardLayoutPayload, DocView, DocumentFormat, Stage,
 };
 
 use crate::ApiState;
@@ -150,9 +150,9 @@ where
 
     let mut widgets = format.widgets_in(&data);
     let config = format.config_in(&data).unwrap_or_default();
-    // The board grid is fixed at `layout::COLUMN` (48 square cells); the
-    // document's own style cannot widen or narrow it.
-    normalize_widgets(OWNER, &mut widgets, layout::COLUMN);
+    // The document's desktop arrangement is normalized against the fixed
+    // 64 × 36 stage; its style cannot widen or narrow it.
+    normalize_widgets(OWNER, &mut widgets, Stage::DESKTOP);
 
     // The editor flag: a denial means read-only, any other failure is
     // answered as itself — a read-only view must never hide a broken store.
@@ -166,6 +166,7 @@ where
         editable,
         customized: false,
         widgets,
+        mobile_widgets: Vec::new(),
         config,
     })
     .into_response()
@@ -210,7 +211,7 @@ where
     // config field simply has nowhere to keep it — its override is discarded,
     // matching what its `GET` reports (no override at all).
     let config = body.config.clamped();
-    let effective = sanitize_widgets(OWNER, &body.widgets, layout::COLUMN);
+    let effective = sanitize_widgets(OWNER, &body.widgets, Stage::DESKTOP);
     let stored = serde_json::to_string(&effective).unwrap_or_else(|_| "[]".to_string());
 
     let mut fields = serde_json::Map::new();
@@ -231,6 +232,7 @@ where
             editable: true,
             customized: false,
             widgets: effective,
+            mobile_widgets: Vec::new(),
             config,
         })
         .into_response(),
@@ -268,7 +270,7 @@ fn config_as_stored(
 mod tests {
     use super::*;
     use ferris_schema::FieldMeta;
-    use ferris_schema::contract::{DashboardConfig, DashboardView};
+    use ferris_schema::contract::{DashboardConfig, DashboardView, Stage};
 
     /// A doctype declaration shaped for the gate: the view kind, the binding
     /// and the field names the format may name.

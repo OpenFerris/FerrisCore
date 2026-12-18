@@ -162,6 +162,16 @@ impl DocumentEngine {
                 self.db.ensure_index(name, &table, columns, unique).await?;
             }
         }
+        // Append-only logs declare `sort("creation", "desc")` and grow without
+        // bound (an `Audit Event` table is six figures on a real install).
+        // Without this index the list is a full scan plus a temp B-tree. It is
+        // created here, outside `document_indexes`: that list is checksummed
+        // into every doctype's migration, and a new entry there would make
+        // `ferris migrate` report checksum drift on an existing database.
+        // `ensure_index` is idempotent.
+        self.db
+            .ensure_index("idx_creation", &table, &["creation"], false)
+            .await?;
         self.ensured_tables()
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -560,7 +570,7 @@ impl DocumentEngine {
         // existing "a predicate decided elsewhere" channel, and intersect with
         // whatever the caller already restricted.
         let mut params = params.clone();
-        if shape.meta.is_some()
+        if search::indexable(doctype)
             && let Some(term) = params
                 .search
                 .as_deref()

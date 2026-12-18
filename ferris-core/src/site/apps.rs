@@ -14,7 +14,7 @@ use crate::{ConfigError, Error, Result, ValidationError};
 
 use super::config::SiteConfig;
 use super::fsx::{copy_tree, create_private_dir, write_private, write_private_atomic};
-use super::manager::{APPS_FILE, ASSETS_DIR, CONFIG_FILE, LOCALES_DIR, SiteManager};
+use super::manager::{APPS_FILE, ASSETS_DIR, CONFIG_FILE, SiteManager};
 use super::manifest::{AppManifest, PLUGIN_MANIFEST, TEMPLATE_WORLD};
 
 impl SiteManager {
@@ -56,7 +56,9 @@ impl SiteManager {
     ///
     /// The package is validated first, then copied: the component, `plugin.toml`,
     /// the `world/` template (whose `secrets/` is created empty — those belong to
-    /// a site) and `assets/` when present. Only regular files are copied, so a
+    /// a site) and `assets/` when present. The template carries the durable
+    /// metadata (`doctypes/`, `fixtures/`, `hooks.json`, `locales/`,
+    /// `docperm.toml`, the manifest, …). Only regular files are copied, so a
     /// symlink inside the package cannot pull in a file from outside it.
     ///
     /// Re-installing replaces the template in place. Site instances are copies
@@ -80,29 +82,10 @@ impl SiteManager {
         }
         copy_world_template(&source.template_world, &world, false)?;
 
-        // Access rules travel with the package; `ferris site install-app`
-        // applies them to the site's database.
-        let docperm = package.join("docperm.toml");
-        let installed_docperm = dest.join("docperm.toml");
-        if docperm.is_file() {
-            std::fs::copy(&docperm, &installed_docperm)?;
-        } else if installed_docperm.is_file() {
-            // A re-install without the file must not keep the old grants.
-            std::fs::remove_file(&installed_docperm)?;
-        }
-
-        let locales = dest.join(LOCALES_DIR);
-        let package_locales = package.join(LOCALES_DIR);
-        if package_locales.is_dir() {
-            if locales.is_dir() {
-                std::fs::remove_dir_all(&locales)?;
-            }
-            copy_tree(&package_locales, &locales)?;
-        } else if locales.is_dir() {
-            // A re-install without catalogues must not keep the old ones: the
-            // locale policy and the messages would disagree.
-            std::fs::remove_dir_all(&locales)?;
-        }
+        // `docperm.toml`, `locales/` and the manifest travel inside the
+        // world template copied above: the template is the package's single
+        // durable metadata source, and a site gets them with the rest of the
+        // world when it installs the app.
 
         let assets = dest.join(ASSETS_DIR);
         let package_assets = package.join(ASSETS_DIR);
@@ -166,18 +149,9 @@ impl SiteManager {
 
         copy_component(&manifest.wasm, &instance, app)?;
 
-        // The app's catalogues travel with it. A missing directory clears the
-        // previous ones, for the same reason the catalogue install does.
-        let catalogue_locales = self.global_app_dir(app)?.join(LOCALES_DIR);
-        let instance_locales = instance.join(LOCALES_DIR);
-        if catalogue_locales.is_dir() {
-            if instance_locales.is_dir() {
-                std::fs::remove_dir_all(&instance_locales)?;
-            }
-            copy_tree(&catalogue_locales, &instance_locales)?;
-        } else if instance_locales.is_dir() {
-            std::fs::remove_dir_all(&instance_locales)?;
-        }
+        // `copy_world_template` already copied `locales/` from the template
+        // (the metadata inside `world/`) into the instance; there is no
+        // separate root-level catalogue to copy.
 
         let mut apps = self.read_apps(site)?;
         if !apps.iter().any(|name| name == app) {

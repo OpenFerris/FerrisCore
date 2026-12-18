@@ -318,17 +318,21 @@ pub(crate) async fn open_pool(config: &DatabaseConfig) -> Result<DbPool> {
         DatabaseType::SQLite => {
             // WAL lets readers and the writer coexist; `NORMAL` removes the
             // per-commit fsync without risking corruption under WAL. The cache
-            // is per connection; it is deliberately small because a large
-            // `mmap_size` over a big file makes the OS map whole pages into the
-            // process (RSS spikes) even though the same pages are already in the
-            // page cache. `mmap_size=0` keeps reads on the normal page cache.
+            // is per connection: 16 MiB keeps the hot pages of a real
+            // installation (documents, indexes and the FTS segments) resident
+            // instead of re-reading them from the file for every statement.
+            // `mmap_size` maps at most 128 MiB of the file, so reads avoid the
+            // copy into the page cache; SQLite maps only what it touches, so
+            // the resident set follows the working set, not the file size.
             //
             // The busy timeout is deliberately long: a worker or the scheduler
             // can hold the write lock for a whole batch, and the API must wait
             // for it instead of failing with "database is locked". Thirty
             // seconds covers a normal job; anything longer is a slow query the
             // operator should see in the log. `wal_autocheckpoint` keeps the
-            // WAL from growing without bound between long-lived readers.
+            // WAL from growing without bound between long-lived readers; 2000
+            // pages (8 MiB) halves the checkpoint rate without letting the WAL
+            // grow large enough to slow recovery.
             let connect_options = SqliteConnectOptions::from_str(&url)
                 .map_err(connection_error)?
                 .create_if_missing(true)
@@ -336,10 +340,10 @@ pub(crate) async fn open_pool(config: &DatabaseConfig) -> Result<DbPool> {
                 .synchronous(SqliteSynchronous::Normal)
                 .busy_timeout(std::time::Duration::from_secs(30))
                 .foreign_keys(true)
-                .pragma("cache_size", "-4000")
-                .pragma("mmap_size", "0")
+                .pragma("cache_size", "-16384")
+                .pragma("mmap_size", "134217728")
                 .pragma("temp_store", "MEMORY")
-                .pragma("wal_autocheckpoint", "1000")
+                .pragma("wal_autocheckpoint", "2000")
                 .pragma("query_only", "OFF");
             // SQLite serializes writers at the file level, but WAL lets any
             // number of readers run alongside the writer and `busy_timeout`

@@ -120,7 +120,7 @@ vertical, no host wasm, no server, no CLI and no Desk application**.
 | `ferris-web-shared` | Wire contract + metadata helpers for the browser. **No Leptos, no `web-sys`.** |
 | `ferris-web-ui` | ~90 UI components (`components/ui`), hooks (`components/hooks`), style helpers. **No routing, no fetching, no engine bridge.** |
 
-Workspace: `resolver = "2"`, edition 2024, version **0.4.5**, Rust **1.100.0**,
+Workspace: `resolver = "2"`, edition 2024, version **0.5.0**, Rust **1.100.0**,
 MIT. All 9 members are `default-members`, so a plain `cargo check` compiles the
 whole base.
 

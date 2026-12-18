@@ -8,6 +8,8 @@
 "desk.nav.search" = "Search"
 "desk.nav.notifications" = "Notifications"
 "desk.nav.menu" = "Menu"
+"desk.nav.home" = "Home"
+"desk.nav.more" = "More"
 
 "desk.drawer.label" = "Side menu"
 "desk.drawer.title" = "Menu"
@@ -98,6 +100,9 @@
 "desk.topbar.user_menu" = "Open user menu"
 
 "desk.user_menu.profile" = "My profile"
+"desk.profile.title" = "Account"
+"desk.profile.preferences" = "Preferences"
+"desk.profile.security" = "Security"
 
 "desk.sidebar.search_title" = "Search (Ctrl/⌘+K)"
 "desk.sidebar.collapse" = "Collapse sidebar"
@@ -188,7 +193,12 @@
 "desk.email.reply.failed" = "The reply could not be queued"
 "desk.email.reply.required" = "Write a message before sending."
 
-"desk.workspace.subtitle" = "Shortcuts, links, charts and lists from this workspace."
+"desk.workspace.subtitle" = "The dashboard this workspace opens."
+"desk.workspace.dashboard_missing" = "This workspace has no dashboard"
+"desk.workspace.dashboard_unavailable" = "The dashboard \"{id}\" is not published"
+"desk.workspace.dashboard_missing_body" = "Bind a dashboard to this workspace, or create one from the Dashboard list."
+"desk.workspace.edit_binding" = "Edit workspace"
+"desk.workspace.fixed_filters" = "Workspace filters"
 "desk.workspace.kind.workspace" = "Workspace"
 "desk.workspace.kind.link" = "Link"
 "desk.workspace.kind.url" = "URL"

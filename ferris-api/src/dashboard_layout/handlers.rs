@@ -21,7 +21,7 @@ use axum::{
 use ferris_auth::middleware::AuthenticatedUser;
 use ferris_core::Value;
 use ferris_document::DocumentEngine;
-use ferris_schema::contract::{DashboardConfig, DashboardLayout, DashboardLayoutPayload, layout};
+use ferris_schema::contract::{DashboardConfig, DashboardLayout, DashboardLayoutPayload, Stage};
 
 use crate::ApiState;
 use crate::doctypes::DASHBOARD_LAYOUT;
@@ -32,6 +32,10 @@ use super::access::{deletable_for, editable_for};
 use super::layout::{layout_name, normalize_widgets, sanitize_widgets};
 use super::seed::{dashboard_exists, seed_widgets};
 use super::stored::stored_row;
+
+/// The stage contract version stored with a layout. Rows below it are ignored
+/// in favour of the seed (the 48-column layouts cannot be mapped).
+const STAGE_VERSION: i64 = 2;
 
 /// `GET /api/dashboard-layout/{owner}/{dashboard}` — the caller's effective
 /// layout of one dashboard.
@@ -59,23 +63,25 @@ where
     S: Send + Sync,
 {
     let name = layout_name(&owner, &dashboard, &user.0.id);
-    let (customized, mut widgets, config) =
-        match stored_row(&state.pool, &owner, &dashboard, &user.0.id).await {
-            Some(row) => (true, row.widgets, row.config),
-            None => (
-                false,
-                seed_widgets(&state.pool, &owner, &dashboard).await,
-                DashboardConfig::default(),
-            ),
-        }; // The board's grid is fixed at `layout::COLUMN` (48 square cells); the
-    // style no longer widens or narrows it. Normalizing with the fixed grid is
-    // what makes a saved layout reproducible on the next load.
-    let columns = layout::COLUMN;
-    normalize_widgets(&owner, &mut widgets, columns);
+    let stored = stored_row(&state.pool, &owner, &dashboard, &user.0.id).await;
+    let customized = stored
+        .as_ref()
+        .is_some_and(|row| row.stage >= STAGE_VERSION);
+    let (mut widgets, mut mobile_widgets, config) = match stored {
+        Some(row) if row.stage >= STAGE_VERSION => (row.widgets, row.mobile_widgets, row.config),
+        _ => (
+            seed_widgets(&state.pool, &owner, &dashboard, Stage::DESKTOP).await,
+            seed_widgets(&state.pool, &owner, &dashboard, Stage::MOBILE).await,
+            DashboardConfig::default(),
+        ),
+    };
+    normalize_widgets(&owner, &mut widgets, Stage::DESKTOP);
+    normalize_widgets(&owner, &mut mobile_widgets, Stage::MOBILE);
     Json(DashboardLayout {
         editable: editable_for(&user.0, &name),
         customized,
         widgets,
+        mobile_widgets,
         config,
     })
     .into_response()
@@ -135,11 +141,13 @@ where
     // hand-crafted payload cannot store a padding or a gap the board cannot
     // draw. `None`-valued fields survive as `None`, so "inherit" is preserved.
     let config = body.config.clamped();
-    // The geometry is sanitized against the fixed grid (`layout::COLUMN`):
-    // the style cannot widen or narrow it.
-    let columns = layout::COLUMN;
-    let effective = sanitize_widgets(&owner, &body.widgets, columns);
+    // Each arrangement is sanitized against its own stage: desktop 64 × 36,
+    // mobile 36 × 64. The stage version is stored with the row so a layout
+    // from an older grid is ignored on read.
+    let effective = sanitize_widgets(&owner, &body.widgets, Stage::DESKTOP);
+    let effective_mobile = sanitize_widgets(&owner, &body.mobile_widgets, Stage::MOBILE);
     let layout_json = serde_json::to_string(&effective).unwrap_or_else(|_| "[]".to_string());
+    let mobile_json = serde_json::to_string(&effective_mobile).unwrap_or_else(|_| "[]".to_string());
     let config_json = serde_json::to_string(&config).unwrap_or_else(|_| "{}".to_string());
 
     let engine = DocumentEngine::new(state.pool.clone());
@@ -160,6 +168,8 @@ where
         "app_owner": owner,
         "dashboard": dashboard,
         "widgets": layout_json,
+        "mobile_widgets": mobile_json,
+        "stage": STAGE_VERSION,
         "config": config_json,
     }));
 
@@ -176,6 +186,7 @@ where
             editable: true,
             customized: true,
             widgets: effective,
+            mobile_widgets: effective_mobile,
             config,
         })
         .into_response(),
@@ -234,7 +245,8 @@ where
     Json(DashboardLayout {
         editable: true,
         customized: false,
-        widgets: seed_widgets(&state.pool, &owner, &dashboard).await,
+        widgets: seed_widgets(&state.pool, &owner, &dashboard, Stage::DESKTOP).await,
+        mobile_widgets: seed_widgets(&state.pool, &owner, &dashboard, Stage::MOBILE).await,
         config: DashboardConfig::default(),
     })
     .into_response()

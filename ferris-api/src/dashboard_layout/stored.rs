@@ -24,7 +24,11 @@ use super::layout::layout_name;
 /// same state of the same board.
 pub(super) struct StoredRow {
     pub(super) widgets: Vec<WidgetInstance>,
+    pub(super) mobile_widgets: Vec<WidgetInstance>,
     pub(super) config: DashboardConfig,
+    /// The stage version the row was saved with; rows below the current
+    /// contract are ignored in favour of the seed.
+    pub(super) stage: i64,
 }
 
 pub(super) async fn stored_row(
@@ -48,12 +52,26 @@ pub(super) async fn stored_row(
         .and_then(|raw| raw.as_str())
         .and_then(|raw| serde_json::from_str(raw).ok())
         .unwrap_or_default();
+    let mobile_widgets = doc
+        .get("mobile_widgets")
+        .and_then(|raw| raw.as_str())
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
     let config = doc
         .get("config")
         .and_then(|raw| raw.as_str())
         .and_then(|raw| serde_json::from_str(raw).ok())
         .unwrap_or_default();
-    Some(StoredRow { widgets, config })
+    let stage = doc
+        .get("stage")
+        .and_then(ferris_core::Value::as_i64)
+        .unwrap_or(0);
+    Some(StoredRow {
+        widgets,
+        mobile_widgets,
+        config,
+        stage,
+    })
 }
 
 #[cfg(test)]
@@ -68,6 +86,9 @@ mod tests {
         let meta = effective_meta(pool, DASHBOARD_LAYOUT).await.ok().flatten();
         let ctx = panel_context(DASHBOARD_LAYOUT, meta.as_ref());
         let widgets = serde_json::json!([{ "id": widget, "widget": "host.stat" }]).to_string();
+        let mobile =
+            serde_json::json!([{ "id": format!("{widget}-mobile"), "widget": "host.stat" }])
+                .to_string();
         engine
             .create(
                 &ctx,
@@ -76,6 +97,8 @@ mod tests {
                     "app_owner": owner,
                     "dashboard": dashboard,
                     "widgets": widgets,
+                    "mobile_widgets": mobile,
+                    "stage": 2,
                     "config": "{}",
                 })),
             )
@@ -102,6 +125,9 @@ mod tests {
             .expect("grace has a saved layout");
         assert_eq!(ada.widgets.len(), 1);
         assert_eq!(ada.widgets[0].id, "ada-chart");
+        assert_eq!(ada.mobile_widgets.len(), 1);
+        assert_eq!(ada.mobile_widgets[0].id, "ada-chart-mobile");
+        assert_eq!(ada.stage, 2);
         assert_eq!(grace.widgets.len(), 1);
         assert_eq!(grace.widgets[0].id, "grace-table");
         assert_ne!(ada.widgets[0].id, grace.widgets[0].id);

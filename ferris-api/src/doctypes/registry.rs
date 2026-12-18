@@ -12,13 +12,14 @@ use super::data::{
 };
 use super::desk::{tag_meta, todo_meta};
 use super::system::{
-    desired_state_meta, desk_layout_meta, event_meta, notification_meta, notification_settings_meta,
+    desired_state_meta, desk_layout_meta, event_meta, mobile_navigation_meta, notification_meta,
+    notification_settings_meta,
 };
 
 /// The framework DocTypes every install has, in registration order.
 ///
-/// All six are `hidden`: they are reached through the desk panels, never as
-/// workspace links.
+/// All of them are `hidden`: they are reached through the desk panels and
+/// their own machine APIs, never as workspace links.
 #[must_use]
 pub fn framework_doctype_metas() -> Vec<DoctypeMeta> {
     vec![
@@ -29,6 +30,7 @@ pub fn framework_doctype_metas() -> Vec<DoctypeMeta> {
         desired_state_meta(),
         dashboard_layout_meta(),
         dashboard_settings_meta(),
+        mobile_navigation_meta(),
     ]
 }
 

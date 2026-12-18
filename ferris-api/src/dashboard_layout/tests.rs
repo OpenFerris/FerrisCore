@@ -39,20 +39,20 @@ fn sanitize_keeps_only_resolvable_unique_widgets_and_clamps_spans() {
 
     // Register the host catalog so `host.stat`/`host.trend` resolve.
     let _ = ferris_core::ui_extensions::register_host_widgets();
-    let sanitized = sanitize_widgets("host", &widgets, contract::layout::COLUMN);
+    let sanitized = sanitize_widgets("host", &widgets, contract::Stage::DESKTOP);
 
     assert_eq!(sanitized.len(), 2, "invalid refs and blank ids are dropped");
     assert_eq!(sanitized[0].id, "b");
     assert_eq!(
         sanitized[0].span,
-        Some(48),
-        "99 clamps to the 48-column grid"
+        Some(64),
+        "99 clamps to the 64-column grid"
     );
     assert_eq!(sanitized[1].id, "c");
     assert_eq!(
         sanitized[1].span,
-        Some(8),
-        "0 is raised to host.stat's declared minimum (2 columns × 4)"
+        Some(3),
+        "0 is raised to the host.stat 3×3 stage-cell floor"
     );
     // Every kept widget leaves with a resolved cell, so the Desk renders
     // exactly what was stored.
@@ -60,7 +60,7 @@ fn sanitize_keeps_only_resolvable_unique_widgets_and_clamps_spans() {
     assert!(sanitized.iter().all(|w| w.col.is_some() && w.row.is_some()));
 }
 
-/// The grid is fixed at 48 columns: a span within it survives, a wider one is
+/// The grid is fixed at 64 columns: a span within it survives, a wider one is
 /// clamped to it, and `col` keeps the box in reach.
 #[test]
 fn sanitize_keeps_wide_spans_on_the_fixed_grid() {
@@ -72,8 +72,8 @@ fn sanitize_keeps_wide_spans_on_the_fixed_grid() {
         col: Some(4),
         ..Default::default()
     }];
-    let fixed = sanitize_widgets("host", &widgets, contract::layout::COLUMN);
-    assert_eq!(fixed[0].span, Some(40), "40 columns fit the 48-column grid");
+    let fixed = sanitize_widgets("host", &widgets, contract::Stage::DESKTOP);
+    assert_eq!(fixed[0].span, Some(40), "40 columns fit the 64-column grid");
     assert_eq!(fixed[0].col, Some(4));
 
     let over = vec![WidgetInstance {
@@ -83,8 +83,8 @@ fn sanitize_keeps_wide_spans_on_the_fixed_grid() {
         col: Some(40),
         ..Default::default()
     }];
-    let clamped = sanitize_widgets("host", &over, contract::layout::COLUMN);
-    assert_eq!(clamped[0].span, Some(48), "a past-grid span clamps to 48");
+    let clamped = sanitize_widgets("host", &over, contract::Stage::DESKTOP);
+    assert_eq!(clamped[0].span, Some(64), "a past-grid span clamps to 64");
     assert_eq!(clamped[0].col, Some(0), "and the box stays inside");
 }
 
@@ -111,13 +111,81 @@ fn sanitize_trims_the_subtitle_and_keeps_the_chrome_flags() {
         },
     ];
 
-    let sanitized = sanitize_widgets("host", &widgets, contract::layout::COLUMN);
+    let sanitized = sanitize_widgets("host", &widgets, contract::Stage::DESKTOP);
 
     assert_eq!(sanitized.len(), 2);
     assert_eq!(sanitized[0].subtitle.as_deref(), Some("En vivo"));
     assert_eq!(sanitized[0].show_title, Some(false));
     assert_eq!(sanitized[0].show_subtitle, Some(true));
     assert!(sanitized[1].subtitle.is_none());
+}
+
+/// A host action keeps the fixed 2×2 stage-cell floor on both stages but can
+/// grow taller than its minimum like any other widget.
+#[test]
+fn a_host_action_keeps_a_2x2_floor_and_can_grow_taller() {
+    let _ = ferris_core::ui_extensions::register_host_widgets();
+    let widgets = vec![WidgetInstance {
+        id: "act".to_string(),
+        widget: "host.action".to_string(),
+        span: Some(1),
+        rows: Some(6),
+        ..Default::default()
+    }];
+    let desktop = sanitize_widgets("host", &widgets, contract::Stage::DESKTOP);
+    assert_eq!(desktop[0].rows, Some(6), "height above the floor is kept");
+    assert_eq!(desktop[0].span, Some(2), "raised to the 2-cell floor");
+    let mobile = sanitize_widgets("host", &widgets, contract::Stage::MOBILE);
+    assert_eq!(mobile[0].rows, Some(6), "height above the floor is kept");
+    assert_eq!(mobile[0].span, Some(2), "raised to the 2-cell floor");
+
+    let small = vec![WidgetInstance {
+        id: "act".to_string(),
+        widget: "host.action".to_string(),
+        span: Some(1),
+        rows: Some(1),
+        ..Default::default()
+    }];
+    let kept = sanitize_widgets("host", &small, contract::Stage::DESKTOP);
+    assert_eq!(kept[0].rows, Some(2), "height floors at 2 cells");
+    assert_eq!(kept[0].span, Some(2), "width floors at 2 cells");
+
+    // A button placed inside a container can grow past 2 inner cells too.
+    let nested = vec![WidgetInstance {
+        id: "box".to_string(),
+        widget: "host.container".to_string(),
+        span: Some(32),
+        rows: Some(18),
+        children: vec![WidgetInstance {
+            id: "button".to_string(),
+            widget: "host.action".to_string(),
+            span: Some(4),
+            rows: Some(5),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    let nested = sanitize_widgets("host", &nested, contract::Stage::DESKTOP);
+    let button = &nested[0].children[0];
+    assert_eq!((button.span, button.rows), (Some(4), Some(5)));
+}
+
+/// The host KPI keeps a 3×3 stage-cell floor on both stages even when the
+/// catalogue carries no minimum or an old layout stored one cell.
+#[test]
+fn a_host_stat_keeps_a_3x3_minimum() {
+    let _ = ferris_core::ui_extensions::register_host_widgets();
+    let widgets = vec![WidgetInstance {
+        id: "kpi".to_string(),
+        widget: "host.stat".to_string(),
+        span: Some(1),
+        rows: Some(1),
+        ..Default::default()
+    }];
+    let desktop = sanitize_widgets("host", &widgets, contract::Stage::DESKTOP);
+    assert_eq!((desktop[0].span, desktop[0].rows), (Some(3), Some(3)));
+    let mobile = sanitize_widgets("host", &widgets, contract::Stage::MOBILE);
+    assert_eq!((mobile[0].span, mobile[0].rows), (Some(3), Some(3)));
 }
 
 #[test]
@@ -140,6 +208,7 @@ fn registry_seed_mirrors_the_registry_contract() {
                     row: Some(2),
                     rows: Some(3),
                     style: None,
+                    children: Vec::new(),
                 }],
                 ..Default::default()
             }],
@@ -152,31 +221,24 @@ fn registry_seed_mirrors_the_registry_contract() {
         },
     );
 
-    let mut seed = registry_seed("example", "board").expect("the app declares it");
-    normalize_widgets("example", &mut seed, contract::layout::COLUMN);
+    let mut seed =
+        registry_seed("example", "board", contract::Stage::DESKTOP).expect("the app declares it");
+    normalize_widgets("example", &mut seed, contract::Stage::DESKTOP);
     assert_eq!(seed.len(), 1);
     assert_eq!(seed[0].id, "w1");
     assert_eq!(
         seed[0].params[0],
         ("doctype".to_string(), "ToDo".to_string())
     );
-    assert_eq!(
-        seed[0].span,
-        Some(16),
-        "4 declared columns × 4 = 16 grid cells"
-    );
-    // The declared cell survives normalization, scaled to the fixed grid.
-    assert_eq!((seed[0].col, seed[0].row), (Some(32), Some(8)));
-    assert_eq!(
-        seed[0].rows,
-        Some(12),
-        "3 declared rows × 4 = 12 grid cells"
-    );
+    assert_eq!(seed[0].span, Some(4), "stage cells are declared directly");
+    // The declared cell survives normalization unchanged.
+    assert_eq!((seed[0].col, seed[0].row), (Some(8), Some(2)));
+    assert_eq!(seed[0].rows, Some(3), "stage rows are declared directly");
 
     // Unknown owner/dashboard has no seed at all — distinct from "empty",
     // which is what lets a zero-widget plugin dashboard keep its own name.
-    assert!(registry_seed("other", "board").is_none());
-    assert!(registry_seed("example", "nope").is_none());
+    assert!(registry_seed("other", "board", contract::Stage::DESKTOP).is_none());
+    assert!(registry_seed("example", "nope", contract::Stage::DESKTOP).is_none());
 }
 
 #[test]
@@ -268,7 +330,8 @@ fn the_seed_carries_declared_instance_styles() {
         },
     );
 
-    let seed = registry_seed("stylish", "board").expect("the app declares it");
+    let seed =
+        registry_seed("stylish", "board", contract::Stage::DESKTOP).expect("the app declares it");
     let styled = seed
         .iter()
         .find(|w| w.id == "styled")
@@ -289,4 +352,139 @@ fn the_seed_carries_declared_instance_styles() {
         plain.style.is_none(),
         "an instance with no style keeps none"
     );
+}
+
+#[test]
+fn sanitize_normalizes_container_children_and_drops_unknown_ones() {
+    let _ = ferris_core::ui_extensions::register_host_widgets();
+    let widgets = vec![WidgetInstance {
+        id: "box".to_string(),
+        widget: "host.container".to_string(),
+        span: Some(32),
+        col: Some(0),
+        row: Some(0),
+        rows: Some(16),
+        children: vec![
+            WidgetInstance {
+                id: "kpi".to_string(),
+                widget: "host.stat".to_string(),
+                span: Some(1),
+                rows: Some(1),
+                ..Default::default()
+            },
+            WidgetInstance {
+                id: "lost".to_string(),
+                widget: "not.registered".to_string(),
+                ..Default::default()
+            },
+            WidgetInstance {
+                id: "plain".to_string(),
+                widget: "host.stat".to_string(),
+                children: vec![WidgetInstance {
+                    id: "nested".to_string(),
+                    widget: "host.stat".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }];
+    let sanitized = sanitize_widgets("host", &widgets, contract::Stage::DESKTOP);
+    assert_eq!(sanitized.len(), 1);
+    let boxed = &sanitized[0];
+    assert_eq!(boxed.id, "box");
+    assert_eq!(boxed.span, Some(32));
+    assert_eq!(boxed.rows, Some(16));
+    assert_eq!(boxed.children.len(), 2);
+    assert_eq!(boxed.children[0].id, "kpi");
+    assert_eq!(
+        (boxed.children[0].span, boxed.children[0].rows),
+        (Some(3), Some(3)),
+        "host.stat keeps its 3 × 3 floor on the inner stage"
+    );
+    assert_eq!(boxed.children[1].id, "plain");
+    assert!(boxed.children[1].children.is_empty());
+    assert!(
+        boxed
+            .children
+            .iter()
+            .all(|child| child.col.is_some() && child.row.is_some())
+    );
+}
+
+/// An app dashboard can declare an independent mobile arrangement in exact
+/// 36 × 64 cells while desktop keeps its 64 × 36 list; an empty mobile list
+/// derives proportionally from desktop.
+#[test]
+fn independent_mobile_seed_uses_exact_cells_and_falls_back_to_desktop() {
+    ferris_core::ui_extensions::register_app_ui(
+        "mobile-seed",
+        ferris_core::ui_extensions::AppUiSpec {
+            dashboards: vec![ferris_core::ui_extensions::DashboardSpec {
+                id: "board".to_string(),
+                route: "/mobile-seed/board".to_string(),
+                widgets: vec![ferris_core::ui_extensions::WidgetInstanceSpec {
+                    id: "desktop".to_string(),
+                    widget: "mobile-seed.kpi".to_string(),
+                    span: Some(6),
+                    col: Some(0),
+                    row: Some(0),
+                    rows: Some(2),
+                    ..Default::default()
+                }],
+                mobile_widgets: vec![ferris_core::ui_extensions::WidgetInstanceSpec {
+                    id: "mobile".to_string(),
+                    widget: "mobile-seed.kpi".to_string(),
+                    span: Some(12),
+                    col: Some(0),
+                    row: Some(0),
+                    rows: Some(6),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            widgets: vec![ferris_core::ui_extensions::WidgetDefSpec {
+                name: "kpi".to_string(),
+                component: "mobile-seed-kpi".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    let desktop = registry_seed("mobile-seed", "board", contract::Stage::DESKTOP)
+        .expect("the app declares it");
+    assert_eq!(desktop.len(), 1);
+    assert_eq!(desktop[0].id, "desktop");
+    assert_eq!(desktop[0].span, Some(6), "exact desktop cells");
+
+    let mobile = registry_seed("mobile-seed", "board", contract::Stage::MOBILE)
+        .expect("the app declares it");
+    assert_eq!(mobile.len(), 1);
+    assert_eq!(mobile[0].id, "mobile");
+    assert_eq!(mobile[0].span, Some(12), "exact mobile cells");
+    assert_eq!(mobile[0].rows, Some(6), "exact mobile rows");
+
+    // Without an explicit mobile list the desktop rows are scaled to mobile.
+    ferris_core::ui_extensions::register_app_ui(
+        "mobile-fallback",
+        ferris_core::ui_extensions::AppUiSpec {
+            dashboards: vec![ferris_core::ui_extensions::DashboardSpec {
+                id: "board".to_string(),
+                route: "/mobile-fallback/board".to_string(),
+                widgets: vec![ferris_core::ui_extensions::WidgetInstanceSpec {
+                    id: "desktop".to_string(),
+                    widget: "mobile-fallback.kpi".to_string(),
+                    span: Some(32),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    let fallback = registry_seed("mobile-fallback", "board", contract::Stage::MOBILE)
+        .expect("the app declares it");
+    assert_eq!(fallback[0].id, "desktop");
+    assert_eq!(fallback[0].span, Some(18), "desktop 32 maps to mobile 18");
 }

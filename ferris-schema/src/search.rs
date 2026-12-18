@@ -17,6 +17,14 @@
 //! them is the document engine's business, because it owns the failure policy
 //! (an unavailable index means the Rust scan remains, never a failed write).
 //!
+//! **SQLite's delete path is indexed.** FTS5 has no secondary index: a
+//! `DELETE … WHERE doctype = ? AND name = ?` scans every indexed row, which on
+//! a real installation is hundreds of thousands of rows and takes seconds
+//! while holding the database write lock. `_ferris_search_key` mirrors the
+//! `(doctype, name) → rowid` mapping in an ordinary table with a primary key,
+//! so an upsert/delete resolves one rowid and removes it in place. The other
+//! backends already have the primary key and keep their native upsert.
+//!
 //! **Semantics.** Native full-text matches *tokens*, not substrings: a search
 //! for `alpha` finds a document containing the word `alpha`, not one containing
 //! `alphabet`. SQLite and MySQL are given the term as a quoted phrase so a value
@@ -30,18 +38,31 @@ use ferris_db::{Dialect, Stmt};
 /// The global search table. Reserved: not a `DocType`, never `tab`-prefixed.
 pub const TABLE: &str = "_ferris_search";
 
+/// SQLite's `(doctype, name) → rowid` mirror, so a delete never scans the FTS.
+pub const KEY_TABLE: &str = "_ferris_search_key";
+
 /// DDL that creates the table and its text index, for `dialect`.
 ///
-/// Each string is one script; Postgres needs two statements (table, then the
-/// GIN index), the other backends need one. Every statement is idempotent, so
-/// running the whole list on a migrated database is a no-op.
+/// Each string is one script; SQLite and Postgres need two statements (the FTS
+/// table and its rowid mirror; the table and its GIN index), MySQL needs one.
+/// Every statement is idempotent, so running the whole list on a migrated
+/// database is a no-op.
 #[must_use]
 pub fn ensure_statements(dialect: Dialect) -> Vec<String> {
     match dialect {
-        Dialect::SQLite => vec![format!(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS {TABLE} \
-             USING fts5(doctype, name, body, tokenize='unicode61')"
-        )],
+        Dialect::SQLite => vec![
+            format!(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS {TABLE} \
+                 USING fts5(doctype, name, body, tokenize='unicode61')"
+            ),
+            format!(
+                "CREATE TABLE IF NOT EXISTS {KEY_TABLE} (\
+                 doctype VARCHAR(255) NOT NULL, \
+                 name VARCHAR(255) NOT NULL, \
+                 rowid INTEGER NOT NULL, \
+                 PRIMARY KEY (doctype, name))"
+            ),
+        ],
         Dialect::Postgres => vec![
             format!(
                 "CREATE TABLE IF NOT EXISTS {TABLE} (\
@@ -68,9 +89,11 @@ pub fn ensure_statements(dialect: Dialect) -> Vec<String> {
 
 /// Statements that replace `(doctype, name)`'s body with `body`.
 ///
-/// SQLite answers with two statements because an FTS5 table can be deleted from
-/// by `WHERE` but not upserted; the others have a native upsert. The caller runs
-/// them in order on the same connection.
+/// SQLite answers with four statements: FTS5 can be deleted from by rowid but
+/// not upserted, so the key row resolves the old rowid, the FTS row is removed,
+/// the new body is inserted and the new rowid is recorded. The other backends
+/// have a native upsert. The caller runs them in order on the same connection;
+/// `last_insert_rowid()` is therefore the rowid of the insert just above.
 #[must_use]
 pub fn upsert(dialect: Dialect, doctype: &str, name: &str, body: &str) -> Vec<Stmt> {
     let doc = || Value::from(doctype);
@@ -78,12 +101,26 @@ pub fn upsert(dialect: Dialect, doctype: &str, name: &str, body: &str) -> Vec<St
     match dialect {
         Dialect::SQLite => vec![
             Stmt::new(
-                format!("DELETE FROM {TABLE} WHERE doctype = ? AND name = ?"),
+                format!(
+                    "DELETE FROM {TABLE} WHERE rowid IN \
+                     (SELECT rowid FROM {KEY_TABLE} WHERE doctype = ? AND name = ?)"
+                ),
+                vec![doc(), doc_name()],
+            ),
+            Stmt::new(
+                format!("DELETE FROM {KEY_TABLE} WHERE doctype = ? AND name = ?"),
                 vec![doc(), doc_name()],
             ),
             Stmt::new(
                 format!("INSERT INTO {TABLE} (doctype, name, body) VALUES (?, ?, ?)"),
                 vec![doc(), doc_name(), Value::from(body)],
+            ),
+            Stmt::new(
+                format!(
+                    "INSERT INTO {KEY_TABLE} (doctype, name, rowid) \
+                     VALUES (?, ?, last_insert_rowid())"
+                ),
+                vec![doc(), doc_name()],
             ),
         ],
         Dialect::Postgres => vec![Stmt::new(
@@ -103,13 +140,79 @@ pub fn upsert(dialect: Dialect, doctype: &str, name: &str, body: &str) -> Vec<St
     }
 }
 
-/// Statement that drops `(doctype, name)` from the index.
+/// Statements that drop `(doctype, name)` from the index.
+///
+/// SQLite removes the FTS row by the rowid the key table holds, then the key
+/// row itself. The other backends keep their single primary-keyed delete.
 #[must_use]
-pub fn remove(_dialect: Dialect, doctype: &str, name: &str) -> Stmt {
-    Stmt::new(
-        format!("DELETE FROM {TABLE} WHERE doctype = ? AND name = ?"),
-        vec![Value::from(doctype), Value::from(name)],
-    )
+pub fn remove(dialect: Dialect, doctype: &str, name: &str) -> Vec<Stmt> {
+    let doc = || Value::from(doctype);
+    let doc_name = || Value::from(name);
+    match dialect {
+        Dialect::SQLite => vec![
+            Stmt::new(
+                format!(
+                    "DELETE FROM {TABLE} WHERE rowid IN \
+                     (SELECT rowid FROM {KEY_TABLE} WHERE doctype = ? AND name = ?)"
+                ),
+                vec![doc(), doc_name()],
+            ),
+            Stmt::new(
+                format!("DELETE FROM {KEY_TABLE} WHERE doctype = ? AND name = ?"),
+                vec![doc(), doc_name()],
+            ),
+        ],
+        Dialect::Postgres | Dialect::MySQL => vec![Stmt::new(
+            format!("DELETE FROM {TABLE} WHERE doctype = ? AND name = ?"),
+            vec![doc(), doc_name()],
+        )],
+    }
+}
+
+/// The one-time backfill of SQLite's key table from the FTS rows it mirrors.
+///
+/// `None` for the backends that need no mirror. `OR IGNORE` makes the statement
+/// idempotent, and the caller runs it only when the key table is empty, so a
+/// normal boot never scans the index.
+#[must_use]
+pub fn backfill_keys(dialect: Dialect) -> Option<Stmt> {
+    (dialect == Dialect::SQLite).then(|| {
+        Stmt::raw(format!(
+            "INSERT OR IGNORE INTO {KEY_TABLE} (doctype, name, rowid) \
+             SELECT doctype, name, rowid FROM {TABLE}"
+        ))
+    })
+}
+
+/// Statements that drop every row of `doctypes` from the SQLite index.
+///
+/// Used once, when a build starts excluding the framework's log DocTypes: their
+/// rows are history, not document text, and keeping them would leave a large
+/// index that every write has to maintain. `None` for the other backends, whose
+/// keyed delete is already cheap.
+#[must_use]
+pub fn purge(dialect: Dialect, doctypes: &[&str]) -> Option<Stmt> {
+    if dialect != Dialect::SQLite || doctypes.is_empty() {
+        return None;
+    }
+    let placeholders = vec!["?"; doctypes.len()].join(", ");
+    Some(Stmt::new(
+        format!("DELETE FROM {TABLE} WHERE doctype IN ({placeholders})"),
+        doctypes
+            .iter()
+            .map(|doctype| Value::from(*doctype))
+            .collect(),
+    ))
+}
+
+/// SQLite's `optimize` command: merge the FTS segments after a bulk purge.
+///
+/// `None` for the other backends. The caller treats a failure as best effort:
+/// the index still answers, it only keeps the tombstones.
+#[must_use]
+pub fn optimize(dialect: Dialect) -> Option<Stmt> {
+    (dialect == Dialect::SQLite)
+        .then(|| Stmt::raw(format!("INSERT INTO {TABLE}({TABLE}) VALUES('optimize')")))
 }
 
 /// Statement selecting the `name` column of every matching document.
@@ -159,9 +262,11 @@ mod tests {
     #[test]
     fn each_dialect_gets_its_own_table_and_upsert() {
         let sqlite = ensure_statements(Dialect::SQLite);
-        assert_eq!(sqlite.len(), 1);
+        assert_eq!(sqlite.len(), 2, "FTS table and its key mirror");
         assert!(sqlite[0].contains("USING fts5"));
         assert!(sqlite[0].contains("tokenize='unicode61'"));
+        assert!(sqlite[1].contains(KEY_TABLE));
+        assert!(sqlite[1].contains("PRIMARY KEY (doctype, name)"));
 
         let pg = ensure_statements(Dialect::Postgres);
         assert_eq!(pg.len(), 2, "table and GIN index are separate statements");
@@ -173,11 +278,10 @@ mod tests {
         assert!(mysql[0].contains("FULLTEXT KEY"));
         assert!(mysql[0].contains("ENGINE=InnoDB"));
 
-        assert_eq!(
-            upsert(Dialect::SQLite, "T", "n", "b").len(),
-            2,
-            "FTS5 deletes then inserts"
-        );
+        let sqlite_upsert = upsert(Dialect::SQLite, "T", "n", "b");
+        assert_eq!(sqlite_upsert.len(), 4, "delete by rowid, key, insert, key");
+        assert!(sqlite_upsert[0].sql().contains(KEY_TABLE));
+        assert!(sqlite_upsert[3].sql().contains("last_insert_rowid()"));
         assert_eq!(upsert(Dialect::Postgres, "T", "n", "b").len(), 1);
         assert_eq!(upsert(Dialect::MySQL, "T", "n", "b").len(), 1);
         assert!(
@@ -190,6 +294,42 @@ mod tests {
                 .sql()
                 .contains("ON CONFLICT")
         );
+    }
+
+    #[test]
+    fn sqlite_removes_by_rowid_and_the_other_backends_by_key() {
+        let sqlite = remove(Dialect::SQLite, "T", "n");
+        assert_eq!(sqlite.len(), 2);
+        assert!(sqlite[0].sql().contains("rowid IN"));
+        assert!(sqlite[0].sql().contains(KEY_TABLE));
+        assert!(
+            sqlite[1]
+                .sql()
+                .starts_with("DELETE FROM _ferris_search_key")
+        );
+
+        let pg = remove(Dialect::Postgres, "T", "n");
+        assert_eq!(pg.len(), 1);
+        assert!(pg[0].sql().contains("WHERE doctype = ? AND name = ?"));
+        assert_eq!(remove(Dialect::MySQL, "T", "n").len(), 1);
+    }
+
+    #[test]
+    fn the_key_migration_purges_logs_and_backfills_once() {
+        let backfill = backfill_keys(Dialect::SQLite).expect("SQLite mirrors its rowids");
+        assert!(backfill.sql().contains("INSERT OR IGNORE"));
+        assert!(backfill.sql().contains(KEY_TABLE));
+        assert!(backfill_keys(Dialect::Postgres).is_none());
+
+        let purge_stmt =
+            purge(Dialect::SQLite, &["Audit Event", "Path Log"]).expect("SQLite purges");
+        assert!(purge_stmt.sql().contains("doctype IN (?, ?)"));
+        assert_eq!(purge_stmt.params().len(), 2);
+        assert!(purge(Dialect::SQLite, &[]).is_none());
+        assert!(purge(Dialect::Postgres, &["Audit Event"]).is_none());
+
+        assert!(optimize(Dialect::SQLite).is_some());
+        assert!(optimize(Dialect::MySQL).is_none());
     }
 
     #[test]

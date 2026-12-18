@@ -91,10 +91,10 @@ pub fn report_meta() -> DoctypeMeta {
 ///
 /// These documents are first-class input to the Desk, not just data: the UI
 /// feed (`GET /api/ui-extensions`) merges every `Dashboard` row in beside the
-/// dashboards plugins declare in `describe()`, so creating, editing or deleting
-/// one changes what the Desk shows on the next fetch — the same path a plugin
-/// dashboard takes. `ferris_api::dashboards` is that merge; the Desk renders
-/// both through the identical 12-column grid.
+/// dashboard fixtures seeded from app files, so creating, editing or deleting
+/// one changes what the Desk shows on the next fetch — the same path an app
+/// fixture dashboard takes. `ferris_api::dashboards` is that merge; the Desk renders
+/// both through the identical stage grid (desktop 64 × 36, mobile 36 × 64).
 ///
 /// The document `name` is the dashboard id (the key a per-user
 /// [`crate::contract::DashboardLayout`] override is stored under); `label` is
@@ -122,6 +122,12 @@ pub fn dashboard_meta() -> DoctypeMeta {
                 .description("Desk URL the dashboard is mounted at, e.g. `/sales`."),
         )
         .field(
+            FieldMeta::data("app")
+                .label("App")
+                .description("Owning app when introduced by a fixture; empty means a native Dashboard document.")
+                .hidden(),
+        )
+        .field(
             FieldMeta::check("is_default")
                 .label("Is Default")
                 .default_value("0")
@@ -139,7 +145,12 @@ pub fn dashboard_meta() -> DoctypeMeta {
         .field(
             FieldMeta::table("widgets", "Dashboard Widget")
                 .label("Widgets")
-                .description("Ordered widget placements in the grid."),
+                .description("Ordered desktop widget placements in the 64 × 36 stage grid."),
+        )
+        .field(
+            FieldMeta::table("mobile_widgets", "Dashboard Widget")
+                .label("Mobile Widgets")
+                .description("Ordered mobile widget placements in the 36 × 64 stage grid."),
         )
         // The doctype that *is* a dashboard: its own record opens as one, with
         // no binding to declare — the document name is the dashboard id and
@@ -155,7 +166,8 @@ pub fn dashboard_meta() -> DoctypeMeta {
 /// A row is the document-side twin of `ferris_schema::contract::WidgetInstance`
 /// the registry carries: `widget` references a catalog definition (`owner.name`,
 /// e.g. `host.stat`), `params` are the instance's parameter values, and
-/// `span`/`col`/`row`/`rows` are its 12-column grid box. `widget_id` is the
+/// `span`/`col`/`row`/`rows` are its box in that list's stage grid (desktop
+/// 64 × 36, mobile 36 × 64). `widget_id` is the
 /// instance id unique within the dashboard; the feed falls back to `row-{idx}`
 /// when it is blank, so a hand-written row does not need one.
 #[must_use]
@@ -177,7 +189,15 @@ pub fn dashboard_widget_meta() -> DoctypeMeta {
                 .in_list_view()
                 .description("Widget reference: `owner.name`, e.g. `host.stat`."),
         )
+        .field(
+            FieldMeta::data("parent_widget")
+                .label("Parent Widget")
+                .description("Container widget id for flattened host.container children."),
+        )
         .field(FieldMeta::data("label").label("Label").in_list_view())
+        .field(FieldMeta::check("show_title").label("Show Title"))
+        .field(FieldMeta::data("subtitle").label("Subtitle"))
+        .field(FieldMeta::check("show_subtitle").label("Show Subtitle"))
         .field(
             FieldMeta::json("params")
                 .label("Params")
@@ -275,14 +295,25 @@ pub fn widget_meta() -> DoctypeMeta {
                 .label("Style")
                 .description("Default appearance as a `StyleSpec` object."),
         )
-        .field(FieldMeta::int("span").label("Span"))
-        .field(FieldMeta::int("rows").label("Rows"))
-        .field(FieldMeta::int("min_span").label("Min Span"))
-        .field(FieldMeta::int("min_rows").label("Min Rows"))
+        .field(FieldMeta::int("span").label("Span").description("Desktop default width in 64 × 36 stage cells."))
+        .field(FieldMeta::int("rows").label("Rows").description("Desktop default height in 64 × 36 stage cells."))
+        .field(FieldMeta::int("min_span").label("Min Span").description("Desktop minimum width in stage cells."))
+        .field(FieldMeta::int("min_rows").label("Min Rows").description("Desktop minimum height in stage cells."))
+        .field(FieldMeta::int("mobile_span").label("Mobile Span").description("Mobile default width in 36 × 64 stage cells."))
+        .field(FieldMeta::int("mobile_rows").label("Mobile Rows").description("Mobile default height in 36 × 64 stage cells."))
+        .field(FieldMeta::int("mobile_min_span").label("Mobile Min Span").description("Mobile minimum width in stage cells."))
+        .field(FieldMeta::int("mobile_min_rows").label("Mobile Min Rows").description("Mobile minimum height in stage cells."))
         .field(
             FieldMeta::table("params", "Widget Param")
                 .label("Params")
                 .description("Parameters an instance may configure."),
+        )
+        .field(
+            FieldMeta::check("visible_in_editor")
+                .label("Visible in Editor")
+                .default_value("1")
+                .in_list_view()
+                .description("Offer this widget in the visual dashboard editor palette. Off keeps it usable by explicit fixture or DocType dashboard configurations but hides it from the global palette."),
         )
         .field(
             FieldMeta::check("enabled")

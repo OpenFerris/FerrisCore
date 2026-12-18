@@ -39,7 +39,7 @@ mod tests;
 
 pub use constants::{
     DASHBOARD_LAYOUT, DASHBOARD_SETTINGS, DATA_MODULE, DESIRED_STATE, DESK_LAYOUT, DESK_MODULE,
-    EVENT, NOTIFICATION, NOTIFICATION_SETTINGS, TAG,
+    EVENT, MOBILE_NAVIGATION, NOTIFICATION, NOTIFICATION_SETTINGS, TAG,
 };
 pub use dashboards::{dashboard_layout_meta, dashboard_settings_meta};
 pub use data::{
@@ -49,5 +49,6 @@ pub use desk::{tag_meta, todo_meta};
 pub use registry::{data_doctype_metas, doctype_metas, framework_doctype_metas, register_doctypes};
 pub(crate) use support::system_manager;
 pub use system::{
-    desired_state_meta, desk_layout_meta, event_meta, notification_meta, notification_settings_meta,
+    desired_state_meta, desk_layout_meta, event_meta, mobile_navigation_meta, notification_meta,
+    notification_settings_meta,
 };

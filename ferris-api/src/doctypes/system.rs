@@ -9,9 +9,12 @@
 use ferris_schema::{DoctypeMeta, FieldMeta};
 
 use super::constants::{
-    DESIRED_STATE, DESK_LAYOUT, DESK_MODULE, EVENT, NOTIFICATION, NOTIFICATION_SETTINGS,
+    DESIRED_STATE, DESK_LAYOUT, DESK_MODULE, EVENT, MOBILE_NAVIGATION, NOTIFICATION,
+    NOTIFICATION_SETTINGS,
 };
-use super::support::{all_users, field, required, system_manager, with_default, with_label};
+use super::support::{
+    all_users, field, required, system_manager, system_manager_single, with_default, with_label,
+};
 
 /// A notification addressed to one user.
 ///
@@ -149,6 +152,38 @@ pub fn desk_layout_meta() -> DoctypeMeta {
         // Same as the notification settings: one row per user, owned by them.
         // See `all_users`.
         permissions: Vec::new(),
+        ..Default::default()
+    }
+}
+
+/// Installation defaults for the mobile tab bar.
+///
+/// A Single so every user reads the same baseline: which workspaces make the
+/// global bar (Inicio is always first) and which links each workspace shows as
+/// tabs. The user's own `mobile_preferences.tabs` layers over this row; an
+/// absent field means "inherit the installation default".
+#[must_use]
+pub fn mobile_navigation_meta() -> DoctypeMeta {
+    DoctypeMeta {
+        name: MOBILE_NAVIGATION.to_string(),
+        module: "Desk".to_string(),
+        description: Some(
+            "Installation defaults for the mobile tab bar: global workspaces and the \
+             links each workspace exposes as tabs."
+                .to_string(),
+        ),
+        naming_series: String::new(),
+        fields: vec![
+            with_label(field("global_tabs", "Code"), "Global Tabs"),
+            with_label(field("workspace_tabs", "Code"), "Workspace Tabs"),
+        ],
+        is_single: true,
+        hidden: true,
+        allow_delete: false,
+        // Every signed-in user reads the defaults; only the administrator writes
+        // the installation row. A Single's one row is created lazily, so the
+        // read grant is enough to materialise it.
+        permissions: vec![all_users(true), system_manager_single().into()],
         ..Default::default()
     }
 }

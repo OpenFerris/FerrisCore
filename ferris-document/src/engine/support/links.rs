@@ -103,7 +103,9 @@ fn collect_columns(
                 if let (Some(target), Some(value)) =
                     (target, non_empty_string(document, &field.fieldname))
                 {
-                    push(references, &target, path, value);
+                    if !is_internal_route(&target, value) {
+                        push(references, &target, path, value);
+                    }
                 }
             }
             // `options` names the field that carries the target `DocType`.
@@ -113,7 +115,9 @@ fn collect_columns(
                 if let (Some(target), Some(value)) =
                     (target, non_empty_string(document, &field.fieldname))
                 {
-                    push(references, target, path, value);
+                    if !is_internal_route(&target, value) {
+                        push(references, target, path, value);
+                    }
                 }
             }
             "Table MultiSelect" => {
@@ -127,6 +131,18 @@ fn collect_columns(
             _ => {}
         }
     }
+}
+
+/// Whether a `Page` link is really an internal route.
+///
+/// A `Workspace` projects each declared route as a `Page` link whose
+/// `link_to` is the route (for example `/time-dashboard`), because Frappe's
+/// `Workspace Link` has no route type. Such a value is not the name of a
+/// `Page` document, so resolving it against `tabPage` would reject a perfectly
+/// valid workspace. A document name cannot start with `/`, which makes the
+/// shape unambiguous.
+fn is_internal_route(target: &str, value: &str) -> bool {
+    target == "Page" && value.starts_with('/')
 }
 
 /// The declared `options` of a Link-like field, trimmed and non-empty.

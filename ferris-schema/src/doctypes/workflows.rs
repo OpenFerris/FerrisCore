@@ -9,7 +9,7 @@ use super::permissions::system_manager;
 pub fn workflow_meta() -> DoctypeMeta {
     DoctypeMeta::new("Workflow", BUILD_MODULE)
         .description("A workflow definition bound to a DocType.")
-        .title_field("name")
+        .title_field("doctype")
         .allow_rename()
         .allow_delete()
         .field(FieldMeta::section_break("section_details").label("Details"))

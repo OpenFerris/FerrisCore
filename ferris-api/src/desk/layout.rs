@@ -6,12 +6,15 @@ use std::collections::{HashMap, HashSet};
 use ferris_auth::User;
 use ferris_auth::middleware::AuthenticatedUser;
 use ferris_core::i18n::{I18n, Locale, MetaTranslate};
+use ferris_core::permissions::{Permission, Resource, SYSTEM_MANAGER_ROLE, check_permission};
 use ferris_core::workspaces::{DEFAULT_FOLDER_ICON, WorkspaceFolderSpec, WorkspaceSpec};
 use ferris_schema::contract::{
     DeskIcon, DeskIconPlacement, DeskLayout, DeskModule, pretty_identifier,
 };
 
-use super::modules::{auto_modules, doctype_modules, workspace_module_page};
+use super::modules::{
+    auto_modules, doctype_modules, workspace_module_page, workspace_module_page_for,
+};
 use crate::ApiState;
 use crate::router::RequestLocale;
 use crate::workspace_store::StoredWorkspace;
@@ -83,8 +86,17 @@ pub async fn load_layout_for(
             registry_pages()
         }
     };
-    let folders = ferris_core::workspaces::registered_folders();
-    layout_from_pages(&pages, &folders, saved)
+    let mut folders = ferris_core::workspaces::registered_folders();
+    if let Some(stored) = crate::workspace_store::load_folders(pool).await {
+        for folder in stored {
+            if let Some(existing) = folders.iter_mut().find(|item| item.name == folder.name) {
+                *existing = folder;
+            } else {
+                folders.push(folder);
+            }
+        }
+    }
+    layout_from_pages_for(&pages, &folders, saved, viewer)
 }
 
 /// [`load_layout`], with workspace and link labels resolved for `locale`.
@@ -229,17 +241,51 @@ pub fn layout_from_pages(
     folders: &[WorkspaceFolderSpec],
     saved: Option<&[DeskIconPlacement]>,
 ) -> DeskLayout {
+    layout_from_pages_for(pages, folders, saved, None)
+}
+
+/// [`layout_from_pages`] with a viewer: auto-derived modules only survive when
+/// the viewer may read at least one of their DocTypes.
+///
+/// A workspace hides itself through `Workspace.roles`, but a module with no
+/// declared workspace (the host's `Email`, a third-party app's DocTypes) is
+/// rebuilt from the schema on every request. Without the permission filter a
+/// worker still saw a folder for a module whose every page the server would
+/// refuse. `None` is the framework's own context and keeps every module.
+pub fn layout_from_pages_for(
+    pages: &[StoredWorkspace],
+    folders: &[WorkspaceFolderSpec],
+    saved: Option<&[DeskIconPlacement]>,
+    viewer: Option<&User>,
+) -> DeskLayout {
     let (workspaces, seed): (Vec<DeskModule>, Vec<DeskIcon>) = if pages.is_empty() {
         let modules = auto_modules();
         let icons = modules.iter().map(workspace_icon).collect();
         (modules, icons)
     } else {
-        let claimed: HashSet<&str> = pages.iter().map(|page| page.spec.module.as_str()).collect();
-        let mut out: Vec<DeskModule> = pages.iter().map(workspace_module_page).collect();
+        // A module with a declared workspace owns its own sidebar. Count the
+        // declarations in the registry, not only the pages `viewer` may see:
+        // a host surface hidden by roles (System, Users, Build, …) must not
+        // come back as an auto-derived module with an empty folder. Otherwise
+        // a worker sees the administrator's folders in the desk grid even
+        // though every page behind them was filtered out.
+        let mut claimed: HashSet<String> =
+            pages.iter().map(|page| page.spec.module.clone()).collect();
+        claimed.extend(
+            ferris_core::workspaces::registered_workspaces()
+                .iter()
+                .map(|spec| spec.module.clone()),
+        );
+        let mut out: Vec<DeskModule> = pages
+            .iter()
+            .map(|page| workspace_module_page_for(page, viewer))
+            .collect();
         let mut icons = folder_layout(pages, folders);
         // Fall back to auto-derived modules for modules no app claimed. They
         // belong on the grid too, ungrouped and after everything declared.
-        let derived = doctype_modules(|meta| !claimed.contains(meta.module.as_str()));
+        let derived = doctype_modules(|meta| {
+            !claimed.contains(&meta.module) && viewer.is_none_or(|user| may_read_module(user, meta))
+        });
         icons.extend(derived.iter().map(workspace_icon));
         out.extend(derived);
         (out, icons)
@@ -250,6 +296,23 @@ pub fn layout_from_pages(
         None => seed,
     };
     DeskLayout { icons, workspaces }
+}
+
+/// Whether a viewer may read at least the metadata of a module's DocType.
+///
+/// The rule mirrors `may_read_metadata` in the metadata router: `custom` and
+/// `hidden` DocTypes stay with `System Manager`, and the rest follow the same
+/// `Read` permission the engine applies to their rows. This is a visibility
+/// filter only; the list endpoint still authorizes every row.
+fn may_read_module(user: &User, meta: &ferris_schema::DoctypeMeta) -> bool {
+    if (meta.custom || meta.hidden) && !user.has_role(SYSTEM_MANAGER_ROLE) {
+        return false;
+    }
+    check_permission(
+        user,
+        &Resource::new("doctype", meta.name.clone()),
+        Permission::Read,
+    )
 }
 
 /// The seed grid: the workspaces each declared folder holds, in declaration

@@ -17,6 +17,7 @@ fn spec(name: &str, module: &str, items: Vec<WorkspaceItemSpec>) -> WorkspaceSpe
         module: module.into(),
         icon: None,
         folder: None,
+        dashboard: None,
         items,
     }
 }

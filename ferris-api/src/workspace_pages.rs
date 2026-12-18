@@ -80,7 +80,7 @@ where
         Ok(Some(page)) => Json(localize(
             &state,
             &locale,
-            crate::desk::workspace_module_page(&page),
+            crate::desk::workspace_module_page_for(&page, Some(&user.0)),
         ))
         .into_response(),
         Ok(None) => not_found(&name),
@@ -234,14 +234,7 @@ fn normalize_page_body(body: &mut Value) {
         return;
     };
 
-    const BLOCK_TABLES: &[(&str, &str)] = &[
-        ("links", "links"),
-        ("shortcuts", "shortcuts"),
-        ("charts", "charts"),
-        ("number_cards", "number_cards"),
-        ("quick_lists", "quick_lists"),
-        ("custom_blocks", "custom_blocks"),
-    ];
+    const BLOCK_TABLES: &[(&str, &str)] = &[("links", "links")];
     if let Some(serde_json::Value::Object(blocks)) = object.remove("blocks") {
         for (table, key) in BLOCK_TABLES {
             if !object.contains_key(*table)
@@ -258,6 +251,8 @@ fn normalize_page_body(body: &mut Value) {
         object.entry("is_hidden").or_insert(hidden);
     }
     object.remove("items");
+    // Resolved per viewer from `default_links`; never a `Workspace` column.
+    object.remove("default_route");
     if let Some(roles) = object.remove("roles") {
         let rows = match roles {
             serde_json::Value::Array(values) => values

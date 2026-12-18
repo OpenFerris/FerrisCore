@@ -65,6 +65,11 @@ pub struct FieldDiff {
 pub struct VersionEntry {
     pub version: u32,
     pub changed_by: String,
+    /// The actor's display name, resolved without requiring the caller to hold
+    /// `User.read`. The id stays in `changed_by`; the Desk uses this label when
+    /// it is present and falls back to the id otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_by_label: Option<String>,
     /// RFC 3339, the same spelling the activity feed uses.
     pub changed_at: String,
     /// `Create`/`Update`/`Submit`/`Cancel`/`Amend`/`Delete`/`Restore`, the
@@ -463,6 +468,7 @@ async fn project_versions(
         entries.push(VersionEntry {
             version: version.version,
             changed_by: version.changed_by.clone(),
+            changed_by_label: None,
             changed_at: version.changed_at.to_rfc3339(),
             change_type: version.change_type,
             comment: version.comment.clone(),
@@ -472,7 +478,63 @@ async fn project_versions(
         previous = Some(current);
     }
     entries.reverse();
+    let labels = user_labels(pool, entries.iter().map(|entry| entry.changed_by.as_str())).await;
+    for entry in &mut entries {
+        entry.changed_by_label = labels.get(&entry.changed_by).cloned();
+    }
     entries
+}
+
+/// Resolve version actor ids to `full_name`, then email, then the id.
+///
+/// The history is a read of the document, not of the `User` DocType: a worker
+/// without `User.read` must still see *who* edited their Work Part. This reads
+/// only the three display columns as the framework, never the rest of the
+/// account, and the raw id remains on the wire as the fallback.
+async fn user_labels<'a>(pool: &Db, ids: impl Iterator<Item = &'a str>) -> HashMap<String, String> {
+    let mut unique: Vec<String> = ids
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect();
+    unique.sort();
+    unique.dedup();
+    if unique.is_empty() {
+        return HashMap::new();
+    }
+    let dialect = pool.dialect();
+    let Ok(table) = dialect.quote_ident("tabUser") else {
+        return HashMap::new();
+    };
+    let Ok(name) = dialect.quote_ident("name") else {
+        return HashMap::new();
+    };
+    let placeholders = std::iter::repeat_n("?", unique.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql =
+        format!("SELECT name, full_name, email FROM {table} WHERE {name} IN ({placeholders})");
+    let params = unique.into_iter().map(Value::from).collect();
+    let Ok(rows) = pool.fetch_all(&Stmt::new(sql, params)).await else {
+        return HashMap::new();
+    };
+    let mut labels = HashMap::new();
+    for row in &rows {
+        let Some(id) = row.opt_str("name") else {
+            continue;
+        };
+        let full = row.opt_str("full_name").unwrap_or_default();
+        let email = row.opt_str("email").unwrap_or_default();
+        let label = if !full.trim().is_empty() {
+            full
+        } else if !email.trim().is_empty() {
+            email
+        } else {
+            id.clone()
+        };
+        labels.insert(id, label);
+    }
+    labels
 }
 
 /// The readable field rules for `meta`, resolved once per list request.

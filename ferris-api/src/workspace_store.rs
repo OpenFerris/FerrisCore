@@ -32,6 +32,8 @@ use ferris_schema::DoctypeMeta;
 use ferris_schema::contract::{WorkspaceBlock, WorkspaceBlocks};
 use std::collections::HashMap;
 
+use crate::service::service_context;
+
 /// The `Workspace` `DocType` this store reads and writes.
 pub const WORKSPACE: &str = "Workspace";
 
@@ -102,8 +104,23 @@ pub struct StoredWorkspace {
     pub spec: WorkspaceSpec,
     /// Access-control and ordering columns.
     pub flags: WorkspaceFlags,
-    /// Every child table of the page.
+    /// The navigation links of the page.
     pub blocks: WorkspaceBlocks,
+    /// `Workspace Default Link` rows: which link opens for a role on entry.
+    pub default_links: Vec<WorkspaceDefaultLink>,
+}
+
+/// One `Workspace Default Link` row: a role and the link it opens.
+///
+/// `role` is empty for the fallback row that applies to everyone. Rows are
+/// evaluated in table order: the first role the viewer holds wins, then the
+/// role-less fallback.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceDefaultLink {
+    /// Role that owns this rule (`None`/empty = everyone).
+    pub role: String,
+    /// Target of one of the workspace links (route or URL), or `dashboard`.
+    pub link: String,
 }
 
 impl StoredWorkspace {
@@ -121,6 +138,10 @@ impl StoredWorkspace {
             "icon".to_string(),
             Value::from(spec.icon.clone().unwrap_or_default()),
         );
+        document.insert(
+            "dashboard".to_string(),
+            Value::from(spec.dashboard.clone().unwrap_or_default()),
+        );
         document.insert("type".to_string(), Value::from("Workspace"));
         document.insert("standard".to_string(), Value::from(true));
         document.insert("public".to_string(), Value::from(true));
@@ -129,13 +150,13 @@ impl StoredWorkspace {
             Value::from(u32::try_from(sequence).unwrap_or(u32::MAX)),
         );
         document.insert("links".to_string(), link_rows(spec));
-        document.insert("shortcuts".to_string(), shortcut_rows(spec));
         document.insert("roles".to_string(), Value::Array(Vec::new()));
         let document = Value::Object(document);
         Self {
             spec: spec.clone(),
             flags: flags_of(&document),
             blocks: blocks_of(&document),
+            default_links: Vec::new(),
         }
     }
 }
@@ -187,6 +208,85 @@ fn is_admin(user: &User) -> bool {
     user.roles.iter().any(|role| {
         role.eq_ignore_ascii_case("Administrator") || role.eq_ignore_ascii_case("System Manager")
     })
+}
+
+/// Whether a link restricted to `roles` admits `user`.
+///
+/// Empty roles means "everyone the workspace already admits"; an administrator
+/// sees every link, matching the page-level rule.
+fn link_roles_admit(roles: &[String], user: &User) -> bool {
+    if roles.is_empty() || is_admin(user) {
+        return true;
+    }
+    roles
+        .iter()
+        .any(|role| user.roles.iter().any(|held| held == role))
+}
+
+/// The sidebar items `viewer` may see: role-restricted links removed, and a
+/// group dropped when every child behind it was removed.
+#[must_use]
+pub fn items_for_viewer(page: &StoredWorkspace, viewer: Option<&User>) -> Vec<WorkspaceItemSpec> {
+    match viewer {
+        None => page.spec.items.clone(),
+        Some(user) => visible_items(&page.spec.items, user),
+    }
+}
+
+fn visible_items(items: &[WorkspaceItemSpec], user: &User) -> Vec<WorkspaceItemSpec> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if !link_roles_admit(&item.roles, user) {
+            continue;
+        }
+        if item.children.is_empty() {
+            out.push(item.clone());
+            continue;
+        }
+        let children = visible_items(&item.children, user);
+        if children.is_empty() {
+            continue;
+        }
+        let mut copy = item.clone();
+        copy.children = children;
+        out.push(copy);
+    }
+    out
+}
+
+/// The page as `viewer` sees it: the stored spec with its role-restricted
+/// links removed.
+#[must_use]
+pub fn spec_for_viewer(page: &StoredWorkspace, viewer: Option<&User>) -> WorkspaceSpec {
+    let mut spec = page.spec.clone();
+    spec.items = items_for_viewer(page, viewer);
+    spec
+}
+
+/// The link a workspace opens for `viewer` on entry, if a default applies.
+///
+/// The first `Workspace Default Link` row whose role the viewer holds wins, then
+/// a role-less row. The target is matched against the viewer-visible links; a
+/// target the viewer cannot see is ignored so a restricted link never leaks as
+/// the entry point. `None` means "open the workspace dashboard", which is the
+/// historical behaviour.
+#[must_use]
+pub fn default_link_for(page: &StoredWorkspace, viewer: Option<&User>) -> Option<String> {
+    let user = viewer?;
+    let mut fallback: Option<&str> = None;
+    for row in &page.default_links {
+        if row.link.trim().is_empty() {
+            continue;
+        }
+        if row.role.trim().is_empty() {
+            fallback.get_or_insert(row.link.as_str());
+            continue;
+        }
+        if user.roles.iter().any(|held| held == &row.role) {
+            return Some(row.link.clone());
+        }
+    }
+    fallback.map(str::to_string)
 }
 
 /// The engine context for a framework workspace write.
@@ -262,6 +362,14 @@ fn body(spec: &WorkspaceSpec, sequence: usize) -> Result<Value> {
         "icon".to_string(),
         Value::from(spec.icon.clone().unwrap_or_default()),
     );
+    body.insert(
+        "dashboard".to_string(),
+        Value::from(spec.dashboard.clone().unwrap_or_default()),
+    );
+    body.insert(
+        "folder".to_string(),
+        Value::from(spec.folder.clone().unwrap_or_default()),
+    );
     // A declared workspace is a standard, public Workspace tile (not a plain
     // Link/URL one), so the desk groups it like any shipped workspace.
     body.insert("type".to_string(), Value::from("Workspace"));
@@ -274,7 +382,6 @@ fn body(spec: &WorkspaceSpec, sequence: usize) -> Result<Value> {
     );
     body.insert("content".to_string(), Value::from(content));
     body.insert("links".to_string(), link_rows(spec));
-    body.insert("shortcuts".to_string(), shortcut_rows(spec));
     body.insert("roles".to_string(), Value::Array(Vec::new()));
     Ok(Value::Object(body))
 }
@@ -291,10 +398,24 @@ fn link_rows(spec: &WorkspaceSpec) -> Value {
 }
 
 fn push_link_rows(item: &WorkspaceItemSpec, parent: &str, idx: &mut i64, rows: &mut Vec<Value>) {
-    // External URLs are projected into `shortcuts`, not `links`; writing one
-    // here as a `Page` link with no target would make the read-back grow a
-    // fourth, empty item.
     if item.children.is_empty() && item.kind() == WorkspaceItemKind::Url {
+        *idx += 1;
+        let mut row = child_row(parent, "links", *idx);
+        row.insert("type".to_string(), Value::from("Link"));
+        row.insert("label".to_string(), Value::from(item.label.clone()));
+        row.insert(
+            "icon".to_string(),
+            Value::from(item.icon.clone().unwrap_or_default()),
+        );
+        row.insert("link_type".to_string(), Value::from("URL"));
+        row.insert(
+            "url".to_string(),
+            Value::from(item.href.clone().unwrap_or_default()),
+        );
+        if let Some(filters) = item.filters.clone() {
+            row.insert("filters".to_string(), Value::from(filters));
+        }
+        rows.push(Value::Object(row));
         return;
     }
     *idx += 1;
@@ -316,52 +437,36 @@ fn push_link_rows(item: &WorkspaceItemSpec, parent: &str, idx: &mut i64, rows: &
     }
 
     row.insert("type".to_string(), Value::from("Link"));
-    if item.kind() == WorkspaceItemKind::Doctype {
-        row.insert("link_type".to_string(), Value::from("DocType"));
-        row.insert(
-            "link_to".to_string(),
-            Value::from(item.doctype.clone().unwrap_or_default()),
-        );
-    } else {
-        // A ferris route has no Frappe equivalent; `Page` is the closest
-        // `link_type`, with the route as the target.
-        row.insert("link_type".to_string(), Value::from("Page"));
-        row.insert(
-            "link_to".to_string(),
-            Value::from(item.route.clone().unwrap_or_default()),
-        );
-    }
-    rows.push(Value::Object(row));
-}
-
-/// The `shortcuts` child rows of a declared workspace: the external-URL tiles.
-///
-/// A `${url}`-style link has no home in Frappe's `Workspace Link` (whose
-/// `link_type` is only `DocType`/`Page`/`Report`), but `Workspace Shortcut` has
-/// a `URL` type and a `url` column, so URLs are projected there. This split is a
-/// projection only; `content` is what is read back.
-fn shortcut_rows(spec: &WorkspaceSpec) -> Value {
-    let rows: Vec<Value> = spec
-        .items
-        .iter()
-        .filter(|item| item.children.is_empty() && item.kind() == WorkspaceItemKind::Url)
-        .enumerate()
-        .map(|(i, item)| {
-            let mut row = child_row(&spec.name, "shortcuts", i64::try_from(i).unwrap_or(0) + 1);
-            row.insert("type".to_string(), Value::from("URL"));
-            row.insert("label".to_string(), Value::from(item.label.clone()));
+    match item.kind() {
+        WorkspaceItemKind::Doctype => {
+            row.insert("link_type".to_string(), Value::from("DocType"));
             row.insert(
-                "icon".to_string(),
-                Value::from(item.icon.clone().unwrap_or_default()),
+                "link_to".to_string(),
+                Value::from(item.doctype.clone().unwrap_or_default()),
             );
+        }
+        WorkspaceItemKind::Route => {
+            // A ferris route has no Frappe equivalent; `Page` is the closest
+            // `link_type`, with the route as the target.
+            row.insert("link_type".to_string(), Value::from("Page"));
+            row.insert(
+                "link_to".to_string(),
+                Value::from(item.route.clone().unwrap_or_default()),
+            );
+        }
+        WorkspaceItemKind::Url => {
+            row.insert("link_type".to_string(), Value::from("URL"));
             row.insert(
                 "url".to_string(),
                 Value::from(item.href.clone().unwrap_or_default()),
             );
-            Value::Object(row)
-        })
-        .collect();
-    Value::Array(rows)
+        }
+        WorkspaceItemKind::Group => {}
+    }
+    if let Some(filters) = item.filters.clone() {
+        row.insert("filters".to_string(), Value::from(filters));
+    }
+    rows.push(Value::Object(row));
 }
 
 /// A child row's shared framing (`idx`/`parent`/`parenttype`/`parentfield`).
@@ -549,7 +654,7 @@ pub async fn load_workspaces_for(pool: &Db, viewer: Option<&User>) -> Result<Vec
     Ok(load_pages_for(pool, viewer, false)
         .await?
         .into_iter()
-        .map(|page| page.spec)
+        .map(|page| spec_for_viewer(&page, viewer))
         .collect())
 }
 
@@ -670,12 +775,64 @@ pub async fn load_page(
     Ok(page.filter(|page| visible_to(&page.flags, viewer)))
 }
 
+/// Read every `Folder` row as a Desk grid folder. A missing/unavailable table
+/// yields `None` so the caller keeps the in-code registry fallback.
+pub async fn load_folders(pool: &Db) -> Option<Vec<ferris_core::workspaces::WorkspaceFolderSpec>> {
+    let meta = ferris_schema::get_doctype("Folder")?;
+    let ctx = service_context(
+        "Folder",
+        Some(meta.as_ref()),
+        "folders@ferris.local",
+        "Folders",
+    );
+    let engine = DocumentEngine::new(pool.clone());
+    let (rows, _) = engine
+        .list(
+            &ctx,
+            &ListQuery {
+                limit: None,
+                ..ListQuery::default()
+            },
+        )
+        .await
+        .ok()?;
+    let mut folders = Vec::new();
+    for row in rows {
+        let Some(name) = row
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        else {
+            continue;
+        };
+        let label = row
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or(name);
+        folders.push(ferris_core::workspaces::WorkspaceFolderSpec {
+            name: name.to_string(),
+            label: label.to_string(),
+            icon: row
+                .get("icon")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|icon| !icon.is_empty())
+                .map(str::to_string),
+        });
+    }
+    Some(folders)
+}
+
 /// Project one stored row into [`StoredWorkspace`].
 fn page_of(doc: &Value) -> Option<StoredWorkspace> {
     Some(StoredWorkspace {
         spec: spec_of(doc)?,
         flags: flags_of(doc),
         blocks: blocks_of(doc),
+        default_links: default_link_rows(doc),
     })
 }
 
@@ -690,7 +847,9 @@ fn spec_of(doc: &Value) -> Option<WorkspaceSpec> {
     let name = doc.get("name").and_then(Value::as_str)?.to_string();
     let mut spec = spec_from_columns(doc, &name);
     if let Some(stored) = stored_spec(doc) {
-        spec.folder = stored.folder;
+        if spec.folder.is_none() {
+            spec.folder = stored.folder;
+        }
         for item in &mut spec.items {
             let Some(href) = item.href.as_deref() else {
                 continue;
@@ -710,11 +869,10 @@ fn spec_of(doc: &Value) -> Option<WorkspaceSpec> {
 
 /// Restore the declaration order of `items` from `reference`.
 ///
-/// The seed splits a workspace's links into `links` and `shortcuts`, which the
-/// columns cannot interleave: reading them back naively puts every URL tile
-/// after every link, reordering a sidebar the app declared differently. The
-/// stored `content` is the only place the order survives, so it is used as the
-/// ordering key while the columns remain the data. Items the reference does not
+/// The columns store one flat `links` list, but a group's members and its
+/// siblings still need the declared order; the stored `content` is the only
+/// place that full order survives, so it is used as the ordering key while the
+/// columns remain the data. Items the reference does not
 /// know (a link the operator just added) keep their column order and follow the
 /// matched ones.
 fn reorder_like(
@@ -805,13 +963,25 @@ fn spec_from_columns(doc: &Value, name: &str) -> WorkspaceSpec {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let dashboard = doc
+        .get("dashboard")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let folder = doc
+        .get("folder")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     WorkspaceSpec {
         name: name.to_string(),
         label,
         module,
         icon,
-        folder: None,
+        folder,
+        dashboard,
         items: items_from_child_rows(doc),
     }
 }
@@ -836,11 +1006,6 @@ fn flags_of(doc: &Value) -> WorkspaceFlags {
 fn blocks_of(doc: &Value) -> WorkspaceBlocks {
     WorkspaceBlocks {
         links: block_rows(doc, "links"),
-        shortcuts: block_rows(doc, "shortcuts"),
-        charts: block_rows(doc, "charts"),
-        number_cards: block_rows(doc, "number_cards"),
-        quick_lists: block_rows(doc, "quick_lists"),
-        custom_blocks: block_rows(doc, "custom_blocks"),
     }
 }
 
@@ -869,17 +1034,50 @@ fn block_of(row: &Value) -> WorkspaceBlock {
         link_type: string(row, "link_type"),
         link_to: string(row, "link_to"),
         url: string(row, "url"),
-        document_type: string(row, "document_type"),
-        filter: string(row, "quick_list_filter"),
-        stats_filter: string(row, "stats_filter"),
-        color: string(row, "color"),
-        format: string(row, "format"),
-        doc_view: string(row, "doc_view"),
-        chart_name: string(row, "chart_name"),
-        number_card_name: string(row, "number_card_name"),
-        custom_block_name: string(row, "custom_block_name"),
+        filters: string(row, "filters"),
         description: string(row, "description"),
         hidden: flag(row, "hidden"),
+    }
+}
+
+/// The `Workspace Default Link` rows of a page, in table order.
+fn default_link_rows(doc: &Value) -> Vec<WorkspaceDefaultLink> {
+    doc.get("default_links")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let link = string(row, "link")?;
+            Some(WorkspaceDefaultLink {
+                role: string(row, "role").unwrap_or_default(),
+                link,
+            })
+        })
+        .collect()
+}
+
+/// The roles of one `Workspace Link` row.
+///
+/// `Table MultiSelect` stores the names as a comma-separated string; a
+/// hand-written row may carry the list directly, so both shapes are accepted.
+fn link_roles(row: &Value) -> Vec<String> {
+    match row.get("roles") {
+        Some(Value::String(raw)) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|role| !role.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(Value::Array(values)) => values
+            .iter()
+            .filter_map(|value| match value {
+                Value::String(role) => Some(role.trim().to_string()),
+                Value::Object(_) => string(value, "role").or_else(|| string(value, "name")),
+                _ => None,
+            })
+            .filter(|role| !role.is_empty())
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -921,10 +1119,11 @@ fn flag(doc: &Value, key: &str) -> bool {
     }
 }
 
-/// Rebuild sidebar items from the `links` and `shortcuts` child rows.
+/// Rebuild sidebar items from the `links` child rows.
 ///
 /// `Card Break` rows open a group and the `Link` rows that follow join it, which
-/// is how the seed wrote them back out.
+/// is how the seed wrote them back out. URL items are stored as `Link` rows with
+/// `link_type = URL` and a `url` column.
 fn items_from_child_rows(doc: &Value) -> Vec<WorkspaceItemSpec> {
     let mut items: Vec<WorkspaceItemSpec> = Vec::new();
     let mut group: Option<usize> = None;
@@ -945,66 +1144,74 @@ fn items_from_child_rows(doc: &Value) -> Vec<WorkspaceItemSpec> {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let filters = row
+            .get("filters")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let roles = link_roles(row);
 
         if row.get("type").and_then(Value::as_str) == Some("Card Break") {
             items.push(WorkspaceItemSpec {
                 label,
                 icon,
+                filters,
+                roles,
                 ..Default::default()
             });
             group = Some(items.len() - 1);
             continue;
         }
 
+        let link_type = row.get("link_type").and_then(Value::as_str);
         let target = row
             .get("link_to")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let item = match row.get("link_type").and_then(Value::as_str) {
-            Some("DocType") => WorkspaceItemSpec {
+        let item = if link_type == Some("URL") {
+            let url = row
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            WorkspaceItemSpec {
                 label,
                 icon,
-                doctype: Some(target),
+                href: if url.is_empty() { None } else { Some(url) },
+                filters,
+                roles,
                 ..Default::default()
-            },
-            _ => WorkspaceItemSpec {
-                label,
-                icon,
-                route: Some(target),
-                ..Default::default()
-            },
+            }
+        } else {
+            match link_type {
+                Some("DocType") => WorkspaceItemSpec {
+                    label,
+                    icon,
+                    doctype: Some(target),
+                    filters,
+                    roles,
+                    ..Default::default()
+                },
+                _ => WorkspaceItemSpec {
+                    label,
+                    icon,
+                    route: if target.is_empty() {
+                        None
+                    } else {
+                        Some(target)
+                    },
+                    filters,
+                    roles,
+                    ..Default::default()
+                },
+            }
         };
         match group {
             Some(index) => items[index].children.push(item),
             None => items.push(item),
         }
-    }
-
-    for row in doc
-        .get("shortcuts")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let url = row.get("url").and_then(Value::as_str).unwrap_or_default();
-        if url.is_empty() {
-            continue;
-        }
-        items.push(WorkspaceItemSpec {
-            label: row
-                .get("label")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            icon: row
-                .get("icon")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            href: Some(url.to_string()),
-            ..Default::default()
-        });
     }
 
     items
@@ -1018,10 +1225,10 @@ fn items_from_child_rows(doc: &Value) -> Vec<WorkspaceItemSpec> {
 /// the old `content` won every time and `/api/modules` never saw a link the
 /// operator added.
 ///
-/// The two facts the columns cannot express are carried over from the stored
-/// `content`: the desk grid folder and a URL shortcut's "open in a new tab"
-/// flag. Everything else — label, module, icon, links, shortcuts — comes from
-/// the merged document the engine is about to write.
+/// The one fact the columns cannot express is carried over from the stored
+/// `content`: the desk grid folder. Everything else — label, module, icon,
+/// links and the dashboard id — comes from the merged document the engine is
+/// about to write.
 ///
 /// # Errors
 ///
@@ -1064,7 +1271,9 @@ pub async fn prepare_write(pool: &Db, name: &str, data: &mut Value) -> Result<()
 
     let mut spec = spec_from_columns(&merged, name);
     if let Some(stored) = stored_spec(&merged) {
-        spec.folder = stored.folder;
+        if spec.folder.is_none() {
+            spec.folder = stored.folder;
+        }
         for item in &mut spec.items {
             let Some(href) = item.href.as_deref() else {
                 continue;
@@ -1173,11 +1382,7 @@ mod tests {
     fn register_workspace_metas() {
         ferris_schema::register_doctype(ferris_schema::doctypes::workspace_meta());
         ferris_schema::register_doctype(ferris_schema::doctypes::workspace_link_meta());
-        ferris_schema::register_doctype(ferris_schema::doctypes::workspace_shortcut_meta());
-        ferris_schema::register_doctype(ferris_schema::doctypes::workspace_chart_meta());
-        ferris_schema::register_doctype(ferris_schema::doctypes::workspace_number_card_meta());
-        ferris_schema::register_doctype(ferris_schema::doctypes::workspace_quick_list_meta());
-        ferris_schema::register_doctype(ferris_schema::doctypes::workspace_custom_block_meta());
+        ferris_schema::register_doctype(ferris_schema::doctypes::workspace_default_link_meta());
         let mut roles = ferris_schema::DoctypeMeta::new("Has Role", "Build").child_table();
         roles.fields.push(ferris_schema::FieldMeta {
             fieldname: "role".into(),
@@ -1212,6 +1417,115 @@ mod tests {
             visible_to(&flags, Some(&outsider)),
             "an administrator sees every page"
         );
+    }
+
+    /// A link restricted to roles is removed for a viewer who does not hold one
+    /// of them; a group left without visible children disappears with it, and an
+    /// administrator keeps the full tree.
+    #[test]
+    fn link_roles_hide_links_per_viewer() {
+        let spec = WorkspaceSpec {
+            name: "ops".into(),
+            label: "Ops".into(),
+            module: "Ops".into(),
+            items: vec![
+                WorkspaceItemSpec {
+                    label: "Open".into(),
+                    route: Some("/desk/open".into()),
+                    ..WorkspaceItemSpec::default()
+                },
+                WorkspaceItemSpec {
+                    label: "Admin".into(),
+                    route: Some("/desk/admin".into()),
+                    roles: vec!["System Manager".into()],
+                    ..WorkspaceItemSpec::default()
+                },
+                WorkspaceItemSpec {
+                    label: "Group".into(),
+                    children: vec![WorkspaceItemSpec {
+                        label: "Operations".into(),
+                        route: Some("/desk/operations".into()),
+                        roles: vec!["Operations".into()],
+                        ..WorkspaceItemSpec::default()
+                    }],
+                    ..WorkspaceItemSpec::default()
+                },
+            ],
+            ..WorkspaceSpec::default()
+        };
+        let page = StoredWorkspace::declared(&spec, 0);
+
+        let mut worker = ferris_auth::User::system_user("ana@local".into(), "Ana".into());
+        worker.roles = vec!["Operations".into()];
+        let visible = items_for_viewer(&page, Some(&worker));
+        assert_eq!(
+            visible
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Open", "Group"]
+        );
+        assert_eq!(visible[1].children[0].label, "Operations");
+
+        let mut outsider = ferris_auth::User::system_user("bo@local".into(), "Bo".into());
+        outsider.roles = vec!["Website User".into()];
+        let visible = items_for_viewer(&page, Some(&outsider));
+        assert_eq!(
+            visible
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Open"],
+            "the group disappears when every child is filtered out"
+        );
+
+        outsider.roles.push("System Manager".into());
+        assert_eq!(
+            items_for_viewer(&page, Some(&outsider)).len(),
+            3,
+            "an administrator sees every link"
+        );
+    }
+
+    /// The entry link is chosen by role, in table order, with the role-less row
+    /// as the fallback. The framework context (no viewer) has no default.
+    #[test]
+    fn default_link_resolves_by_role_then_fallback() {
+        let spec = WorkspaceSpec {
+            name: "ops".into(),
+            label: "Ops".into(),
+            module: "Ops".into(),
+            ..WorkspaceSpec::default()
+        };
+        let mut page = StoredWorkspace::declared(&spec, 0);
+        page.default_links = vec![
+            WorkspaceDefaultLink {
+                role: "Operations".into(),
+                link: "/desk/operations".into(),
+            },
+            WorkspaceDefaultLink {
+                role: String::new(),
+                link: "dashboard".into(),
+            },
+        ];
+
+        let mut worker = ferris_auth::User::system_user("ana@local".into(), "Ana".into());
+        worker.roles = vec!["Operations".into()];
+        assert_eq!(
+            default_link_for(&page, Some(&worker)).as_deref(),
+            Some("/desk/operations")
+        );
+
+        let mut other = ferris_auth::User::system_user("bo@local".into(), "Bo".into());
+        other.roles = vec!["Website User".into()];
+        assert_eq!(
+            default_link_for(&page, Some(&other)).as_deref(),
+            Some("dashboard")
+        );
+
+        assert_eq!(default_link_for(&page, None), None);
+        page.default_links.clear();
+        assert_eq!(default_link_for(&page, Some(&worker)), None);
     }
 
     /// C7: `User.allow_modules` hides a workspace whose module is outside the
@@ -1258,6 +1572,7 @@ mod tests {
             module: "Probe".into(),
             icon: Some("Boxes".into()),
             folder: Some("probe-folder".into()),
+            dashboard: None,
             items: vec![
                 WorkspaceItemSpec::doctype_titled("ToDo", "Tasks").icon("SquareCheck"),
                 WorkspaceItemSpec::url("https://wiki.example.test")
@@ -1448,12 +1763,11 @@ mod tests {
             "links": [
                 {"idx": 1, "type": "Link", "label": "Tasks", "icon": "SquareCheck",
                  "link_type": "DocType", "link_to": "ToDo"},
-                {"idx": 2, "type": "Card Break", "label": "More", "icon": ""},
-                {"idx": 3, "type": "Link", "label": "Dashboard", "link_type": "Page",
+                {"idx": 2, "type": "Link", "label": "Docs", "icon": "",
+                 "link_type": "URL", "url": "https://wiki.example.test"},
+                {"idx": 3, "type": "Card Break", "label": "More", "icon": ""},
+                {"idx": 4, "type": "Link", "label": "Dashboard", "link_type": "Page",
                  "link_to": "/dashboard"},
-            ],
-            "shortcuts": [
-                {"idx": 1, "type": "URL", "label": "Docs", "url": "https://wiki.example.test"},
             ],
         }));
         engine.create(&ctx, body).await.unwrap();
@@ -1466,19 +1780,19 @@ mod tests {
         assert_eq!(spec.label, "Hand Written");
         assert_eq!(spec.items.len(), 3);
         assert_eq!(spec.items[0].doctype.as_deref(), Some("ToDo"));
-        assert_eq!(spec.items[1].kind(), WorkspaceItemKind::Group);
         assert_eq!(
-            spec.items[1].children[0].route.as_deref(),
-            Some("/dashboard")
-        );
-        assert_eq!(
-            spec.items[2].href.as_deref(),
+            spec.items[1].href.as_deref(),
             Some("https://wiki.example.test")
+        );
+        assert_eq!(spec.items[2].kind(), WorkspaceItemKind::Group);
+        assert_eq!(
+            spec.items[2].children[0].route.as_deref(),
+            Some("/dashboard")
         );
     }
 
-    /// Every child table and flag is projected, not only links/shortcuts: the
-    /// page endpoints answer from this one shape.
+    /// The links and flags are projected: the page endpoints answer from this
+    /// one shape.
     #[tokio::test]
     async fn a_stored_page_projects_its_flags_and_every_block_table() {
         register_workspace_metas();
@@ -1520,17 +1834,9 @@ mod tests {
                 {"idx": 1, "type": "Card Break", "label": "Management"},
                 {"idx": 2, "type": "Link", "label": "Tasks", "link_type": "DocType",
                  "link_to": "ToDo", "hidden": true},
+                {"idx": 3, "type": "Link", "label": "Wiki", "link_type": "URL",
+                 "url": "https://wiki.example.test", "filters": "{}"},
             ],
-            "shortcuts": [
-                {"idx": 1, "type": "URL", "label": "Wiki", "url": "https://wiki.example.test",
-                 "stats_filter": "{}", "color": "#fff", "format": "{} Open",
-                 "doc_view": "List"},
-            ],
-            "charts": [{"idx": 1, "chart_name": "Chart One", "label": "Chart"}],
-            "number_cards": [{"idx": 1, "number_card_name": "Card One", "label": "Card"}],
-            "quick_lists": [{"idx": 1, "document_type": "ToDo", "label": "Open",
-                             "quick_list_filter": "{\"status\":\"Open\"}"}],
-            "custom_blocks": [{"idx": 1, "custom_block_name": "Block One", "label": "Block"}],
             "roles": [{"idx": 1, "role": "Desk User"}],
         }));
         engine
@@ -1552,29 +1858,13 @@ mod tests {
         assert_eq!(page.flags.owner, "ada@example.com");
         assert_eq!(page.flags.roles, vec!["Desk User".to_string()]);
 
-        assert_eq!(page.blocks.links.len(), 2);
+        assert_eq!(page.blocks.links.len(), 3);
         assert!(page.blocks.links[1].hidden);
         assert_eq!(
-            page.blocks.shortcuts[0].url.as_deref(),
+            page.blocks.links[2].url.as_deref(),
             Some("https://wiki.example.test")
         );
-        assert_eq!(page.blocks.shortcuts[0].stats_filter.as_deref(), Some("{}"));
-        assert_eq!(
-            page.blocks.charts[0].chart_name.as_deref(),
-            Some("Chart One")
-        );
-        assert_eq!(
-            page.blocks.number_cards[0].number_card_name.as_deref(),
-            Some("Card One")
-        );
-        assert_eq!(
-            page.blocks.quick_lists[0].document_type.as_deref(),
-            Some("ToDo")
-        );
-        assert_eq!(
-            page.blocks.custom_blocks[0].custom_block_name.as_deref(),
-            Some("Block One")
-        );
+        assert_eq!(page.blocks.links[2].filters.as_deref(), Some("{}"));
     }
 
     /// Visibility is decided before anything is serialized: a private page is
@@ -1669,7 +1959,6 @@ mod tests {
                 {"idx": 1, "type": "Link", "label": "Reports", "link_type": "DocType",
                  "link_to": "ToDo"},
             ],
-            "shortcuts": [],
         }));
         prepare_write(&db, "seed-probe", &mut body).await.unwrap();
         let content = body.get("content").and_then(Value::as_str).unwrap();

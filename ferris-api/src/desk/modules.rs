@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use ferris_core::User;
 use ferris_core::workspaces::{WorkspaceItemKind, WorkspaceItemSpec, WorkspaceSpec};
 use ferris_schema::contract::{DeskModule, DeskSidebarEntry, pretty_identifier};
 
@@ -124,19 +125,51 @@ fn collect_unresolved(workspace: &str, items: &[WorkspaceItemSpec], out: &mut Ve
 /// a Single, a form with no meta). The workspace itself stays even when every
 /// item is dropped — it is still the app's grid tile and its module.
 pub(super) fn workspace_module(ws: &WorkspaceSpec) -> DeskModule {
+    let items: Vec<DeskSidebarEntry> = ws
+        .items
+        .iter()
+        .filter(|item| item_reaches_something(item))
+        .map(|item| workspace_item_json(item, &ws.name, &ws.module))
+        .collect();
     DeskModule {
         name: ws.name.clone(),
         label: ws.label.clone(),
         module: ws.module.clone(),
         icon: ws.icon.clone(),
-        items: ws
-            .items
-            .iter()
-            .filter(|item| item_reaches_something(item))
-            .map(|item| workspace_item_json(item, &ws.module))
-            .collect(),
+        dashboard: ws.dashboard.clone(),
+        items: with_dashboard_first(items, &ws.name),
         ..Default::default()
     }
+}
+
+/// The first sidebar destination of every workspace: its native dashboard.
+///
+/// The link is derived, not stored: the workspace page is a fact of the routing
+/// model (one board per workspace), so an app cannot forget it and an operator
+/// cannot remove it from the links table. A declaration that already starts
+/// with it is left untouched.
+fn with_dashboard_first(items: Vec<DeskSidebarEntry>, workspace: &str) -> Vec<DeskSidebarEntry> {
+    let route = format!("/desk/workspace/{workspace}");
+    let already_first = items
+        .first()
+        .is_some_and(|item| item.kind == "route" && item.route.as_deref() == Some(route.as_str()));
+    if already_first {
+        return items;
+    }
+    let mut out = Vec::with_capacity(items.len() + 1);
+    out.push(DeskSidebarEntry {
+        kind: "route".to_string(),
+        // The identifier stays English before the locale pass: a user's
+        // sidebar preferences key on `name`, so a translated label must not
+        // move the hidden/reordered row when the UI language changes.
+        name: Some("Dashboard".to_string()),
+        label: "Dashboard".to_string(),
+        icon: Some("LayoutDashboard".to_string()),
+        route: Some(route),
+        ..DeskSidebarEntry::default()
+    });
+    out.extend(items);
+    out
 }
 
 /// Render a stored page: the sidebar module plus the flags and blocks the page
@@ -147,7 +180,15 @@ pub(super) fn workspace_module(ws: &WorkspaceSpec) -> DeskModule {
 /// fetched by name. Blocks are data, not schema: a chart that no longer exists
 /// is still shown (its card says so) rather than silently dropped.
 pub fn workspace_module_page(page: &StoredWorkspace) -> DeskModule {
-    let mut module = workspace_module(&page.spec);
+    workspace_module_page_for(page, None)
+}
+
+/// [`workspace_module_page`] as `viewer` sees it: links behind a role the viewer
+/// does not hold are removed, and the page carries the route it should open on
+/// entry ([`crate::workspace_store::default_link_for`]).
+pub fn workspace_module_page_for(page: &StoredWorkspace, viewer: Option<&User>) -> DeskModule {
+    let spec = crate::workspace_store::spec_for_viewer(page, viewer);
+    let mut module = workspace_module(&spec);
     module.standard = page.flags.standard;
     module.public = page.flags.public;
     module.for_user = page.flags.for_user.clone();
@@ -156,16 +197,76 @@ pub fn workspace_module_page(page: &StoredWorkspace) -> DeskModule {
     module.parent_page = page.flags.parent_page.clone();
     module.kind = page.flags.kind.clone();
     module.roles = page.flags.roles.clone();
+    module.dashboard = page.spec.dashboard.clone();
+    module.default_route = default_route_for(page, &module.items, viewer);
     module.blocks = page.blocks.clone();
     module
+}
+
+/// The route a workspace opens for `viewer`, resolved against the entries it may
+/// actually see. An unknown target falls back to the workspace dashboard, so a
+/// stale default never strands the user on a dead route.
+fn default_route_for(
+    page: &StoredWorkspace,
+    entries: &[DeskSidebarEntry],
+    viewer: Option<&User>,
+) -> Option<String> {
+    let key = crate::workspace_store::default_link_for(page, viewer)?;
+    let dashboard = format!("/desk/workspace/{}", page.spec.name);
+    if key.eq_ignore_ascii_case("dashboard") {
+        return Some(dashboard);
+    }
+    Some(find_entry_target(entries, &key).unwrap_or(dashboard))
+}
+
+/// The target of the entry matching `key`, by route/URL first and by stable
+/// name/label after that. Group children are searched too.
+fn find_entry_target(entries: &[DeskSidebarEntry], key: &str) -> Option<String> {
+    fn by_target(entries: &[DeskSidebarEntry], key: &str) -> Option<String> {
+        for entry in entries {
+            if entry.route.as_deref() == Some(key) || entry.href.as_deref() == Some(key) {
+                return entry.route.clone().or_else(|| entry.href.clone());
+            }
+            if !entry.children.is_empty() {
+                if let Some(found) = by_target(&entry.children, key) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    fn by_name(entries: &[DeskSidebarEntry], key: &str) -> Option<String> {
+        for entry in entries {
+            if entry.name.as_deref() == Some(key) || entry.label == key {
+                if let Some(target) = entry.route.clone().or_else(|| entry.href.clone()) {
+                    return Some(target);
+                }
+            }
+            if !entry.children.is_empty() {
+                if let Some(found) = by_name(&entry.children, key) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    by_target(entries, key).or_else(|| by_name(entries, key))
 }
 
 /// Render one sidebar item (recursively for groups) into the API shape. Every
 /// item carries a `kind` so the desk can render doctype links, internal
 /// routes, external URLs and dropdowns from one contract.
-fn workspace_item_json(item: &WorkspaceItemSpec, module: &str) -> DeskSidebarEntry {
+fn workspace_item_json(
+    item: &WorkspaceItemSpec,
+    workspace: &str,
+    module: &str,
+) -> DeskSidebarEntry {
     let mut entry = DeskSidebarEntry {
         kind: item.kind().as_str().to_string(),
+        // Stable identifier for route/url/group rows; `localize_entry` only
+        // rewrites `label`, so the user's sidebar overlay survives a locale
+        // switch.
+        name: (!item.label.trim().is_empty()).then(|| item.label.clone()),
         label: item.label.clone(),
         icon: item.icon.clone(),
         ..Default::default()
@@ -176,10 +277,16 @@ fn workspace_item_json(item: &WorkspaceItemSpec, module: &str) -> DeskSidebarEnt
             let doctype = item.doctype.clone().unwrap_or_default();
             entry.name = Some(doctype.clone());
             entry.doctype = Some(doctype.clone());
-            entry.route = item
+            let mut route = item
                 .route
                 .clone()
-                .or_else(|| Some(format!("/desk/{module}/{doctype}")));
+                .unwrap_or_else(|| format!("/desk/workspace/{workspace}/{doctype}"));
+            if let Some(filters) = item.filters.as_deref()
+                && !filters.trim().is_empty()
+            {
+                route = format!("{route}?filters={}", urlencoding::encode(filters));
+            }
+            entry.route = Some(route);
             entry.label = if item.label.trim().is_empty() {
                 pretty_identifier(&doctype)
             } else {
@@ -205,7 +312,7 @@ fn workspace_item_json(item: &WorkspaceItemSpec, module: &str) -> DeskSidebarEnt
                 .children
                 .iter()
                 .filter(|child| item_reaches_something(child))
-                .map(|child| workspace_item_json(child, module))
+                .map(|child| workspace_item_json(child, workspace, module))
                 .collect();
         }
     }

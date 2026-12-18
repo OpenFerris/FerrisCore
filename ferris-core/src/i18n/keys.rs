@@ -281,7 +281,7 @@ impl<'a> MetaTranslate<'a> {
     {
         self.i18n
             .message(self.locale, key)
-            .map_or(Cow::Borrowed(fallback), Cow::Borrowed)
+            .map_or_else(|| Cow::Borrowed(fallback), Cow::Owned)
     }
 }
 

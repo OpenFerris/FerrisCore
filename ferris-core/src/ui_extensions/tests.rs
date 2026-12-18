@@ -175,6 +175,7 @@ fn dashboard(id: &str, route: &str, default: bool) -> DashboardSpec {
         default,
         style: None,
         widgets: Vec::new(),
+        mobile_widgets: Vec::new(),
     }
 }
 
@@ -189,6 +190,7 @@ fn instance(id: &str, widget: &str) -> WidgetInstanceSpec {
         row: None,
         rows: None,
         style: None,
+        children: Vec::new(),
     }
 }
 
@@ -346,6 +348,7 @@ fn widget_references_resolve_qualified_bare_and_cross_app() {
                     instance("host", "host.stat"),
                     instance("broken", "nope.missing"),
                 ],
+                mobile_widgets: Vec::new(),
             }],
             ..AppUiSpec::default()
         },
@@ -378,6 +381,7 @@ fn unresolved_widget_references_are_reported_but_kept() {
                 default: false,
                 style: None,
                 widgets: vec![instance("w", "ghost.kpi")],
+                mobile_widgets: Vec::new(),
             }],
             ..AppUiSpec::default()
         },
@@ -401,16 +405,41 @@ fn host_widget_catalog_is_parametrized() {
         .filter(|(owner, _)| owner == "host")
         .map(|(_, d)| d.name.as_str())
         .collect();
-    assert_eq!(names, vec!["stat", "trend", "table"]);
-    // Every host widget requires the DocType parameter — that is what
-    // makes one definition serve every doctype the old hardcoded
-    // dashboard served.
+    assert_eq!(
+        names,
+        vec!["stat", "trend", "table", "action", "links", "container"]
+    );
+    // A data host widget requires a DocType parameter (one definition serves
+    // every doctype); the navigation widget requires the workspace id instead.
     for (_, d) in defs.iter().filter(|(owner, _)| owner == "host") {
+        if d.name == "container" {
+            assert!(d.params.is_empty(), "the container has no data parameters");
+            continue;
+        }
+        if d.name == "action" {
+            let action = d
+                .params
+                .iter()
+                .find(|p| p.name == "action")
+                .expect("the action widget declares its action kind");
+            assert_eq!(action.options, vec!["navigate", "url", "method"]);
+            assert_eq!(action.value_type, "string");
+            assert!(
+                d.params.iter().any(|p| p.name == "label"),
+                "the action widget declares its label"
+            );
+            continue;
+        }
+        let (param, value_type) = if d.name == "links" {
+            ("workspace", "string")
+        } else {
+            ("doctype", "doctype")
+        };
         assert!(
             d.params
                 .iter()
-                .any(|p| p.name == "doctype" && p.required && p.value_type == "doctype"),
-            "{} must require a doctype param",
+                .any(|p| p.name == param && p.required && p.value_type == value_type),
+            "{} must require the {param} param",
             d.name
         );
     }
@@ -446,7 +475,9 @@ fn describe_json_roundtrips() {
                 row: Some(0),
                 rows: Some(4),
                 style: None,
+                children: Vec::new(),
             }],
+            mobile_widgets: Vec::new(),
         }],
         widgets: vec![WidgetDefSpec {
             name: "sales-chart".into(),
@@ -539,11 +570,11 @@ fn route_problem_covers_the_reserved_prefixes() {
     assert!(dashboard_route_problem("/socket.io/x").is_some());
 }
 
-/// The host's own catalog declares a style default for every widget it
-/// publishes — that is the "assign a default" half of the request, and it is
-/// what a user overriding one field starts from.
+/// The host's own catalog declares a **surface-less** style default for every
+/// widget it publishes: only the inner padding, so the widget paints on the
+/// dashboard instead of drawing a card over it.
 #[test]
-fn host_widgets_declare_a_default_style() {
+fn host_widgets_declare_a_surface_less_default() {
     let _g = lock();
     reset();
     let _ = register_host_widgets();
@@ -555,12 +586,17 @@ fn host_widgets_declare_a_default_style() {
             .style
             .as_ref()
             .unwrap_or_else(|| panic!("host widget {} must declare a default style", def.name));
-        assert_eq!(style.background.as_deref(), Some("card"), "{}", def.name);
-        assert_eq!(style.border_width, Some(1), "{}", def.name);
-        assert_eq!(style.border_radius, Some(8), "{}", def.name);
-        assert!(style.padding.is_some(), "{}", def.name);
-        // A token, never a literal colour (AGENTS.md §5).
-        assert!(!style.background.as_deref().unwrap().contains('#'));
+        assert_eq!(style.background, None, "{} has no background", def.name);
+        assert_eq!(style.background_custom, None, "{} has no colour", def.name);
+        assert_eq!(style.border_width, None, "{} has no border", def.name);
+        assert_eq!(
+            style.border_color, None,
+            "{} has no border colour",
+            def.name
+        );
+        assert_eq!(style.border_radius, None, "{} has no radius", def.name);
+        assert_eq!(style.shadow, None, "{} has no shadow", def.name);
+        assert!(style.padding.is_some(), "{} keeps inner padding", def.name);
     }
 }
 
@@ -611,8 +647,8 @@ fn widget_style_by_reference_resolves_through_the_catalog() {
     let _g = lock();
     reset();
     let _ = register_host_widgets();
-    // The host's `stat` declares a card default; an instance overriding only
-    // the padding keeps the rest.
+    // The host's `stat` declares only inner padding; an instance overriding it
+    // keeps the surface-less default.
     let instance = StyleSpec {
         padding: Some(24),
         ..StyleSpec::default()
@@ -620,10 +656,9 @@ fn widget_style_by_reference_resolves_through_the_catalog() {
     let resolved = widget_style_by_reference("host.stat", "app-a", Some(&instance))
         .expect("host.stat resolves");
     assert_eq!(resolved.padding, Some(24), "instance wins");
-    assert_eq!(
-        resolved.background.as_deref(),
-        Some("card"),
-        "from definition"
+    assert!(
+        resolved.background.is_none(),
+        "the host default draws no surface"
     );
 
     // A bare reference resolves against the requesting owner.

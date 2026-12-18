@@ -25,9 +25,13 @@ pub struct Dashboard {
     /// default alone. Optional so an app that declares no style is unaffected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<DashboardStyle>,
-    /// Widget instances, in layout order.
+    /// Widget instances, in layout order (the desktop arrangement).
     #[serde(default)]
     pub widgets: Vec<WidgetInstance>,
+    /// The independent mobile arrangement declared by an app; empty means the
+    /// Desk derives the mobile view from `widgets`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mobile_widgets: Vec<WidgetInstance>,
 }
 
 /// A user's saved arrangement of one app dashboard: `GET|PUT|DELETE
@@ -48,6 +52,10 @@ pub struct DashboardLayout {
     /// The widget instances to render, in layout order: the user's override
     /// when `customized`, else the dashboard's declared seed.
     pub widgets: Vec<WidgetInstance>,
+    /// The mobile arrangement (36 × 64). Empty means "the server has none";
+    /// the Desk then derives one from the desktop list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mobile_widgets: Vec<WidgetInstance>,
     /// The dashboard's saved configuration (style and board geometry), shared
     /// by every user. Absent means "the dashboard declares none"; the effective
     /// style is this layered over the Desk's global default.
@@ -68,6 +76,9 @@ pub struct DashboardLayoutPayload {
     /// The widget instances to store, in layout order.
     #[serde(default)]
     pub widgets: Vec<WidgetInstance>,
+    /// The mobile arrangement (36 × 64). Empty means "keep/derive none".
+    #[serde(default)]
+    pub mobile_widgets: Vec<WidgetInstance>,
     /// The dashboard's configuration override. Absent (or empty) stores none.
     #[serde(default, skip_serializing_if = "DashboardConfig::is_empty")]
     pub config: DashboardConfig,

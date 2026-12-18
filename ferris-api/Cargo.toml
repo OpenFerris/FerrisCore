@@ -29,6 +29,7 @@ axum = { workspace = true }
 axum-login = { workspace = true }
 tower-sessions = { workspace = true }
 uuid = { workspace = true }
+urlencoding = "2.1.3"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

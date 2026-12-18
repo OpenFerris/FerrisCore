@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-api"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -864,13 +864,14 @@ dependencies = [
  "tower",
  "tower-sessions",
  "tracing",
+ "urlencoding",
  "uuid",
  "wiremock",
 ]
 
 [[package]]
 name = "ferris-auth"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -902,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-core"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -922,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-db"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "ferris-core",
  "rust_decimal",
@@ -935,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-document"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -956,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-macro"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -965,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-schema"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "ferris-core",
  "ferris-db",
@@ -976,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-web-shared"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "ferris-core",
  "ferris-schema",
@@ -987,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-web-ui"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "ferris-web-shared",
  "icons",

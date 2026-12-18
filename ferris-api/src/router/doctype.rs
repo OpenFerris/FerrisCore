@@ -27,29 +27,50 @@ fn may_read_metadata(user: &User, meta: &DoctypeMeta) -> bool {
     if (meta.custom || meta.hidden) && !user.has_role(SYSTEM_MANAGER_ROLE) {
         return false;
     }
-    check_permission(
-        user,
-        &Resource::new("doctype", meta.name.clone()),
-        Permission::Read,
-    )
+    let resource = Resource::new("doctype", meta.name.clone());
+    if check_permission(user, &resource, Permission::Read) {
+        return true;
+    }
+    // A `DocPerm` with `if_owner` restricts *rows*, but the form still has to
+    // open for its owner or the rule could never be used. Only a role whose
+    // declared rows carry `if_owner` gets the owner-aware second check, so a
+    // role with no `Read` at all stays denied. The row read still verifies the
+    // real document owner.
+    let owner_read = meta
+        .permissions
+        .iter()
+        .any(|rule| rule.read && rule.if_owner && user.roles.iter().any(|held| held == &rule.role));
+    owner_read
+        && check_permission(
+            user,
+            &resource.with_owner(user.id.clone()),
+            Permission::Read,
+        )
 }
 
-/// Narrow the lifecycle affordances to the caller's `DocPerm` rights.
+/// Narrow the lifecycle and write affordances to the caller's `DocPerm` rights.
 ///
-/// `DynMeta::from_serde_meta` fills `allow_submit`/`allow_cancel`/`allow_amend`
-/// from `is_submittable`, which is what a context without a user (the SSR
-/// bridge, an app) can know. The Desk endpoint does have a user, so it must not
-/// offer an action the policy is about to refuse: the same `check_permission`
-/// the write path uses answers here. A non-submittable DocType never reaches
-/// the policy because the declaration already closes the lifecycle.
-fn apply_lifecycle_affordances(payload: &mut DynMeta, user: &User) {
+/// `DynMeta::from_serde_meta` fills the lifecycle flags from `is_submittable`
+/// and leaves write/create visible, which is what a context without a user (the
+/// SSR bridge, an app) can know. The Desk endpoint does have a user, so it must
+/// not offer an action the policy is about to refuse: the same
+/// `check_permission` the write path uses answers here. A non-submittable
+/// DocType never reaches the lifecycle policy because the declaration already
+/// closes it, but it still has a save policy.
+fn apply_affordances(payload: &mut DynMeta, user: &User) {
+    // No owner here: the form does not know the row's `owner` yet, and the
+    // core's owner shortcut would turn a read-only `if_owner` rule into a Save
+    // button the server then refuses. The actual write still applies the owner
+    // check against the document.
+    let resource = Resource::new("doctype", payload.name.clone());
+    payload.allow_write = check_permission(user, &resource, Permission::Write);
+    payload.allow_create = check_permission(user, &resource, Permission::Create);
     if !payload.is_submittable {
         payload.allow_submit = false;
         payload.allow_cancel = false;
         payload.allow_amend = false;
         return;
     }
-    let resource = Resource::new("doctype", payload.name.clone());
     payload.allow_submit = check_permission(user, &resource, Permission::Submit);
     payload.allow_cancel = check_permission(user, &resource, Permission::Cancel);
     payload.allow_amend = check_permission(user, &resource, Permission::Amend);
@@ -89,7 +110,7 @@ pub(super) async fn meta(
         .await
     {
         Ok(Some(mut payload)) => {
-            apply_lifecycle_affordances(&mut payload, &user);
+            apply_affordances(&mut payload, &user);
             Json(payload).into_response()
         }
         Ok(None) => error_response(Error::Schema(ferris_core::SchemaError::DocTypeNotFound(
@@ -247,7 +268,7 @@ mod tests {
             is_submittable: true,
             ..Default::default()
         };
-        apply_lifecycle_affordances(&mut submittable, &user(&[SYSTEM_MANAGER_ROLE]));
+        apply_affordances(&mut submittable, &user(&[SYSTEM_MANAGER_ROLE]));
         assert!(submittable.allow_submit);
         assert!(submittable.allow_cancel);
         assert!(submittable.allow_amend);
@@ -257,7 +278,7 @@ mod tests {
             is_submittable: true,
             ..Default::default()
         };
-        apply_lifecycle_affordances(&mut denied, &user(&["Lifecycle Affordance Role"]));
+        apply_affordances(&mut denied, &user(&["Lifecycle Affordance Role"]));
         assert!(!denied.allow_submit);
         assert!(!denied.allow_cancel);
         assert!(!denied.allow_amend);
@@ -270,7 +291,7 @@ mod tests {
             allow_amend: true,
             ..Default::default()
         };
-        apply_lifecycle_affordances(&mut plain, &user(&[SYSTEM_MANAGER_ROLE]));
+        apply_affordances(&mut plain, &user(&[SYSTEM_MANAGER_ROLE]));
         assert!(!plain.allow_submit);
         assert!(!plain.allow_cancel);
         assert!(!plain.allow_amend);

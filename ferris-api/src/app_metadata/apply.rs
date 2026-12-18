@@ -254,18 +254,43 @@ async fn apply_fixtures(
             return Err(unknown_doctype(&fixture.doctype, &fixture.path));
         };
         let context = engine_context(&fixture.doctype, Some(&meta), system);
+        let mut body = fixture.value.clone();
+        stamp_definition_app(&meta, &mut body, &bundle.app);
         upsert(
             engine,
             &context,
             &fixture.path,
             &fixture.name,
             fixture.mode,
-            &fixture.value,
+            &body,
             report,
         )
         .await?;
     }
     Ok(())
+}
+
+/// Stamp the owning app on the framework definition rows that carry an `app`
+/// column. Fixture files therefore stay portable: a fixture only names the
+/// definition, never repeating its app.
+fn stamp_definition_app(meta: &DoctypeMeta, body: &mut Value, app: &str) {
+    const DEFINITION_DOCTYPES: [&str; 7] = [
+        "Widget",
+        "Dashboard",
+        "Workspace",
+        "Folder",
+        "Route",
+        "Method",
+        "UI Extension",
+    ];
+    if !DEFINITION_DOCTYPES.contains(&meta.name.as_str())
+        || !meta.fields.iter().any(|field| field.fieldname == "app")
+    {
+        return;
+    }
+    if let Value::Object(object) = body {
+        object.insert("app".to_string(), Value::from(app.to_string()));
+    }
 }
 
 async fn apply_records(

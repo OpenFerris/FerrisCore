@@ -20,7 +20,7 @@
 
 use super::support::{DocShape, WriteSink, read_row_with_shape_via};
 use ferris_core::{Error, Result, ValidationError, Value};
-use ferris_db::Db;
+use ferris_db::{Db, Dialect, Stmt};
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
@@ -69,8 +69,17 @@ pub(in crate::engine) fn ready(db: &Db) -> bool {
 /// write may index and a list may trust the index. A `DocType` without metadata
 /// (a test or a runtime name) keeps the Rust scan on both sides, which is what
 /// makes the two agree: no row of it ever enters the index.
+///
+/// The framework's append-only log tables are deliberately excluded: their rows
+/// are history, not document text, and indexing every audit line made the index
+/// grow without bound while every write paid to maintain it.
+pub(in crate::engine) fn indexable(doctype: &str) -> bool {
+    ferris_schema::get_doctype(doctype).is_some() && !crate::runtime::is_framework_log(doctype)
+}
+
+/// [`indexable`] plus the database's DDL result: whether a write may index.
 pub(in crate::engine) fn ready_for(db: &Db, doctype: &str) -> bool {
-    ready(db) && ferris_schema::get_doctype(doctype).is_some()
+    ready(db) && indexable(doctype)
 }
 
 /// Create the search table and its index, once per database.
@@ -101,8 +110,66 @@ pub(in crate::engine) async fn ensure(db: &Db) -> Result<()> {
             return Err(error);
         }
     }
+    if let Err(error) = migrate_keys(db).await {
+        remember(db, false);
+        return Err(error);
+    }
     remember(db, true);
     Ok(())
+}
+
+/// The one-time SQLite migration from "scan the FTS to find a row" to "look the
+/// rowid up in the key table".
+///
+/// It runs only while the key table is empty: a normal boot finds rows there and
+/// returns without touching the index. The first upgrade also drops the log
+/// DocTypes that older builds indexed and compacts the segments they left
+/// behind; both are one-time costs, not per-boot work.
+#[allow(clippy::result_large_err)] // crate-wide `Error`; boxing it would leak into every caller
+async fn migrate_keys(db: &Db) -> Result<()> {
+    if db.dialect() != Dialect::SQLite {
+        return Ok(());
+    }
+    // Compare the two sides instead of only asking "is the key table empty":
+    // a crash in the middle of the first backfill would otherwise leave the
+    // remaining FTS rows unkeyed, and a later upsert would insert a duplicate
+    // FTS row because it could not find the old rowid. The counts are cheap
+    // once the log rows are gone; before the first purge they are one scan.
+    let fts_rows = count_rows(db, ferris_schema::search::TABLE).await?;
+    let key_rows = count_rows(db, ferris_schema::search::KEY_TABLE).await?;
+    if key_rows >= fts_rows && key_rows > 0 {
+        return Ok(());
+    }
+    // The first upgrade also drops the log DocTypes that older builds indexed
+    // and compacts the segments they left behind.
+    if key_rows == 0 {
+        if let Some(stmt) =
+            ferris_schema::search::purge(db.dialect(), crate::runtime::FRAMEWORK_LOG_DOCTYPES)
+        {
+            db.execute(&stmt).await?;
+        }
+        if let Some(stmt) = ferris_schema::search::optimize(db.dialect()) {
+            // Merging segments is housekeeping: a failure leaves a working
+            // index with tombstones, so it must not disable search.
+            if let Err(error) = db.execute(&stmt).await {
+                tracing::debug!(%error, "full-text index optimize skipped");
+            }
+        }
+    }
+    if let Some(stmt) = ferris_schema::search::backfill_keys(db.dialect()) {
+        db.execute(&stmt).await?;
+    }
+    Ok(())
+}
+
+/// `SELECT count(*)` on one of the search tables.
+#[allow(clippy::result_large_err)] // crate-wide `Error`; boxing it would leak into every caller
+async fn count_rows(db: &Db, table: &str) -> Result<i64> {
+    let row = db
+        .fetch_one(&Stmt::raw(format!("SELECT count(*) AS n FROM {table}")))
+        .await?;
+    row.opt_i64("n")
+        .ok_or_else(|| Error::Validation(ValidationError::Invalid(format!("{table}: no count"))))
 }
 
 /// Index one written document, replacing whatever that name had before.
@@ -138,12 +205,9 @@ pub(in crate::engine) async fn remove(
     doctype: &str,
     name: &str,
 ) -> Result<()> {
-    sink.execute(&ferris_schema::search::remove(
-        sink.dialect(),
-        doctype,
-        name,
-    ))
-    .await?;
+    for stmt in ferris_schema::search::remove(sink.dialect(), doctype, name) {
+        sink.execute(&stmt).await?;
+    }
     Ok(())
 }
 
@@ -156,7 +220,7 @@ pub(in crate::engine) async fn remove(
 /// it is a migration, not a request path.
 pub(in crate::engine) async fn rebuild(db: &Db, doctype: &str) -> Result<usize> {
     ensure(db).await?;
-    if ferris_schema::get_doctype(doctype).is_none() {
+    if !indexable(doctype) {
         return Ok(0);
     }
     let table = super::table_name(doctype)?;
@@ -187,6 +251,11 @@ pub(in crate::engine) async fn names(
     term: &str,
 ) -> Result<HashSet<String>> {
     ensure(db).await?;
+    if !indexable(doctype) {
+        // Not indexed: the caller must keep its Rust scan, not read an empty
+        // result as "no document matches".
+        return Err(unavailable());
+    }
     let rows = db
         .fetch_all(&ferris_schema::search::search(db.dialect(), doctype, term))
         .await?;

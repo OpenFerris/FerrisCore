@@ -49,10 +49,7 @@ pub use desk::{
 };
 pub use engagement::{EngagementPage, LikeState};
 pub use identity::WebUser;
-pub use layout::{
-    CELL_HEIGHT_PX, COLUMN, DECLARED_COLUMNS, DEFAULT_GAP_PX, DEFAULT_ROWS, GRID_SCALE, Placement,
-    Sizing,
-};
+pub use layout::{CELL_HEIGHT_PX, DEFAULT_GAP_PX, MAX_ITEMS, Placement, Sizing, Stage};
 pub use list::{
     ApiResponse, FILTER_OPERATORS, Filter, FilterOp, ListRequest, Neighbors, or_groups,
 };

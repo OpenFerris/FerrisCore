@@ -48,8 +48,7 @@
 use chrono::{DateTime, Utc};
 use ferris_core::{Error, Result, SerializationError, ValidationError, Value};
 use ferris_db::Stmt;
-use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::collections::HashMap;
 
 use crate::engine::support::WriteSink;
 use crate::versioning::{ChangeType, DocumentVersion, TAB_VERSION, change_type_json};
@@ -62,19 +61,28 @@ use crate::versioning::{ChangeType, DocumentVersion, TAB_VERSION, change_type_js
 /// Business DocTypes keep their history; this list is deliberately small,
 /// explicit and named after the reserved log types, so a normal DocType cannot
 /// fall into it by accident.
-static FRAMEWORK_LOG_DOCTYPES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
-    [
-        "Audit Event",
-        "Path Log",
-        "API Request Log",
-        "View Log",
-        "Error Log",
-        "Activity Log",
-        "Access Log",
-    ]
-    .into_iter()
-    .collect()
-});
+///
+/// The same list keeps these rows out of the full-text index. A log row is not
+/// document text: indexing it made every audit write pay a `DELETE` over an
+/// index that grew to hundreds of thousands of rows, which is exactly the
+/// write-lock contention the SQLite pool waited on.
+pub(crate) const FRAMEWORK_LOG_DOCTYPES: &[&str] = &[
+    "Audit Event",
+    "Path Log",
+    "API Request Log",
+    "View Log",
+    "Error Log",
+    "Activity Log",
+    "Access Log",
+    "Scheduled Job Log",
+    "RQ Job",
+    "RQ Worker",
+];
+
+/// Whether `doctype` is one of the framework's append-only log tables.
+pub(crate) fn is_framework_log(doctype: &str) -> bool {
+    FRAMEWORK_LOG_DOCTYPES.contains(&doctype)
+}
 
 /// The RFC 3339 timestamp the side tables store.
 ///
@@ -114,7 +122,7 @@ pub(crate) async fn record_version_in_tx(
 ) -> Result<()> {
     // Framework log rows carry their own payload; a version snapshot of one is
     // redundant. Business DocTypes are unaffected.
-    if FRAMEWORK_LOG_DOCTYPES.contains(doctype) {
+    if is_framework_log(doctype) {
         return Ok(());
     }
     let Some(fields) = data.as_object() else {

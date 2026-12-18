@@ -548,7 +548,7 @@
 "components.form.view.date_field" = "Date field"
 "components.form.view.date_field_hint" = "The day the document appears on. Empty uses the creation date."
 "components.form.view.default_view" = "Default view"
-"components.form.view.default_view_hint" = "The view opened when entering the DocType. List is the index; the others open once per session."
+"components.form.view.default_view_hint" = "The view opened by default when entering the DocType. After the user opens a view, the last opened view is remembered for their account."
 "components.form.view.dependency_field" = "Dependency field"
 "components.form.view.dependency_field_hint" = "Optional. A Link to this same DocType; the bar shows which document it depends on."
 "components.form.view.end_field" = "End field"
@@ -916,7 +916,9 @@
 "components.form.sidebar.unlike_document" = "Unlike this document"
 "components.form.sidebar.unshare_failed" = "Could not remove the share"
 "components.form.status.cancelled_readonly" = "This document is cancelled: its fields are read-only. Use Amend to create a draft."
+"components.form.status.cancelled_readonly_plain" = "This document is cancelled: its fields are read-only."
 "components.form.status.submitted_readonly" = "This document is submitted: its fields are read-only. Use Amend to create a draft."
+"components.form.status.submitted_readonly_plain" = "This document is submitted: its fields are read-only."
 "components.form.write.error.like" = "Could not update the like"
 "components.form.write.error.reload" = "Could not reload the document"
 "components.form.write.error.reload_meta" = "Could not reload the metadata of {doctype}"
@@ -926,7 +928,6 @@
 "components.doc_picker.show_options" = "Show options"
 
 # OpenUI slots, list search and paging
-"components.list.table.footer" = "List paging"
 "components.list.search.aria" = "Search this list"
 "components.list.search.placeholder" = "Search…"
 "components.list.search.clear" = "Clear search"

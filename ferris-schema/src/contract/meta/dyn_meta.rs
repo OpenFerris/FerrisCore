@@ -16,6 +16,13 @@ const fn default_show_title_field_in_link() -> bool {
     true
 }
 
+/// A payload emitted before the write affordances existed keeps the historical
+/// behaviour: the form offers Save and the engine refuses the write. The Desk
+/// endpoint narrows both flags with the caller's `DocPerm`.
+const fn default_write_affordance() -> bool {
+    true
+}
+
 /// Metadata of one DocType, as served by `GET /api/doctype/meta/{doctype}`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DynMeta {
@@ -117,6 +124,10 @@ pub struct DynMeta {
     #[serde(default)]
     pub gantt_progress_field: Option<String>,
     /// UI affordance flags (authorization still flows through the engine).
+    #[serde(default = "default_write_affordance")]
+    pub allow_write: bool,
+    #[serde(default = "default_write_affordance")]
+    pub allow_create: bool,
     #[serde(default)]
     pub allow_amend: bool,
     #[serde(default)]
@@ -305,6 +316,10 @@ impl DynMeta {
         payload.allow_submit = payload.is_submittable;
         payload.allow_cancel = payload.is_submittable;
         payload.allow_amend = payload.is_submittable;
+        // The Desk endpoint narrows these with the caller's policy; a context
+        // without a user (SSR, an app) keeps the historical affordance.
+        payload.allow_write = true;
+        payload.allow_create = true;
         payload.track_changes = m.tracks_changes();
         Ok(payload)
     }

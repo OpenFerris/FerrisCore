@@ -64,6 +64,9 @@ pub struct WorkspaceSpec {
     /// Sidebar links, in display order.
     #[serde(default)]
     pub items: Vec<WorkspaceItemSpec>,
+    /// Native dashboard id this workspace renders (optional). Not a Link.
+    #[serde(default)]
+    pub dashboard: Option<String>,
 }
 
 /// One sidebar link (or group of links) inside a workspace.
@@ -88,6 +91,13 @@ pub struct WorkspaceItemSpec {
     /// Open an external URL in a new tab.
     #[serde(default)]
     pub open_in_new_tab: bool,
+    /// Optional JSON filters (Desk ListFilter shape) applied to a doctype link.
+    #[serde(default)]
+    pub filters: Option<String>,
+    /// Roles that may see this item. Empty means everyone admitted to the
+    /// workspace; a non-empty list requires the viewer to hold one of them.
+    #[serde(default)]
+    pub roles: Vec<String>,
     /// Non-empty => this item is a group (collapsible dropdown).
     #[serde(default)]
     pub children: Vec<WorkspaceItemSpec>,
@@ -236,6 +246,13 @@ impl WorkspaceSpec {
         self
     }
 
+    /// Set the native dashboard id this workspace renders.
+    #[must_use]
+    pub fn dashboard(mut self, dashboard: impl Into<String>) -> Self {
+        self.dashboard = Some(dashboard.into());
+        self
+    }
+
     /// Append a collapsible group of links.
     #[must_use]
     pub fn group(mut self, label: impl Into<String>, children: Vec<WorkspaceItemSpec>) -> Self {
@@ -318,6 +335,13 @@ impl WorkspaceItemSpec {
     #[must_use]
     pub const fn new_tab(mut self) -> Self {
         self.open_in_new_tab = true;
+        self
+    }
+
+    /// Set optional JSON filters (Desk ListFilter shape) for a doctype link.
+    #[must_use]
+    pub fn filters(mut self, filters: impl Into<String>) -> Self {
+        self.filters = Some(filters.into());
         self
     }
 }

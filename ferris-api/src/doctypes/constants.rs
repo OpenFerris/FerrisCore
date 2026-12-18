@@ -9,6 +9,7 @@ pub const NOTIFICATION: &str = "Notification";
 pub const EVENT: &str = "Event";
 pub const NOTIFICATION_SETTINGS: &str = "Notification Settings";
 pub const DESK_LAYOUT: &str = "Desk Layout";
+pub const MOBILE_NAVIGATION: &str = "Mobile Navigation";
 pub const DESIRED_STATE: &str = "Desired State";
 pub const DASHBOARD_LAYOUT: &str = "Dashboard Layout";
 pub const DASHBOARD_SETTINGS: &str = "Dashboard Settings";

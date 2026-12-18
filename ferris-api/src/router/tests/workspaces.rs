@@ -12,11 +12,7 @@ use super::harness::{app, login_as, request, test_state};
 fn register_workspace_metas() {
     ferris_schema::register_doctype(ferris_schema::doctypes::workspace_meta());
     ferris_schema::register_doctype(ferris_schema::doctypes::workspace_link_meta());
-    ferris_schema::register_doctype(ferris_schema::doctypes::workspace_shortcut_meta());
-    ferris_schema::register_doctype(ferris_schema::doctypes::workspace_chart_meta());
-    ferris_schema::register_doctype(ferris_schema::doctypes::workspace_number_card_meta());
-    ferris_schema::register_doctype(ferris_schema::doctypes::workspace_quick_list_meta());
-    ferris_schema::register_doctype(ferris_schema::doctypes::workspace_custom_block_meta());
+    ferris_schema::register_doctype(ferris_schema::doctypes::workspace_default_link_meta());
     let mut roles = ferris_schema::DoctypeMeta::new("Has Role", "Build").child_table();
     roles.fields.push(ferris_schema::FieldMeta {
         fieldname: "role".into(),

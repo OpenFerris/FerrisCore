@@ -32,13 +32,11 @@ fn app_package(root: &Path, name: &str) -> PathBuf {
     std::fs::write(package.join("world/customizations/ToDo.json"), "{}").unwrap();
     std::fs::write(package.join("world/data/starter.txt"), "starter").unwrap();
     std::fs::write(package.join("world/secrets/token"), "must-not-copy").unwrap();
-    std::fs::write(
-        package.join("plugin.toml"),
-        format!(
-            "name = \"{name}\"\nversion = \"0.1.0\"\n\n[config]\ncurrency = \"EUR\"\nlocale = \"es\"\n"
-        ),
-    )
-    .unwrap();
+    let manifest = format!(
+        "name = \"{name}\"\nversion = \"0.1.0\"\n\n[config]\ncurrency = \"EUR\"\nlocale = \"es\"\n"
+    );
+    std::fs::write(package.join("plugin.toml"), &manifest).unwrap();
+    std::fs::write(package.join("world/plugin.toml"), manifest).unwrap();
     std::fs::write(package.join(format!("{name}.wasm")), b"\0asm").unwrap();
     package
 }

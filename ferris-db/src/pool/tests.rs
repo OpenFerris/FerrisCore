@@ -127,12 +127,16 @@ async fn sqlite_connection_pragmas_are_applied() {
         .fetch_one(&Stmt::raw("PRAGMA wal_autocheckpoint"))
         .await
         .unwrap();
-    assert_eq!(autocheckpoint.opt_i64("wal_autocheckpoint"), Some(1000));
+    assert_eq!(
+        autocheckpoint.opt_i64("wal_autocheckpoint"),
+        Some(2000),
+        "8 MiB of WAL between checkpoints: half the checkpoint rate of the old 1000"
+    );
     let cache = db.fetch_one(&Stmt::raw("PRAGMA cache_size")).await.unwrap();
     assert_eq!(
         cache.opt_i64("cache_size"),
-        Some(-4000),
-        "4 MiB per connection: a larger cache only hides the OS page cache"
+        Some(-16384),
+        "16 MiB per connection keeps a real installation's hot pages resident"
     );
 }
 

@@ -245,6 +245,65 @@ async fn credential_columns_are_not_indexed() {
     }
 }
 
+/// `ensure_table` creates the `creation` index the append-only log views sort
+/// by, outside the checksummed `document_indexes` list.
+#[tokio::test]
+async fn ensure_table_indexes_the_log_sort_column() {
+    register();
+    let engine = engine().await;
+    let table = engine.ensure_table(DOCTYPE).await.unwrap();
+    let index = format!("idx_{table}_creation");
+    let found = engine
+        .db()
+        .fetch_optional(&Stmt::new(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+            vec![Value::from(index.clone())],
+        ))
+        .await
+        .unwrap();
+    assert!(found.is_some(), "missing {index}");
+}
+
+/// The framework's append-only log tables are not document text: they stay out
+/// of the index, and list search for one still answers through the Rust scan.
+#[tokio::test]
+async fn framework_logs_stay_out_of_the_index_and_use_the_scan() {
+    const LOG: &str = "Path Log";
+    ferris_schema::register_doctype(DoctypeMeta {
+        name: LOG.to_string(),
+        fields: vec![field("title", "Data", 0)],
+        ..Default::default()
+    });
+    let engine = engine().await;
+    let ctx = EngineContext::new(LOG, "").allow_anonymous(true);
+    engine.ensure_table(LOG).await.unwrap();
+
+    let name = create(&engine, &ctx, "needle in the log").await;
+    let params = crate::ListQuery {
+        search: Some("needle".to_string()),
+        ..Default::default()
+    };
+    let (documents, total) = engine.list(&ctx, &params).await.unwrap();
+    assert_eq!(total, 1, "the Rust scan must find the log row");
+    assert_eq!(
+        documents[0].get("name").and_then(Value::as_str),
+        Some(name.as_str())
+    );
+
+    if crate::engine::search::ready(engine.db()) {
+        let rows = engine
+            .db()
+            .fetch_all(&Stmt::new(
+                "SELECT name FROM _ferris_search WHERE doctype = ?",
+                vec![Value::from(LOG)],
+            ))
+            .await
+            .unwrap();
+        assert!(rows.is_empty(), "a log row reached the full-text index");
+        assert_eq!(engine.reindex_search(LOG).await.unwrap(), 0);
+    }
+}
+
 /// The longest run of alphanumerics in `text`, which a tokenizer keeps as one
 /// token. The whole run, not a prefix: a full-text match is a token match, so a
 /// prefix would be invisible even when the value *is* indexed.

@@ -50,6 +50,7 @@ pub mod tags;
 mod themes;
 pub mod types;
 mod ui;
+pub mod ui_extensions_store;
 pub mod widgets;
 mod workspace_pages;
 pub mod workspace_store;
@@ -107,8 +108,9 @@ pub use types::{ApiError, ListParams, ListResponse, Order};
 pub use ui::ui_extensions;
 pub use widgets::{script_by_name, script_by_path, stylesheet_by_name};
 pub use workspace_store::{
-    StoredWorkspace, WorkspaceFlags, WorkspaceSeedReport, load_page, load_pages_for,
-    load_workspaces, load_workspaces_for, reset_workspace, seed_workspaces, visible_to,
+    StoredWorkspace, WorkspaceDefaultLink, WorkspaceFlags, WorkspaceSeedReport, default_link_for,
+    items_for_viewer, load_page, load_pages_for, load_workspaces, load_workspaces_for,
+    reset_workspace, seed_workspaces, spec_for_viewer, visible_to,
 };
 
 #[cfg(test)]

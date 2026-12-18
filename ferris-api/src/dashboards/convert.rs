@@ -46,6 +46,7 @@ pub(super) fn to_dashboard(value: &Value) -> Option<contract::Dashboard> {
         // shared `Dashboard Layout` row and layers over it.
         style: style_of(value.get("style")),
         widgets: instances(value.get("widgets")),
+        mobile_widgets: instances(value.get("mobile_widgets")),
     })
 }
 
@@ -54,11 +55,12 @@ pub(super) fn to_dashboard(value: &Value) -> Option<contract::Dashboard> {
 /// A row without a `widget` reference is dropped: an instance that names no
 /// definition can never render. The instance id falls back to the row's `idx`
 /// (`row-{idx}`) so a hand-written child row does not need a `widget_id`.
+#[allow(clippy::too_many_lines)]
 pub(super) fn instances(raw: Option<&Value>) -> Vec<contract::WidgetInstance> {
     let Some(rows) = raw.and_then(Value::as_array) else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(rows.len());
+    let mut parsed: Vec<(String, contract::WidgetInstance)> = Vec::with_capacity(rows.len());
     for (position, row) in rows.iter().enumerate() {
         let reference = row
             .get("widget")
@@ -75,40 +77,98 @@ pub(super) fn instances(raw: Option<&Value>) -> Vec<contract::WidgetInstance> {
             .unwrap_or(position as u64 + 1);
         let id = row
             .get("widget_id")
+            .or_else(|| row.get("id"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .map_or_else(|| format!("row-{idx}"), str::to_string);
-        out.push(contract::WidgetInstance {
-            id,
-            widget: reference.to_string(),
-            label: row
-                .get("label")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|label| !label.is_empty())
-                .map(str::to_string),
-            // The `Dashboard Widget` child table has no chrome columns (unlike
-            // the Desk's layout row): the host defaults apply to a document
-            // dashboard, and the layout editor overlays its own values on the
-            // saved row.
-            show_title: None,
-            subtitle: None,
-            show_subtitle: None,
-            params: params(row.get("params")),
-            span: dimension(row.get("span"), 1, 12),
-            col: dimension(row.get("col"), 0, 11),
-            row: row
-                .get("row")
-                .and_then(Value::as_i64)
-                .and_then(|row| u16::try_from(row).ok()),
-            rows: dimension(row.get("rows"), 1, u8::MAX),
-            // The instance's own style; absent means it inherits the
-            // definition's declared default.
-            style: style_of(row.get("style")),
-        });
+        let parent = row
+            .get("parent_widget")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|parent| !parent.is_empty())
+            .map(str::to_string);
+        let children =
+            row.get("children")
+                .and_then(Value::as_array)
+                .map_or_else(Vec::new, |nested| {
+                    let value = Value::Array(nested.clone());
+                    instances(Some(&value))
+                });
+        parsed.push((
+            parent.unwrap_or_default(),
+            contract::WidgetInstance {
+                id,
+                widget: reference.to_string(),
+                label: row
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|label| !label.is_empty())
+                    .map(str::to_string),
+                show_title: row.get("show_title").and_then(Value::as_bool),
+                subtitle: row
+                    .get("subtitle")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|subtitle| !subtitle.is_empty())
+                    .map(str::to_string),
+                show_subtitle: row.get("show_subtitle").and_then(Value::as_bool),
+                params: params(row.get("params")),
+                span: dimension(row.get("span"), 1, u8::MAX),
+                col: dimension(row.get("col"), 0, u8::MAX),
+                row: row
+                    .get("row")
+                    .and_then(Value::as_i64)
+                    .and_then(|row| u16::try_from(row).ok()),
+                rows: dimension(row.get("rows"), 1, u8::MAX),
+                style: style_of(row.get("style")),
+                children,
+            },
+        ));
     }
-    out
+
+    // Rebuild flattened container children (`parent_widget`) into nested
+    // `children`, preserving declaration order. A dangling or forward parent
+    // stays top-level instead of disappearing.
+    let mut index_of: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (index, (_, row)) in parsed.iter().enumerate() {
+        if !row.id.is_empty() {
+            index_of.entry(row.id.clone()).or_insert(index);
+        }
+    }
+    let mut parents: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for (index, (parent_id, _)) in parsed.iter().enumerate() {
+        if parent_id.is_empty() {
+            continue;
+        }
+        if let Some(parent) = index_of
+            .get(parent_id)
+            .copied()
+            .filter(|parent| *parent < index)
+        {
+            parents.insert(index, parent);
+        }
+    }
+    let mut nodes: Vec<Option<contract::WidgetInstance>> =
+        parsed.into_iter().map(|(_, row)| Some(row)).collect();
+    for index in (0..nodes.len()).rev() {
+        let Some(mut node) = nodes[index].take() else {
+            continue;
+        };
+        node.children.reverse();
+        match parents.get(&index).copied() {
+            Some(parent) => {
+                if let Some(parent_node) = nodes.get_mut(parent).and_then(Option::as_mut) {
+                    parent_node.children.push(node);
+                } else {
+                    nodes[index] = Some(node);
+                }
+            }
+            None => nodes[index] = Some(node),
+        }
+    }
+    nodes.into_iter().flatten().collect()
 }
 
 /// A JSON-typed style field as the contract's shape.

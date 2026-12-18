@@ -70,8 +70,7 @@ fn document_indexes_are_valid_ddl_on_every_dialect() {
 /// SCH-03 / PERF-16: Postgres and SQLite index names are shared by every table
 /// in the schema, so the old fixed `idx_owner`/`idx_modified`/`idx_docstatus`
 /// gave the index to the first DocType table and silently skipped the rest.
-/// Each table must get its own three `CREATE INDEX` statements under distinct
-/// names.
+/// Each table must get its own `CREATE INDEX` statements under distinct names.
 #[test]
 fn standard_indexes_are_named_per_table() {
     for dialect in [Dialect::Postgres, Dialect::MySQL, Dialect::SQLite] {

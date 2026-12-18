@@ -142,11 +142,6 @@ const CLEANUP: &[Cleanup] = &[
         label: "Workspace Link rows",
     },
     Cleanup {
-        table: "tabWorkspaceShortcut",
-        condition: "type = 'DocType' AND link_to = ?",
-        label: "Workspace Shortcut rows",
-    },
-    Cleanup {
         table: "tabReport",
         condition: "ref_doctype = ?",
         label: "Report rows",

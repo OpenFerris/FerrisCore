@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use crate::error::{ConfigError, Error, Result};
 
@@ -252,6 +252,16 @@ fn flatten_table(
     Ok(())
 }
 
+/// One shared catalogue set: cloned [`I18n`] handles point at the same inner
+/// value, so `ferris dev` can reload app catalogues in place and every router
+/// clone sees the new messages.
+#[derive(Debug, Clone)]
+struct I18nInner {
+    default: Locale,
+    supported: Vec<Locale>,
+    catalogs: BTreeMap<String, Catalog>,
+}
+
 /// The process-wide catalogue set and locale policy.
 ///
 /// [`I18n::new`] always embeds `en` (the ultimate fallback) and `es`, then
@@ -259,11 +269,7 @@ fn flatten_table(
 /// still negotiable; it just resolves every key through the fallback chain.
 #[derive(Debug, Clone)]
 pub struct I18n {
-    default: Locale,
-    supported: Vec<Locale>,
-    /// Shared so cloning the catalogue set (the router clones its state for
-    /// every route) is O(1) instead of copying every message of every locale.
-    catalogs: Arc<BTreeMap<String, Catalog>>,
+    inner: Arc<RwLock<I18nInner>>,
 }
 
 impl I18n {
@@ -302,22 +308,24 @@ impl I18n {
         }
 
         Self {
-            default,
-            supported: supported_locales,
-            catalogs: Arc::new(catalogs),
+            inner: Arc::new(RwLock::new(I18nInner {
+                default,
+                supported: supported_locales,
+                catalogs,
+            })),
         }
     }
 
     /// The fallback locale used when negotiation finds nothing.
     #[must_use]
-    pub fn default_locale(&self) -> &Locale {
-        &self.default
+    pub fn default_locale(&self) -> Locale {
+        Self::read(&self.inner).default.clone()
     }
 
     /// Locales this instance can negotiate, `en` first.
     #[must_use]
-    pub fn supported(&self) -> &[Locale] {
-        &self.supported
+    pub fn supported(&self) -> Vec<Locale> {
+        Self::read(&self.inner).supported.clone()
     }
 
     /// Pick the best locale for an `Accept-Language` header.
@@ -326,9 +334,10 @@ impl I18n {
     /// [`negotiate`] for the matching rules.
     #[must_use]
     pub fn negotiate(&self, accept_language: Option<&str>) -> Locale {
+        let inner = Self::read(&self.inner);
         accept_language.map_or_else(
-            || self.default.clone(),
-            |header| negotiate(header, &self.supported, &self.default),
+            || inner.default.clone(),
+            |header| negotiate(header, &inner.supported, &inner.default),
         )
     }
 
@@ -339,20 +348,39 @@ impl I18n {
     /// locale, so a missing key keeps the shipped translation instead of
     /// emptying the catalogue. A locale added this way becomes negotiable,
     /// which is what lets an app ship a language the binary does not embed.
+    ///
+    /// `with_catalog` keeps value semantics on clones: it builds a fresh inner
+    /// set instead of mutating a shared handle; use [`I18n::replace_with`] to
+    /// broadcast a reload to every existing clone.
     #[must_use]
-    pub fn with_catalog(mut self, catalog: Catalog) -> Self {
+    pub fn with_catalog(self, catalog: Catalog) -> Self {
+        let mut next = Self::read(&self.inner).clone();
         let tag = catalog.locale().clone();
-        let catalogs = Arc::make_mut(&mut self.catalogs);
-        match catalogs.get_mut(tag.as_str()) {
+        match next.catalogs.get_mut(tag.as_str()) {
             Some(existing) => existing.extend(catalog),
             None => {
-                catalogs.insert(tag.as_str().to_string(), catalog);
+                next.catalogs.insert(tag.as_str().to_string(), catalog);
             }
         }
-        if !self.supported.contains(&tag) {
-            self.supported.push(tag);
+        if !next.supported.contains(&tag) {
+            next.supported.push(tag);
         }
-        self
+        Self {
+            inner: Arc::new(RwLock::new(next)),
+        }
+    }
+
+    /// Replace the whole catalogue set of every clone sharing this handle.
+    ///
+    /// Used by `ferris dev` after app locale files change: the router and the
+    /// API state all hold clones from boot, so mutating the shared inner set is
+    /// what makes the next request see the new keys without restarting.
+    pub fn replace_with(&self, replacement: &Self) {
+        if Arc::ptr_eq(&self.inner, &replacement.inner) {
+            return;
+        }
+        let next = Self::read(&replacement.inner).clone();
+        *Self::write(&self.inner) = next;
     }
 
     /// Look a key up without the default/`en` chain, so a caller that supplies
@@ -361,28 +389,47 @@ impl I18n {
     /// An exact tag wins; `es-MX` falls back to the `es` catalogue before the
     /// caller's fallback, matching what negotiation promised.
     #[must_use]
-    pub fn message(&self, locale: &Locale, key: &str) -> Option<&str> {
-        self.lookup(locale, key).or_else(|| {
-            if locale.language() == locale.as_str() {
-                return None;
-            }
-            self.catalogs
-                .get(locale.language())
-                .and_then(|catalog| catalog.get(key))
-        })
+    pub fn message(&self, locale: &Locale, key: &str) -> Option<String> {
+        let inner = Self::read(&self.inner);
+        let exact = inner
+            .catalogs
+            .get(locale.as_str())
+            .and_then(|catalog| catalog.get(key));
+        if let Some(message) = exact {
+            return Some(message.to_string());
+        }
+        if locale.language() == locale.as_str() {
+            return None;
+        }
+        inner
+            .catalogs
+            .get(locale.language())
+            .and_then(|catalog| catalog.get(key))
+            .map(str::to_string)
     }
 
     /// Translate `key`, falling back requested locale → default → `en` → key.
-    ///
-    /// The returned slice borrows either the catalogue or `key` itself; tying
-    /// both to the same lifetime is what lets an unknown key be returned
-    /// without allocating or leaking it.
     #[must_use]
-    pub fn translate<'a>(&'a self, locale: &Locale, key: &'a str) -> &'a str {
-        self.message(locale, key)
-            .or_else(|| self.lookup(&self.default, key))
-            .or_else(|| self.lookup_en(key))
-            .unwrap_or(key)
+    pub fn translate(&self, locale: &Locale, key: &str) -> String {
+        if let Some(message) = self.message(locale, key) {
+            return message;
+        }
+        let inner = Self::read(&self.inner);
+        if let Some(message) = inner
+            .catalogs
+            .get(inner.default.as_str())
+            .and_then(|catalog| catalog.get(key))
+        {
+            return message.to_string();
+        }
+        if let Some(message) = inner
+            .catalogs
+            .get("en")
+            .and_then(|catalog| catalog.get(key))
+        {
+            return message.to_string();
+        }
+        key.to_string()
     }
 
     /// Translate `key` and replace `{name}` placeholders from `args`.
@@ -392,7 +439,7 @@ impl I18n {
     /// placeholders are all replaced.
     #[must_use]
     pub fn translate_with(&self, locale: &Locale, key: &str, args: &[(&str, &str)]) -> String {
-        interpolate(self.translate(locale, key), args)
+        interpolate(&self.translate(locale, key), args)
     }
 
     /// The effective messages for `locale`: `en` overlaid with that locale.
@@ -402,35 +449,31 @@ impl I18n {
     /// on the keys it actually translates.
     #[must_use]
     pub fn catalog_json(&self, locale: &Locale) -> serde_json::Value {
-        let mut merged: BTreeMap<&str, &str> = BTreeMap::new();
-        if let Some(catalog) = self.catalogs.get("en") {
+        let inner = Self::read(&self.inner);
+        let mut merged: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(catalog) = inner.catalogs.get("en") {
             for (key, value) in &catalog.messages {
-                merged.insert(key.as_str(), value.as_str());
+                merged.insert(key.clone(), value.clone());
             }
         }
         // A regional request (`es-MX`) reads the base language before the exact
         // tag, the same order `translate` and negotiation use.
         if locale.language() != locale.as_str()
-            && let Some(catalog) = self.catalogs.get(locale.language())
+            && let Some(catalog) = inner.catalogs.get(locale.language())
         {
             for (key, value) in &catalog.messages {
-                merged.insert(key.as_str(), value.as_str());
+                merged.insert(key.clone(), value.clone());
             }
         }
-        if let Some(catalog) = self.catalogs.get(locale.as_str()) {
+        if let Some(catalog) = inner.catalogs.get(locale.as_str()) {
             for (key, value) in &catalog.messages {
-                merged.insert(key.as_str(), value.as_str());
+                merged.insert(key.clone(), value.clone());
             }
         }
 
         let object = merged
             .into_iter()
-            .map(|(key, value)| {
-                (
-                    key.to_string(),
-                    serde_json::Value::String(value.to_string()),
-                )
-            })
+            .map(|(key, value)| (key, serde_json::Value::String(value)))
             .collect();
         serde_json::Value::Object(object)
     }
@@ -438,15 +481,17 @@ impl I18n {
     /// The locale policy as JSON: `{"default":"es","supported":["en","es"]}`.
     #[must_use]
     pub fn available_json(&self) -> serde_json::Value {
+        let inner = Self::read(&self.inner);
         let mut object = serde_json::Map::new();
         object.insert(
             "default".to_string(),
-            serde_json::Value::String(self.default.as_str().to_string()),
+            serde_json::Value::String(inner.default.as_str().to_string()),
         );
         object.insert(
             "supported".to_string(),
             serde_json::Value::Array(
-                self.supported
+                inner
+                    .supported
                     .iter()
                     .map(|locale| serde_json::Value::String(locale.as_str().to_string()))
                     .collect(),
@@ -455,14 +500,16 @@ impl I18n {
         serde_json::Value::Object(object)
     }
 
-    fn lookup(&self, locale: &Locale, key: &str) -> Option<&str> {
-        self.catalogs
-            .get(locale.as_str())
-            .and_then(|catalog| catalog.get(key))
+    fn read(inner: &Arc<RwLock<I18nInner>>) -> std::sync::RwLockReadGuard<'_, I18nInner> {
+        inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn lookup_en(&self, key: &str) -> Option<&str> {
-        self.catalogs.get("en").and_then(|catalog| catalog.get(key))
+    fn write(inner: &Arc<RwLock<I18nInner>>) -> std::sync::RwLockWriteGuard<'_, I18nInner> {
+        inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -611,9 +658,11 @@ mod tests {
             },
         );
         I18n {
-            default: locale("en"),
-            supported: vec![locale("en"), locale("es")],
-            catalogs: Arc::new(catalogs),
+            inner: Arc::new(RwLock::new(I18nInner {
+                default: locale("en"),
+                supported: vec![locale("en"), locale("es")],
+                catalogs,
+            })),
         }
     }
 
@@ -698,12 +747,31 @@ mod tests {
     #[test]
     fn i18n_new_always_includes_en_and_default() {
         let i18n = I18n::new(locale("es"), vec![locale("es")]);
-        assert_eq!(i18n.supported(), [locale("en"), locale("es")]);
-        assert_eq!(i18n.default_locale(), &locale("es"));
+        assert_eq!(i18n.supported(), vec![locale("en"), locale("es")]);
+        assert_eq!(i18n.default_locale(), locale("es"));
 
         let i18n = I18n::new(locale("fr"), Vec::new());
         assert!(i18n.supported().contains(&locale("en")));
         assert!(i18n.supported().contains(&locale("fr")));
+    }
+
+    #[test]
+    fn replace_with_reloads_every_shared_handle() {
+        let base = I18n::new(locale("en"), vec![locale("en"), locale("es")]);
+        let router_handle = base.clone();
+        let api_handle = base.clone();
+        let catalog = Catalog::from_toml(locale("en"), "\"app.demo.greeting\" = \"Hello\"\n")
+            .expect("catalog parses");
+        let updated = base.with_catalog(catalog);
+        assert_eq!(
+            api_handle.translate(&locale("en"), "app.demo.greeting"),
+            "app.demo.greeting"
+        );
+        router_handle.replace_with(&updated);
+        assert_eq!(
+            api_handle.translate(&locale("en"), "app.demo.greeting"),
+            "Hello"
+        );
     }
 
     #[test]
@@ -786,8 +854,9 @@ mod tests {
     #[test]
     fn catalogues_share_keys() {
         let i18n = i18n();
-        let en = i18n.catalogs.get("en").expect("en catalogue");
-        let es = i18n.catalogs.get("es").expect("es catalogue");
+        let inner = I18n::read(&i18n.inner);
+        let en = inner.catalogs.get("en").expect("en catalogue");
+        let es = inner.catalogs.get("es").expect("es catalogue");
 
         let en_keys: Vec<&str> = en.messages.keys().map(String::as_str).collect();
         let es_keys: Vec<&str> = es.messages.keys().map(String::as_str).collect();
@@ -812,8 +881,9 @@ mod tests {
             "field.User Invitation.accepted_at.label",
         ];
         let i18n = i18n();
+        let inner = I18n::read(&i18n.inner);
         for tag in ["en", "es"] {
-            let catalog = i18n.catalogs.get(tag).expect("catalogue");
+            let catalog = inner.catalogs.get(tag).expect("catalogue");
             for key in labels {
                 let value = catalog.get(key).unwrap_or_else(|| {
                     panic!("{tag}.meta.toml is missing {key}");
@@ -860,16 +930,19 @@ mod tests {
             "error.unauthorized_body",
         ];
         let i18n = i18n();
+        let inner = I18n::read(&i18n.inner);
         for key in required {
             assert!(
-                i18n.catalogs
+                inner
+                    .catalogs
                     .get("en")
                     .and_then(|catalog| catalog.get(key))
                     .is_some(),
                 "en.toml is missing {key}"
             );
             assert!(
-                i18n.catalogs
+                inner
+                    .catalogs
                     .get("es")
                     .and_then(|catalog| catalog.get(key))
                     .is_some(),
@@ -899,9 +972,11 @@ mod tests {
             },
         );
         let i18n = I18n {
-            default: locale("es"),
-            supported: vec![locale("en"), locale("es")],
-            catalogs: Arc::new(catalogs),
+            inner: Arc::new(RwLock::new(I18nInner {
+                default: locale("es"),
+                supported: vec![locale("en"), locale("es")],
+                catalogs,
+            })),
         };
 
         let json = i18n.catalog_json(&locale("es"));

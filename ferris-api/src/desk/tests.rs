@@ -1,12 +1,13 @@
 //! Desk layout and search tests.
 
 use ferris_core::Value;
-use ferris_core::workspaces::WorkspaceSpec;
+use ferris_core::workspaces::{WorkspaceItemSpec, WorkspaceSpec};
 use ferris_schema::contract::{DeskIconPlacement, DeskLayout, DeskModule};
 
 use super::layout::build_layout;
-use super::modules::{auto_modules, workspace_warnings};
+use super::modules::{auto_modules, workspace_module_page_for, workspace_warnings};
 use super::search::{SEARCH_MAX_TOTAL, SEARCH_MAX_TOTAL_CAP, resolve_max_total};
+use crate::workspace_store::{StoredWorkspace, WorkspaceDefaultLink};
 
 /// The workspace registry is process-global and keyed by owner, so these tests
 /// take the shared process lock: one registering app's layout would otherwise
@@ -57,15 +58,19 @@ fn declared_workspace_controls_sidebar() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
     );
     let layout = build_layout(None);
     let ws = &workspace(&layout, "operations").items;
-    assert_eq!(ws[1].kind, "url");
-    assert_eq!(ws[1].href.as_deref(), Some("https://wiki.test"));
-    assert_eq!(ws[1].open_in_new_tab, true);
-    assert_eq!(ws[2].kind, "group");
-    assert_eq!(ws[2].children[0].kind, "route");
+    assert_eq!(ws[0].kind, "route");
+    assert_eq!(ws[0].label, "Dashboard");
+    assert_eq!(ws[0].route.as_deref(), Some("/desk/workspace/operations"));
+    assert_eq!(ws[2].kind, "url");
+    assert_eq!(ws[2].href.as_deref(), Some("https://wiki.test"));
+    assert_eq!(ws[2].open_in_new_tab, true);
+    assert_eq!(ws[3].kind, "group");
+    assert_eq!(ws[3].children[0].kind, "route");
 }
 
 /// A declared link to a DocType this install does not have is hidden, a
@@ -106,8 +111,8 @@ fn workspace_hides_links_to_missing_doctypes() {
     let layout = build_layout(None);
     let items = &workspace(&layout, "filter-ws").items;
     let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
-    assert_eq!(labels, vec!["Filter Present", "Kept"]);
-    let kept = &items[1];
+    assert_eq!(labels, vec!["Dashboard", "Filter Present", "Kept"]);
+    let kept = &items[2];
     assert_eq!(kept.kind, "group");
     assert_eq!(kept.children.len(), 1);
     assert_eq!(kept.children[0].label, "Filter Present");
@@ -532,4 +537,59 @@ mod search_tests {
         let report = ferris_schema::DoctypeMeta::new("Report", "Build");
         assert_eq!(search_route(&report, "Ops"), "/desk/Build/Report/Ops");
     }
+}
+
+#[test]
+fn module_page_filters_links_and_resolves_the_default_route() {
+    let spec = WorkspaceSpec {
+        name: "ops".into(),
+        label: "Ops".into(),
+        module: "Test".into(),
+        items: vec![WorkspaceItemSpec {
+            label: "Admin".into(),
+            route: Some("/desk/admin".into()),
+            roles: vec!["System Manager".into()],
+            ..WorkspaceItemSpec::default()
+        }],
+        ..WorkspaceSpec::default()
+    };
+    let mut page = StoredWorkspace::declared(&spec, 0);
+    page.default_links = vec![
+        WorkspaceDefaultLink {
+            role: "System Manager".into(),
+            link: "/desk/admin".into(),
+        },
+        WorkspaceDefaultLink {
+            role: String::new(),
+            link: "dashboard".into(),
+        },
+    ];
+
+    let mut worker = ferris_auth::User::system_user("ana@local".into(), "Ana".into());
+    worker.roles = vec!["Desk User".into()];
+    let module = workspace_module_page_for(&page, Some(&worker));
+    assert!(
+        module
+            .items
+            .iter()
+            .all(|item| item.route.as_deref() != Some("/desk/admin")),
+        "a role-restricted link is not served to a viewer without the role"
+    );
+    assert_eq!(
+        module.default_route.as_deref(),
+        Some("/desk/workspace/ops"),
+        "the role-less default falls back to the dashboard"
+    );
+
+    let mut admin = worker.clone();
+    admin.roles.push("System Manager".into());
+    let module = workspace_module_page_for(&page, Some(&admin));
+    assert!(
+        module
+            .items
+            .iter()
+            .any(|item| item.route.as_deref() == Some("/desk/admin")),
+        "an administrator sees the restricted link"
+    );
+    assert_eq!(module.default_route.as_deref(), Some("/desk/admin"));
 }

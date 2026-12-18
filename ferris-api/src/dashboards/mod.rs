@@ -12,7 +12,7 @@
 //! produces one synthetic [`contract::AppUi`] from every `Dashboard` row and
 //! [`crate::ui::ui_extensions`] appends it after the registry's sets, so:
 //!
-//! - the Desk renders document dashboards through the identical 12-column grid
+//! - the Desk renders document dashboards through the identical stage grid
 //!   (it resolves a dashboard by `(owner, id)` and route, whoever declared it),
 //! - the feed's `revision` changes when a document changes, so the Desk refetches
 //!   exactly as it does after a plugin hot reload,
@@ -83,15 +83,45 @@ const MAX_DASHBOARDS: u32 = 500;
 /// never uses the `DocType`, and keeps the feed identical to a registry-only
 /// install.
 pub async fn db_app(pool: &Db) -> Option<contract::AppUi> {
-    let dashboards = list(pool).await;
-    if dashboards.is_empty() {
-        return None;
+    db_apps(pool)
+        .await
+        .into_iter()
+        .find(|app| app.owner == OWNER)
+}
+
+/// Every `Dashboard` document grouped by its owning app (`app` column) or the
+/// native owner when the column is empty. Fixture-defined app dashboards keep
+/// their app owner so widget references and layout endpoints stay scoped.
+pub async fn db_apps(pool: &Db) -> Vec<contract::AppUi> {
+    let rows = read_rows(pool).await;
+    let mut grouped: Vec<(String, contract::Dashboard)> = Vec::new();
+    for row in &rows {
+        let Some(dashboard) = to_dashboard(row) else {
+            continue;
+        };
+        let owner = row
+            .get("app")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|app| !app.is_empty())
+            .unwrap_or(OWNER)
+            .to_string();
+        grouped.push((owner, dashboard));
     }
-    Some(contract::AppUi {
-        owner: OWNER.to_string(),
-        dashboards,
-        ..contract::AppUi::default()
-    })
+    let kept = apply_registry_rules_owned(grouped, HashSet::new(), false);
+    let mut apps: Vec<contract::AppUi> = Vec::new();
+    for (owner, dashboard) in kept {
+        match apps.iter_mut().find(|app| app.owner == owner) {
+            Some(app) => app.dashboards.push(dashboard),
+            None => apps.push(contract::AppUi {
+                owner,
+                dashboards: vec![dashboard],
+                ..contract::AppUi::default()
+            }),
+        }
+    }
+    apps.sort_by(|a, b| a.owner.cmp(&b.owner));
+    apps
 }
 
 /// Every `Dashboard` document as a feed dashboard, in document-name order.
@@ -101,22 +131,11 @@ pub async fn db_app(pool: &Db) -> Option<contract::AppUi> {
 /// `warn`, mirroring `collect_dashboards` in `ferris-core` so the feed never
 /// carries a dashboard the registry rules would have refused.
 pub async fn list(pool: &Db) -> Vec<contract::Dashboard> {
-    let rows = read_rows(pool).await;
-    let dashboards: Vec<contract::Dashboard> = rows.iter().filter_map(to_dashboard).collect();
-
-    // The registry's sets are validated already; seed the taken set from them so
-    // a document cannot shadow a plugin's route, and follow the same
-    // "first registered wins" rule for the default dashboard.
-    let apps = ferris_core::ui_extensions::registered_ui();
-    let taken_routes: HashSet<String> = apps
-        .iter()
-        .flat_map(|app| app.dashboards.iter().map(|d| d.route.clone()))
-        .collect();
-    let default_taken = apps
-        .iter()
-        .any(|app| app.dashboards.iter().any(|d| d.default));
-
-    apply_registry_rules(dashboards, taken_routes, default_taken)
+    db_apps(pool)
+        .await
+        .into_iter()
+        .flat_map(|app| app.dashboards)
+        .collect()
 }
 
 /// Register a batch of document dashboards under the same rules the registry
@@ -129,13 +148,39 @@ pub async fn list(pool: &Db) -> Vec<contract::Dashboard> {
 ///
 /// Split out from [`list`] so the rules are testable without the process-global
 /// registry, whose contents other tests mutate.
+#[cfg(test)]
 fn apply_registry_rules(
     dashboards: Vec<contract::Dashboard>,
+    taken_routes: HashSet<String>,
+    default_taken: bool,
+) -> Vec<contract::Dashboard> {
+    apply_registry_rules_owned(
+        dashboards
+            .into_iter()
+            .map(|dashboard| (OWNER.to_string(), dashboard))
+            .collect(),
+        taken_routes,
+        default_taken,
+    )
+    .into_iter()
+    .map(|(_, dashboard)| dashboard)
+    .collect()
+}
+
+fn apply_registry_rules_owned(
+    dashboards: Vec<(String, contract::Dashboard)>,
     mut taken_routes: HashSet<String>,
     mut default_taken: bool,
-) -> Vec<contract::Dashboard> {
+) -> Vec<(String, contract::Dashboard)> {
+    let apps = ferris_core::ui_extensions::registered_ui();
+    for app in &apps {
+        for dashboard in &app.dashboards {
+            taken_routes.insert(dashboard.route.clone());
+            default_taken |= dashboard.default;
+        }
+    }
     let mut kept = Vec::with_capacity(dashboards.len());
-    for mut dashboard in dashboards {
+    for (owner, mut dashboard) in dashboards {
         if let Some(problem) = dashboard_route_problem(&dashboard.route) {
             tracing::warn!(
                 dashboard = %dashboard.id,
@@ -163,7 +208,7 @@ fn apply_registry_rules(
         if dashboard.default {
             default_taken = true;
         }
-        kept.push(dashboard);
+        kept.push((owner, dashboard));
     }
     kept
 }
@@ -176,12 +221,41 @@ fn apply_registry_rules(
 /// answer an empty seed and the Desk would wipe a document dashboard's widgets
 /// on "Restaurar".
 pub async fn dashboard_widgets(pool: &Db, id: &str) -> Option<Vec<contract::WidgetInstance>> {
+    dashboard_widgets_for(pool, None, id)
+        .await
+        .map(|(widgets, _)| widgets)
+}
+
+/// The desktop and mobile widget lists of one `Dashboard` document. `owner`
+/// `Some(app)` requires the row's `app` column to match; `None` selects a
+/// native document (empty/absent `app`).
+pub async fn dashboard_widgets_for(
+    pool: &Db,
+    owner: Option<&str>,
+    id: &str,
+) -> Option<(Vec<contract::WidgetInstance>, Vec<contract::WidgetInstance>)> {
     let meta = ferris_schema::get_doctype(DASHBOARD);
     let ctx = service_context(DASHBOARD, meta.as_deref(), SERVICE_ID, "Dashboards");
     let engine = DocumentEngine::new(pool.clone());
     match engine.get(&ctx, id).await {
-        Ok(document) => Some(instances(document.get("widgets"))),
-        // A dashboard the feed never served has no seed; that is not an error.
+        Ok(document) => {
+            let stored_owner = document
+                .get("app")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|app| !app.is_empty());
+            let matches = match (owner, stored_owner) {
+                (Some(expected), Some(actual)) => expected == actual,
+                (None, None) => true,
+                (Some(_), None) | (None, Some(_)) => false,
+            };
+            matches.then(|| {
+                (
+                    instances(document.get("widgets")),
+                    instances(document.get("mobile_widgets")),
+                )
+            })
+        }
         Err(Error::Document(DocumentError::NotFound { .. })) => None,
         Err(error) => {
             tracing::warn!(%error, dashboard = %id, "reading a Dashboard document failed");
@@ -205,8 +279,10 @@ async fn read_rows(pool: &Db) -> Vec<Value> {
             "label".to_string(),
             "route".to_string(),
             "is_default".to_string(),
-            "layout".to_string(),
+            "app".to_string(),
+            "style".to_string(),
             "widgets".to_string(),
+            "mobile_widgets".to_string(),
         ]),
         order_by: Some("name asc".to_string()),
         limit: Some(MAX_DASHBOARDS),

@@ -56,16 +56,17 @@ pub struct UiExtensionSpec {
     pub requires: Option<String>,
 }
 
-/// A widget definition's footprint in the `grid-12` layout: columns × rows.
+/// A widget definition's footprint in exact stage cells: columns × rows.
 ///
-/// The spec-side twin of the contract's `GridSize`. These are hints — the
-/// layout module clamps whatever they resolve to — so the registry stores them
-/// as declared.
+/// The spec-side twin of the contract's `GridSize`. The desktop grid is
+/// 64 × 36 and the mobile grid is 36 × 64; a definition can declare a separate
+/// mobile footprint. These are hints — the layout module clamps them — and no
+/// scaling is applied.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GridSizeSpec {
-    /// Columns (1..=12).
+    /// Columns in the stage (1..=64 desktop, 1..=36 mobile).
     pub span: u8,
-    /// Rows (1..=64) of 72 px each.
+    /// Rows in the stage (1..=36 desktop, 1..=64 mobile).
     pub rows: u8,
 }
 
@@ -194,6 +195,10 @@ pub struct DashboardStyle {
     /// Whether the board draws its title in full-screen mode. Absent means yes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_full_screen: Option<bool>,
+    /// Whether the board can enter full-screen mode (the bar shows its expand
+    /// button). Absent means yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expandable: Option<bool>,
 }
 
 impl DashboardStyle {
@@ -207,6 +212,7 @@ impl DashboardStyle {
             && self.row_height_px.is_none()
             && self.max_rows.is_none()
             && self.title_full_screen.is_none()
+            && self.expandable.is_none()
     }
 
     /// `self` (the user's override) layered over `base` (the app's declaration
@@ -224,6 +230,7 @@ impl DashboardStyle {
             row_height_px: self.row_height_px.or(base.row_height_px),
             max_rows: self.max_rows.or(base.max_rows),
             title_full_screen: self.title_full_screen.or(base.title_full_screen),
+            expandable: self.expandable.or(base.expandable),
         }
     }
 
@@ -238,6 +245,7 @@ impl DashboardStyle {
             row_height_px: self.row_height_px.map(|n| n.clamp(24, 200)),
             max_rows: self.max_rows.map(|n| n.clamp(1, 200)),
             title_full_screen: self.title_full_screen,
+            expandable: self.expandable,
         }
     }
 }
@@ -340,12 +348,20 @@ pub struct WidgetDefSpec {
     /// URL for a plugin). Absent → the Desk's built-in placeholder per `kind`.
     #[serde(default)]
     pub preview: Option<String>,
-    /// Footprint a new instance starts with; absent means the `kind` default.
+    /// Desktop footprint a new instance starts with, in exact 64 × 36 cells;
+    /// absent means the `kind` default.
     #[serde(default)]
     pub size: Option<GridSizeSpec>,
-    /// Smallest footprint the builder lets the user shrink the widget to.
+    /// Desktop smallest footprint; absent means one cell.
     #[serde(default)]
     pub min: Option<GridSizeSpec>,
+    /// Mobile footprint a new instance starts with, in exact 36 × 64 cells;
+    /// absent means the `kind` default on mobile.
+    #[serde(default)]
+    pub mobile_size: Option<GridSizeSpec>,
+    /// Mobile smallest footprint; absent means one cell.
+    #[serde(default)]
+    pub mobile_min: Option<GridSizeSpec>,
     /// Default appearance this definition gives every instance (background,
     /// border, radius, padding, shadow). Absent means the Desk's defaults; an
     /// instance overrides it field by field.
@@ -358,6 +374,13 @@ pub struct WidgetDefSpec {
     /// the wire so a style-less spec serializes exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<StyleSpec>,
+    /// Whether the visual dashboard editor offers this definition in its
+    /// palette. `Some(false)` hides it there while keeping explicit
+    /// fixture/Doctype layouts resolvable; `None`/`Some(true)` publishes it.
+    /// Optional so seed sync preserves an administrator's `Widget` row choice
+    /// when the app's descriptor does not declare one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_in_editor: Option<bool>,
     /// Native renderer id for a host-owned widget (`stat`, `trend`, `table`).
     /// `None` means the widget is code-backed and mounts its `component`.
     #[serde(default)]
@@ -403,8 +426,9 @@ pub struct WidgetInstanceSpec {
     /// is coerced per the definition's `value-type`.
     #[serde(default)]
     pub params: Vec<(String, String)>,
-    /// Grid columns (1..12) in a `grid-12` layout; `None` means the
-    /// definition's `kind` default (`stat`→3, `chart`→6, `table`→12).
+    /// Grid columns in the list's stage cells (1..=64 desktop, 1..=36 mobile);
+    /// `None` means the definition's footprint for that stage, else the `kind`
+    /// default.
     #[serde(default)]
     pub span: Option<u8>,
     /// 0-based grid column (x) of the widget's top-left cell; `None` means
@@ -414,8 +438,8 @@ pub struct WidgetInstanceSpec {
     /// 0-based grid row (y) of the widget's top-left cell.
     #[serde(default)]
     pub row: Option<u16>,
-    /// Grid rows the widget is tall; `None` means the definition's declared
-    /// `size.rows`, else three.
+    /// Grid rows the widget is tall in the list's stage cells; `None` means
+    /// the definition's footprint for that stage, else the `kind` default.
     #[serde(default)]
     pub rows: Option<u8>,
     /// This placement's own appearance, layered over the definition's
@@ -423,6 +447,12 @@ pub struct WidgetInstanceSpec {
     /// definition's style, which itself inherits the Desk's defaults".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<StyleSpec>,
+    /// Children of a `host.container` instance, placed on the container's own
+    /// inner grid relative to its placed span and rows. Empty for every other
+    /// widget; absent from the WIT descriptor (apps declare content, the Desk
+    /// arranges nested widgets in saved layouts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<WidgetInstanceSpec>,
 }
 
 /// A dashboard an app declares: a route with an ordered layout of widgets.
@@ -451,9 +481,15 @@ pub struct DashboardSpec {
     /// nor the user configured the board.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<DashboardStyle>,
-    /// Widget instances, in layout order.
+    /// Widget instances, in layout order, using the desktop 64 × 36 stage
+    /// cells directly.
     #[serde(default)]
     pub widgets: Vec<WidgetInstanceSpec>,
+    /// Independent mobile arrangement, in layout order, using the mobile
+    /// 36 × 64 stage cells directly. Empty means the mobile seed derives
+    /// proportionally from `widgets`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mobile_widgets: Vec<WidgetInstanceSpec>,
 }
 
 /// One website route an app publishes (Frappe-style web page).

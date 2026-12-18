@@ -111,6 +111,13 @@ pub struct DeskModule {
     /// Roles allowed to see a non-public page (`Workspace.roles` / `Has Role`).
     #[serde(default)]
     pub roles: Vec<String>,
+    /// Native dashboard id this workspace renders (optional).
+    #[serde(default)]
+    pub dashboard: Option<String>,
+    /// Route the workspace opens for this viewer (`Workspace Default Link`,
+    /// resolved by role). `None` means the workspace dashboard.
+    #[serde(default)]
+    pub default_route: Option<String>,
     /// The page's child-table blocks.
     #[serde(default)]
     pub blocks: WorkspaceBlocks,
@@ -127,30 +134,13 @@ pub struct WorkspaceBlocks {
     /// `Workspace Link` rows: link cards and their `Card Break` headers.
     #[serde(default)]
     pub links: Vec<WorkspaceBlock>,
-    /// `Workspace Shortcut` rows: the shortcut tiles.
-    #[serde(default)]
-    pub shortcuts: Vec<WorkspaceBlock>,
-    /// `Workspace Chart` rows.
-    #[serde(default)]
-    pub charts: Vec<WorkspaceBlock>,
-    /// `Workspace Number Card` rows.
-    #[serde(default)]
-    pub number_cards: Vec<WorkspaceBlock>,
-    /// `Workspace Quick List` rows.
-    #[serde(default)]
-    pub quick_lists: Vec<WorkspaceBlock>,
-    /// `Workspace Custom Block` rows.
-    #[serde(default)]
-    pub custom_blocks: Vec<WorkspaceBlock>,
 }
 
-/// One child-table block of a workspace page.
+/// One navigation link of a workspace.
 ///
-/// A flat row carrying every column the six child tables use. Frappe's tables
-/// overlap (`label`/`icon` on most, `link_to` on links and shortcuts), and the
-/// Desk paints one card from one row, so a tagged union would buy nothing a
-/// missing optional field does not already say. `kind` is the table's `type`
-/// column and travels as `"type"` on the wire.
+/// A flat row carrying the columns `Workspace Link` uses, including the
+/// `link_type = URL` rows that replaced the old shortcut table. `kind` is the
+/// table's `type` column and travels as `"type"` on the wire.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceBlock {
     #[serde(default)]
@@ -167,26 +157,8 @@ pub struct WorkspaceBlock {
     pub link_to: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
-    /// `Workspace Quick List.document_type`.
     #[serde(default)]
-    pub document_type: Option<String>,
-    /// `quick_list_filter` / `stats_filter` JSON, kept as the stored string.
-    #[serde(default)]
-    pub filter: Option<String>,
-    #[serde(default)]
-    pub stats_filter: Option<String>,
-    #[serde(default)]
-    pub color: Option<String>,
-    #[serde(default)]
-    pub format: Option<String>,
-    #[serde(default)]
-    pub doc_view: Option<String>,
-    #[serde(default)]
-    pub chart_name: Option<String>,
-    #[serde(default)]
-    pub number_card_name: Option<String>,
-    #[serde(default)]
-    pub custom_block_name: Option<String>,
+    pub filters: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
@@ -591,23 +563,20 @@ mod tests {
             kind: "Workspace".into(),
             roles: vec!["Desk User".into()],
             blocks: WorkspaceBlocks {
-                links: vec![WorkspaceBlock {
-                    idx: 1,
-                    kind: "Card Break".into(),
-                    label: "Management".into(),
-                    ..Default::default()
-                }],
-                shortcuts: vec![WorkspaceBlock {
-                    kind: "URL".into(),
-                    url: Some("https://wiki.test".into()),
-                    ..Default::default()
-                }],
-                quick_lists: vec![WorkspaceBlock {
-                    document_type: Some("ToDo".into()),
-                    filter: Some(r#"{"status":"Open"}"#.into()),
-                    ..Default::default()
-                }],
-                ..Default::default()
+                links: vec![
+                    WorkspaceBlock {
+                        idx: 1,
+                        kind: "Card Break".into(),
+                        label: "Management".into(),
+                        ..Default::default()
+                    },
+                    WorkspaceBlock {
+                        kind: "URL".into(),
+                        url: Some("https://wiki.test".into()),
+                        filters: Some(r#"{"status":"Open"}"#.into()),
+                        ..Default::default()
+                    },
+                ],
             },
             ..Default::default()
         };
@@ -628,14 +597,14 @@ mod tests {
         let back: DeskModule = serde_json::from_value(body).expect("page parses back");
         assert!(back.standard && back.public);
         assert_eq!(back.sequence_id, 3);
-        assert_eq!(back.blocks.links.len(), 1);
+        assert_eq!(back.blocks.links.len(), 2);
         assert_eq!(
-            back.blocks.shortcuts[0].url.as_deref(),
+            back.blocks.links[1].url.as_deref(),
             Some("https://wiki.test")
         );
         assert_eq!(
-            back.blocks.quick_lists[0].document_type.as_deref(),
-            Some("ToDo")
+            back.blocks.links[1].filters.as_deref(),
+            Some(r#"{"status":"Open"}"#)
         );
     }
 

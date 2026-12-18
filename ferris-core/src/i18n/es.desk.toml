@@ -8,6 +8,8 @@
 "desk.nav.search" = "Buscar"
 "desk.nav.notifications" = "Avisos"
 "desk.nav.menu" = "Menú"
+"desk.nav.home" = "Inicio"
+"desk.nav.more" = "Más"
 
 "desk.drawer.label" = "Menú lateral"
 "desk.drawer.title" = "Menú"
@@ -98,6 +100,9 @@
 "desk.topbar.user_menu" = "Abrir menú de usuario"
 
 "desk.user_menu.profile" = "Mi perfil"
+"desk.profile.title" = "Cuenta"
+"desk.profile.preferences" = "Preferencias"
+"desk.profile.security" = "Seguridad"
 
 "desk.sidebar.search_title" = "Buscar (Ctrl/⌘+K)"
 "desk.sidebar.collapse" = "Contraer barra lateral"
@@ -188,7 +193,12 @@
 "desk.email.reply.failed" = "No se pudo encolar la respuesta"
 "desk.email.reply.required" = "Escribe un mensaje antes de enviar."
 
-"desk.workspace.subtitle" = "Atajos, enlaces, gráficos y listas de este espacio de trabajo."
+"desk.workspace.subtitle" = "El dashboard que abre este espacio de trabajo."
+"desk.workspace.dashboard_missing" = "Este espacio de trabajo no tiene dashboard"
+"desk.workspace.dashboard_unavailable" = "El dashboard \"{id}\" no está publicado"
+"desk.workspace.dashboard_missing_body" = "Vincula un dashboard a este espacio de trabajo o crea uno desde la lista de Dashboards."
+"desk.workspace.edit_binding" = "Editar espacio de trabajo"
+"desk.workspace.fixed_filters" = "Filtros del espacio de trabajo"
 "desk.workspace.kind.workspace" = "Espacio de trabajo"
 "desk.workspace.kind.link" = "Enlace"
 "desk.workspace.kind.url" = "URL"

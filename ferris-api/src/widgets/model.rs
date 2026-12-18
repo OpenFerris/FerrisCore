@@ -47,6 +47,10 @@ pub(super) fn to_value(app: &str, def: &WidgetDefSpec, hash: &str, create: bool)
     body.insert("rows".to_string(), size_rows(def.size));
     body.insert("min_span".to_string(), size_span(def.min));
     body.insert("min_rows".to_string(), size_rows(def.min));
+    body.insert("mobile_span".to_string(), size_span(def.mobile_size));
+    body.insert("mobile_rows".to_string(), size_rows(def.mobile_size));
+    body.insert("mobile_min_span".to_string(), size_span(def.mobile_min));
+    body.insert("mobile_min_rows".to_string(), size_rows(def.mobile_min));
     body.insert(
         "params".to_string(),
         JsonValue::Array(
@@ -57,8 +61,18 @@ pub(super) fn to_value(app: &str, def: &WidgetDefSpec, hash: &str, create: bool)
                 .collect(),
         ),
     );
+    // Visibility is an editor choice: a fresh seed publishes the widget, an
+    // update only touches it when the seed declares an explicit value (the
+    // WIT descriptor carries none), so an admin hiding a row for private use
+    // survives later seed updates.
     if create {
+        body.insert(
+            "visible_in_editor".to_string(),
+            JsonValue::Bool(def.visible_in_editor.unwrap_or(true)),
+        );
         body.insert("enabled".to_string(), JsonValue::Bool(true));
+    } else if let Some(visible) = def.visible_in_editor {
+        body.insert("visible_in_editor".to_string(), JsonValue::Bool(visible));
     }
     body.insert("version".to_string(), opt_string(def.version.as_deref()));
     body.insert(
@@ -130,6 +144,11 @@ pub(super) fn stored_from_value(row: &Value) -> Option<Stored> {
 
     let size = grid_size(int_field(row, "span"), int_field(row, "rows"));
     let min = grid_size(int_field(row, "min_span"), int_field(row, "min_rows"));
+    let mobile_size = grid_size(int_field(row, "mobile_span"), int_field(row, "mobile_rows"));
+    let mobile_min = grid_size(
+        int_field(row, "mobile_min_span"),
+        int_field(row, "mobile_min_rows"),
+    );
     let def = WidgetDefSpec {
         name,
         label: string_field(row, "label"),
@@ -148,7 +167,12 @@ pub(super) fn stored_from_value(row: &Value) -> Option<Stored> {
         preview: opt_field(row, "preview"),
         size,
         min,
+        mobile_size,
+        mobile_min,
         style: style_field(row, "style"),
+        // Canonical `None` for the default visible state keeps a stored true
+        // indistinguishable from an older row that predates the column.
+        visible_in_editor: (!bool_field(row, "visible_in_editor", true)).then_some(false),
         renderer: opt_field(row, "renderer"),
         version: opt_field(row, "version"),
         code_path: opt_field(row, "code_path"),
@@ -251,7 +275,10 @@ pub(super) fn to_contract(stored: &Stored) -> contract::WidgetDef {
         style_url,
         size: stored.def.size.map(contract_size),
         min: stored.def.min.map(contract_size),
+        mobile_size: stored.def.mobile_size.map(contract_size),
+        mobile_min: stored.def.mobile_min.map(contract_size),
         style: stored.def.style.clone().map(contract_style),
+        visible_in_editor: stored.def.visible_in_editor.unwrap_or(true),
     }
 }
 
