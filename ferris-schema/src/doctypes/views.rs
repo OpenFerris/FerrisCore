@@ -15,12 +15,40 @@ pub fn report_meta() -> DoctypeMeta {
         .title_field("report_name")
         .sort("modified", "desc")
         .allow_delete()
+        .field(FieldMeta::section_break("section_details").label("Details"))
         .field(
             FieldMeta::data("report_name")
                 .label("Report Name")
                 .in_list_view(),
         )
         .field(FieldMeta::link("ref_doctype", "DocType").label("Reference DocType"))
+        .field(
+            FieldMeta::data("module")
+                .label("Module")
+                .description(
+                    "Grouping label the report list publishes, usually the app that \
+                     ships it. Empty for an operator-authored report.",
+                ),
+        )
+        .field(
+            FieldMeta::check("is_standard")
+                .label("Is Standard")
+                .default_value("0")
+                .description(
+                    "Marks a report shipped by an app, as opposed to one an operator \
+                     saved from the Desk. The report list publishes the flag; the \
+                     native runner treats standard and custom rows the same.",
+                ),
+        )
+        .field(
+            FieldMeta::check("disabled")
+                .label("Disabled")
+                .default_value("0")
+                .description(
+                    "Hidden from the report list and refused by the runner, without \
+                     deleting its definition.",
+                ),
+        )
         .field(
             FieldMeta::select(
                 "report_type",
@@ -31,7 +59,31 @@ pub fn report_meta() -> DoctypeMeta {
             .in_list_view(),
         )
         .field(FieldMeta::code("query").label("Query"))
-        .field(FieldMeta::code("script").label("Script").options("Python"))
+        .field(FieldMeta::code("script")
+                .label("Script")
+                .options("Rhai")
+                .description("Rhai source. For a Script Report, return #{ columns, rows } or an array of maps; query(sql) is read-only. The declared filter values arrive in the `params` map."))
+        .field(
+            FieldMeta::json("filters")
+                .label("Filters")
+                .default_value("[]")
+                .description(
+                    "Declarative filters for a Script Report: a JSON array of \
+                     { fieldname, label, fieldtype, default, options, reqd }. \
+                     A Query Report derives its filters from the SQL \
+                     `:placeholders` and ignores this field.",
+                ),
+        )
+        .field(
+            FieldMeta::json("allowed_roles")
+                .label("Allowed Roles")
+                .default_value("[]")
+                .description(
+                    "JSON array of roles allowed to open this report. Empty means \
+                     `System Manager` only; `All` opens it to every authenticated \
+                     user. The server rechecks it; hiding the report is not a grant.",
+                ),
+        )
         .permission(system_manager())
 }
 
@@ -39,10 +91,10 @@ pub fn report_meta() -> DoctypeMeta {
 ///
 /// These documents are first-class input to the Desk, not just data: the UI
 /// feed (`GET /api/ui-extensions`) merges every `Dashboard` row in beside the
-/// dashboards plugins declare in `describe()`, so creating, editing or deleting
-/// one changes what the Desk shows on the next fetch — the same path a plugin
-/// dashboard takes. `ferris_api::dashboards` is that merge; the Desk renders
-/// both through the identical 12-column grid.
+/// dashboard fixtures seeded from app files, so creating, editing or deleting
+/// one changes what the Desk shows on the next fetch — the same path an app
+/// fixture dashboard takes. `ferris_api::dashboards` is that merge; the Desk renders
+/// both through the identical stage grid (desktop 64 × 36, mobile 36 × 64).
 ///
 /// The document `name` is the dashboard id (the key a per-user
 /// [`crate::contract::DashboardLayout`] override is stored under); `label` is
@@ -56,6 +108,7 @@ pub fn dashboard_meta() -> DoctypeMeta {
         .description("A dashboard: a route and a grid of widget instances.")
         .title_field("label")
         .sort("modified", "desc")
+        .field(FieldMeta::section_break("section_details").label("Details"))
         .field(
             FieldMeta::data("label")
                 .label("Label")
@@ -67,6 +120,12 @@ pub fn dashboard_meta() -> DoctypeMeta {
                 .label("Route")
                 .in_list_view()
                 .description("Desk URL the dashboard is mounted at, e.g. `/sales`."),
+        )
+        .field(
+            FieldMeta::data("app")
+                .label("App")
+                .description("Owning app when introduced by a fixture; empty means a native Dashboard document.")
+                .hidden(),
         )
         .field(
             FieldMeta::check("is_default")
@@ -86,7 +145,12 @@ pub fn dashboard_meta() -> DoctypeMeta {
         .field(
             FieldMeta::table("widgets", "Dashboard Widget")
                 .label("Widgets")
-                .description("Ordered widget placements in the grid."),
+                .description("Ordered desktop widget placements in the 64 × 36 stage grid."),
+        )
+        .field(
+            FieldMeta::table("mobile_widgets", "Dashboard Widget")
+                .label("Mobile Widgets")
+                .description("Ordered mobile widget placements in the 36 × 64 stage grid."),
         )
         // The doctype that *is* a dashboard: its own record opens as one, with
         // no binding to declare — the document name is the dashboard id and
@@ -102,7 +166,8 @@ pub fn dashboard_meta() -> DoctypeMeta {
 /// A row is the document-side twin of `ferris_schema::contract::WidgetInstance`
 /// the registry carries: `widget` references a catalog definition (`owner.name`,
 /// e.g. `host.stat`), `params` are the instance's parameter values, and
-/// `span`/`col`/`row`/`rows` are its 12-column grid box. `widget_id` is the
+/// `span`/`col`/`row`/`rows` are its box in that list's stage grid (desktop
+/// 64 × 36, mobile 36 × 64). `widget_id` is the
 /// instance id unique within the dashboard; the feed falls back to `row-{idx}`
 /// when it is blank, so a hand-written row does not need one.
 #[must_use]
@@ -110,6 +175,7 @@ pub fn dashboard_widget_meta() -> DoctypeMeta {
     DoctypeMeta::new("Dashboard Widget", BUILD_MODULE)
         .description("One widget placement in a dashboard.")
         .child_table()
+        .field(FieldMeta::section_break("section_details").label("Details"))
         .field(
             FieldMeta::data("widget_id")
                 .label("Widget Id")
@@ -123,7 +189,15 @@ pub fn dashboard_widget_meta() -> DoctypeMeta {
                 .in_list_view()
                 .description("Widget reference: `owner.name`, e.g. `host.stat`."),
         )
+        .field(
+            FieldMeta::data("parent_widget")
+                .label("Parent Widget")
+                .description("Container widget id for flattened host.container children."),
+        )
         .field(FieldMeta::data("label").label("Label").in_list_view())
+        .field(FieldMeta::check("show_title").label("Show Title"))
+        .field(FieldMeta::data("subtitle").label("Subtitle"))
+        .field(FieldMeta::check("show_subtitle").label("Show Subtitle"))
         .field(
             FieldMeta::json("params")
                 .label("Params")
@@ -166,6 +240,8 @@ pub fn widget_meta() -> DoctypeMeta {
         .description("One widget definition stored as data: metadata, params and source.")
         .title_field("label")
         .sort("modified", "desc")
+        .field(FieldMeta::tab_break("tab_definition").label("Definition"))
+        .field(FieldMeta::section_break("section_identity").label("Identity"))
         .field(
             FieldMeta::data("label")
                 .label("Label")
@@ -212,19 +288,32 @@ pub fn widget_meta() -> DoctypeMeta {
         .field(FieldMeta::data("icon").label("Icon"))
         .field(FieldMeta::data("category").label("Category"))
         .field(FieldMeta::data("preview").label("Preview"))
+        .field(FieldMeta::tab_break("tab_layout").label("Layout"))
+        .field(FieldMeta::section_break("section_grid").label("Grid"))
         .field(
             FieldMeta::json("style")
                 .label("Style")
                 .description("Default appearance as a `StyleSpec` object."),
         )
-        .field(FieldMeta::int("span").label("Span"))
-        .field(FieldMeta::int("rows").label("Rows"))
-        .field(FieldMeta::int("min_span").label("Min Span"))
-        .field(FieldMeta::int("min_rows").label("Min Rows"))
+        .field(FieldMeta::int("span").label("Span").description("Desktop default width in 64 × 36 stage cells."))
+        .field(FieldMeta::int("rows").label("Rows").description("Desktop default height in 64 × 36 stage cells."))
+        .field(FieldMeta::int("min_span").label("Min Span").description("Desktop minimum width in stage cells."))
+        .field(FieldMeta::int("min_rows").label("Min Rows").description("Desktop minimum height in stage cells."))
+        .field(FieldMeta::int("mobile_span").label("Mobile Span").description("Mobile default width in 36 × 64 stage cells."))
+        .field(FieldMeta::int("mobile_rows").label("Mobile Rows").description("Mobile default height in 36 × 64 stage cells."))
+        .field(FieldMeta::int("mobile_min_span").label("Mobile Min Span").description("Mobile minimum width in stage cells."))
+        .field(FieldMeta::int("mobile_min_rows").label("Mobile Min Rows").description("Mobile minimum height in stage cells."))
         .field(
             FieldMeta::table("params", "Widget Param")
                 .label("Params")
                 .description("Parameters an instance may configure."),
+        )
+        .field(
+            FieldMeta::check("visible_in_editor")
+                .label("Visible in Editor")
+                .default_value("1")
+                .in_list_view()
+                .description("Offer this widget in the visual dashboard editor palette. Off keeps it usable by explicit fixture or DocType dashboard configurations but hides it from the global palette."),
         )
         .field(
             FieldMeta::check("enabled")
@@ -233,6 +322,8 @@ pub fn widget_meta() -> DoctypeMeta {
                 .in_list_view()
                 .description("Disabled rows stay stored but are dropped from the feed; deleting a seeded row only makes the next migration recreate it."),
         )
+        .field(FieldMeta::tab_break("tab_source").label("Source"))
+        .field(FieldMeta::section_break("section_source").label("Source"))
         .field(
             FieldMeta::data("version")
                 .label("Version")
@@ -271,12 +362,18 @@ pub fn widget_meta() -> DoctypeMeta {
         .permission(system_manager())
 }
 
-/// The `Widget Param` child table: one parameter a widget exposes.
+/// The shared child table for parameters of widgets and actions.
+///
+/// `Dashboard Widget.params` and `DocType Action.params` both point here; the
+/// `parenttype` column keeps their rows apart. One schema means the Desk and
+/// the server validate widget configuration and action arguments with the
+/// same field set.
 #[must_use]
 pub fn widget_param_meta() -> DoctypeMeta {
     DoctypeMeta::new("Widget Param", BUILD_MODULE)
-        .description("One parameter of a widget definition.")
+        .description("One parameter of a widget or action definition.")
         .child_table()
+        .field(FieldMeta::section_break("section_details").label("Details"))
         .field(
             FieldMeta::data("param_name")
                 .label("Parameter")
@@ -327,10 +424,8 @@ pub fn widget_param_meta() -> DoctypeMeta {
 pub fn kanban_board_meta() -> DoctypeMeta {
     DoctypeMeta::new("Kanban Board", BUILD_MODULE)
         .description("A kanban board configuration for one DocType.")
-        .title_field("name")
         .sort("modified", "desc")
         .allow_delete()
-        .field(FieldMeta::data("name").label("Name").in_list_view())
         .field(
             FieldMeta::link("doc_type", "DocType")
                 .label("Document Type")
@@ -345,10 +440,8 @@ pub fn kanban_board_meta() -> DoctypeMeta {
 pub fn calendar_view_meta() -> DoctypeMeta {
     DoctypeMeta::new("Calendar View", BUILD_MODULE)
         .description("A calendar view configuration for one DocType.")
-        .title_field("name")
         .sort("modified", "desc")
         .allow_delete()
-        .field(FieldMeta::data("name").label("Name").in_list_view())
         .field(
             FieldMeta::link("doc_type", "DocType")
                 .label("Document Type")
@@ -367,7 +460,6 @@ pub fn list_filter_meta() -> DoctypeMeta {
         .title_field("label")
         .sort("modified", "desc")
         .allow_delete()
-        .field(FieldMeta::data("name").label("Name"))
         .field(FieldMeta::link("dt", "DocType").label("Document Type"))
         .field(
             FieldMeta::data("fieldname")
@@ -387,6 +479,7 @@ pub fn page_meta() -> DoctypeMeta {
         .title_field("title")
         .sort("modified", "desc")
         .allow_delete()
+        .field(FieldMeta::section_break("section_details").label("Details"))
         .field(
             FieldMeta::data("page_name")
                 .label("Page Name")
@@ -394,7 +487,11 @@ pub fn page_meta() -> DoctypeMeta {
         )
         .field(FieldMeta::data("title").label("Title").in_list_view())
         .field(FieldMeta::data("icon").label("Icon"))
-        .field(FieldMeta::data("module").label("Module"))
+        .field(FieldMeta::link("module", "Module Def").label("Module"))
         .field(FieldMeta::check("standard").label("Standard"))
+        // Page visibility is the ordinary `DocPerm` matrix: a role granted
+        // `read` on `Page` opens it, and System Manager keeps the declaration's
+        // blanket grant. A second `allowed_roles` field here would be a
+        // parallel policy the generic resource route does not read.
         .permission(system_manager())
 }

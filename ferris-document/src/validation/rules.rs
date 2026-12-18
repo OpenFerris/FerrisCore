@@ -1,30 +1,85 @@
 use super::*;
+use rust_decimal::Decimal;
+use std::str::FromStr;
+
+/// `Currency` is an exact decimal. It never goes through `f64`: a JSON number
+/// is read back lexically (`Number::to_string`) and a string is parsed by
+/// `Decimal`, so `0.1` stays exactly one tenth and `0.1 + 0.2 == 0.3`.
+///
+/// `precision`, when declared, is the field's scale. A value with more
+/// fractional digits than the declaration is refused (Ferris never silently
+/// rounds money) instead of being accepted by an `f64` epsilon comparison.
+pub(super) fn validate_currency(
+    field_name: &str,
+    value: &Value,
+    field_meta: &ferris_schema::FieldMeta,
+) -> Result<()> {
+    let num = decimal_value(field_name, value)?;
+
+    if field_meta.non_negative && num < Decimal::ZERO {
+        return Err(field_error(field_name, "Value must be >= 0"));
+    }
+
+    if let Some(min_val) = &field_meta.min_value
+        && let Ok(min) = Decimal::from_str(min_val.trim())
+        && num < min
+    {
+        return Err(field_error(field_name, format!("Value must be >= {min}")));
+    }
+    if let Some(max_val) = &field_meta.max_value
+        && let Ok(max) = Decimal::from_str(max_val.trim())
+        && num > max
+    {
+        return Err(field_error(field_name, format!("Value must be <= {max}")));
+    }
+
+    if let Some(precision) = field_meta.precision
+        && num.round_dp(u32::from(precision)) != num
+    {
+        return Err(field_error(
+            field_name,
+            format!("Value cannot have more than {precision} decimal places"),
+        ));
+    }
+    Ok(())
+}
+
+/// The exact decimal behind a `Currency`/`Percent` input.
+///
+/// A JSON number is converted lexically, never through `f64` arithmetic; text
+/// from the Desk (which already sends the user's spelling) is parsed directly.
+/// Anything else is refused with a field-scoped validation error.
+fn decimal_value(field_name: &str, value: &Value) -> Result<Decimal> {
+    let parsed = value.as_decimal();
+    parsed.ok_or_else(|| {
+        field_error(
+            field_name,
+            format!("Value for '{field_name}' must be an exact decimal number"),
+        )
+    })
+}
 
 pub(super) fn validate_link(
     field_name: &str,
     value: &Value,
-    field_meta: &ferris_schema::registry::FieldMeta,
+    field_meta: &ferris_schema::FieldMeta,
 ) -> Result<()> {
-    // A link's *existence* is validated by the engine's Link checks; here we
-    // only reject an empty value on a field that names a target DocType, which
-    // no target table could ever contain.
-    if let Some(link_value) = value.as_str() {
-        if link_value.is_empty() && field_meta.options.is_some() {
-            return Err(ferris_core::Error::Validation(
-                ferris_core::ValidationError::Field {
-                    field: field_name.to_string(),
-                    message: "Link value cannot be empty".to_string(),
-                },
-            ));
-        }
-    }
+    // Existence is a database fact, so it is checked by the engine after the
+    // synchronous field rules (`engine::support::links::validate_links`), once
+    // per target DocType and on the write's own connection. This rule stays
+    // value-local on purpose: an empty value is allowed even when the field
+    // names a target DocType, because optional links are routinely cleared (the
+    // Desk sends `""`, not `null`) and `reqd` is what decides whether an empty
+    // link is legal.
+    let _ = (field_name, value);
+    let _ = field_meta;
     Ok(())
 }
 
 pub(super) fn validate_select(
     field_name: &str,
     value: &Value,
-    field_meta: &ferris_schema::registry::FieldMeta,
+    field_meta: &ferris_schema::FieldMeta,
 ) -> Result<()> {
     if let Some(select_value) = value.as_str() {
         if let Some(options) = &field_meta.options {
@@ -96,13 +151,20 @@ pub(super) fn validate_url(field_name: &str, value: &Value) -> Result<()> {
 pub(super) fn validate_number(
     field_name: &str,
     value: &Value,
-    field_meta: &ferris_schema::registry::FieldMeta,
+    field_meta: &ferris_schema::FieldMeta,
 ) -> Result<()> {
     // A7: this used to be a no-op once a value parsed as f64 — `min_value`,
     // `max_value` and `precision` were never checked, so a `Float` with
     // `min_value: "0"` accepted -999999 and a Currency with `precision: 2`
     // stored 1.239.
     let num = number_value(field_name, value)?;
+
+    // Frappe's `non_negative` flag is an independent lower bound, not a
+    // presentation hint: a negative `Currency`/`Float`/`Percent` is refused
+    // even when no `min_value` is declared.
+    if field_meta.non_negative && num < 0.0 {
+        return Err(field_error(field_name, "Value must be >= 0"));
+    }
 
     if let Some(min_val) = &field_meta.min_value
         && let Ok(min) = min_val.parse::<f64>()
@@ -201,7 +263,7 @@ fn check_range(field_name: &str, num: f64, min: Option<f64>, max: Option<f64>) -
 
 /// The field's declared `min_value`/`max_value` as numbers. An absent or
 /// unparsable declaration yields `None` and never invents a bound.
-fn declared_bounds(field_meta: &ferris_schema::registry::FieldMeta) -> (Option<f64>, Option<f64>) {
+fn declared_bounds(field_meta: &ferris_schema::FieldMeta) -> (Option<f64>, Option<f64>) {
     let parse = |raw: &Option<String>| {
         raw.as_deref()
             .and_then(|raw| raw.trim().parse::<f64>().ok())
@@ -212,7 +274,7 @@ fn declared_bounds(field_meta: &ferris_schema::registry::FieldMeta) -> (Option<f
 pub(super) fn validate_integer(
     field_name: &str,
     value: &Value,
-    field_meta: &ferris_schema::registry::FieldMeta,
+    field_meta: &ferris_schema::FieldMeta,
 ) -> Result<()> {
     // DOC3: this used to do range checks *inside* `if let Some(num) =
     // value.as_i64()`, so anything `as_i64` could not read — `"abc"`, `true`,
@@ -222,6 +284,10 @@ pub(super) fn validate_integer(
     // it the way `validate_number` parses numerics (a numeric string is
     // honoured) and refuse the shape otherwise.
     let num = integer_value(field_name, value)?;
+
+    if field_meta.non_negative && num < 0 {
+        return Err(field_error(field_name, "Value must be >= 0"));
+    }
 
     if let Some(min_val) = &field_meta.min_value
         && let Ok(min) = min_val.parse::<i64>()
@@ -356,7 +422,7 @@ fn approximately_equal(a: f64, b: f64) -> bool {
 pub(super) fn validate_percent(
     field_name: &str,
     value: &Value,
-    field_meta: &ferris_schema::registry::FieldMeta,
+    field_meta: &ferris_schema::FieldMeta,
 ) -> Result<()> {
     validate_number(field_name, value, field_meta)
 }
@@ -370,7 +436,7 @@ pub(super) fn validate_percent(
 pub(super) fn validate_rating(
     field_name: &str,
     value: &Value,
-    field_meta: &ferris_schema::registry::FieldMeta,
+    field_meta: &ferris_schema::FieldMeta,
 ) -> Result<()> {
     let num = number_value(field_name, value)?;
     let (min, max) = declared_bounds(field_meta);
@@ -384,7 +450,7 @@ pub(super) fn validate_rating(
 pub(super) fn validate_duration(
     field_name: &str,
     value: &Value,
-    field_meta: &ferris_schema::registry::FieldMeta,
+    field_meta: &ferris_schema::FieldMeta,
 ) -> Result<()> {
     // `as f64` is the only conversion Rust offers from `i64`, and it is
     // exact here: a duration beyond 2^53 seconds (≈285 million years) would

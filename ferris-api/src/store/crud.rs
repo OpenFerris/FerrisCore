@@ -1,6 +1,6 @@
 use ferris_core::{Result, Value};
 use ferris_db::Db;
-use ferris_document::{DocumentEngine, LikeStore, ListQuery, parse_list_filters};
+use ferris_document::{DocumentEngine, LikeStore, ListCursor, ListQuery, parse_list_filters};
 use ferris_schema::contract::Neighbors;
 
 use crate::types::{ListParams, ListRequest, ListResponse};
@@ -9,18 +9,36 @@ use super::meta::context;
 use super::query::{neighbor, normalize_order_by};
 use super::{effective_meta, ensure_readable, validate_doctype, validate_name};
 
-/// `DocTypes` whose rows change the *effective* metadata.
+/// `DocTypes` whose rows change the *effective* metadata or the wire payload.
 ///
 /// `Custom Field` and `Property Setter` normally go through
 /// `CustomizationStore`, which invalidates the cache itself. The Desk can also
 /// write them through this generic path, and `Custom DocPerm` only exists here,
 /// so a successful write must drop the metadata cache rather than leave a
 /// merge that no longer matches the rows (PERF-03).
-const META_DOCTYPES: &[&str] = &["Custom Field", "Property Setter", "Custom DocPerm"];
-
-/// Drop the cached effective metadata after a write to [`META_DOCTYPES`].
 ///
-/// The cache is keyed per `DocType`, but a `Custom DocPerm` body carries its
+/// `DocType Action`, `DocType Link` and `Permission Type` are folded into
+/// `dyn_meta` by `ferris_schema::dyn_meta`, whose cache is keyed by
+/// the same generation. Editing one of those rows here must drop that payload
+/// too, or the next request would serve the actions/links/permissions read
+/// before the write.
+const META_DOCTYPES: &[&str] = &[
+    "Custom Field",
+    "Property Setter",
+    "Custom DocPerm",
+    // Runtime `DocPerm` rows participate in `effective_meta`'s field rules
+    // (permission levels), so a generic write must drop the cached merge.
+    "DocPerm",
+    // Stored metadata the `/api/doctype/meta` payload projects.
+    "DocType Action",
+    "DocType Link",
+    "Permission Type",
+];
+
+/// Drop the cached effective metadata and wire payload after a write to
+/// [`META_DOCTYPES`].
+///
+/// The caches are keyed per `DocType`, but a `Custom DocPerm` body carries its
 /// parent only inside the document, and update/delete do not always have it;
 /// invalidating everything is rare and cheap next to serving a stale merge.
 fn invalidate_meta_after_write(doctype: &str) {
@@ -99,6 +117,20 @@ impl DocStore {
         if let Some(filters) = &params.filters {
             query.filters = filters.clone();
         }
+        if let Some(raw) = params.link_filters.as_deref() {
+            // The picker sends the filter the field declares; the target
+            // `DocType` is the one in the path, so validating against its
+            // metadata is what keeps a filter from naming another table's
+            // column. An unknown `DocType` is the engine's error, not a
+            // silently unfiltered page, so it cannot reach here as a filter.
+            let Some(meta) = meta.as_ref() else {
+                return Err(ferris_core::Error::Schema(
+                    ferris_core::SchemaError::DocTypeNotFound(doctype.to_string()),
+                ));
+            };
+            let canonical = ferris_schema::normalize_link_filters(raw, Some(meta))?;
+            query.filter_ops = parse_list_filters(&canonical);
+        }
 
         // The engine now filters by `Permission::Read` against the caller's
         // identity and reports `total` over what survived, so this route no
@@ -114,6 +146,7 @@ impl DocStore {
             offset,
             page: (offset as u64) / (limit.max(1) as u64) + 1,
             page_size: limit,
+            next_cursor: None,
         })
     }
 
@@ -152,6 +185,17 @@ impl DocStore {
             _ => None,
         };
 
+        // The cursor is opaque to the client; a token this server did not issue
+        // (or one from another ordering) is a typed error, not an empty page.
+        let cursor = match req.cursor.as_deref() {
+            Some(raw) => Some(ListCursor::decode(raw)?),
+            None => None,
+        };
+        // A cursor page is a keyset page: it replaces the numeric offset. The
+        // response still reports `offset`/`page` for clients that paint a pager,
+        // and reports `offset = 0` for the cursor walk.
+        let offset = if cursor.is_some() { 0 } else { offset };
+
         let query = ListQuery {
             filter_ops: req
                 .filters
@@ -164,20 +208,22 @@ impl DocStore {
             order_by: req.order_by.clone(),
             search: req.search.clone(),
             only_names,
+            cursor,
             ..Default::default()
         };
 
-        let (data, total) = DocumentEngine::new(pool.clone())
-            .list(&context(doctype, "", meta.as_ref()), &query)
+        let page = DocumentEngine::new(pool.clone())
+            .list_page(&context(doctype, "", meta.as_ref()), &query)
             .await?;
 
         Ok(ListResponse {
-            data,
-            total,
+            data: page.documents,
+            total: page.total,
             limit: limit as u32,
             offset,
             page: u64::from(offset) / limit.max(1) + 1,
             page_size: limit as u32,
+            next_cursor: page.next_cursor,
         })
     }
 
@@ -201,7 +247,7 @@ impl DocStore {
             .await
     }
 
-    pub async fn create(pool: &Db, doctype: &str, data: Value) -> Result<Value> {
+    pub async fn create(pool: &Db, doctype: &str, mut data: Value) -> Result<Value> {
         validate_doctype(doctype)?;
         // M7: unlike update/delete, `create` takes the name from the request
         // body, so the client-chosen primary key goes through the same gates as
@@ -212,6 +258,17 @@ impl DocStore {
                 validate_name(name)?;
             }
         }
+        if doctype == crate::workspace_store::WORKSPACE {
+            // A workspace's `content` is derived, never authored: rewrite it
+            // from the columns this write is about to store so the feed reads
+            // the same document the form saved.
+            let name = data
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            crate::workspace_store::prepare_write(pool, &name, &mut data).await?;
+        }
         let meta = effective_meta(pool, doctype).await?;
         let naming_series = meta
             .as_ref()
@@ -221,6 +278,9 @@ impl DocStore {
             .create(&context(doctype, &naming_series, meta.as_ref()), data)
             .await?;
         invalidate_meta_after_write(doctype);
+        if doctype == "Workflow" {
+            ferris_document::reload_workflows(pool).await?;
+        }
         if let Some(name) = value.get("name").and_then(Value::as_str) {
             crate::notify::notify_doc_insert(doctype, name, &value);
         }
@@ -228,27 +288,119 @@ impl DocStore {
     }
 
     pub async fn update(pool: &Db, doctype: &str, name: &str, data: Value) -> Result<Value> {
+        Self::update_with_version(pool, doctype, name, data, None).await
+    }
+
+    /// [`Self::update`] with an optional optimistic-concurrency precondition.
+    ///
+    /// `expected_version` is the `modified` the caller read. The engine compares
+    /// it with the stored row before writing; a mismatch is
+    /// [`ferris_core::DocumentError::VersionConflict`] (HTTP 409). `None` keeps
+    /// the historical last-write-wins behaviour.
+    pub async fn update_with_version(
+        pool: &Db,
+        doctype: &str,
+        name: &str,
+        mut data: Value,
+        expected_version: Option<&str>,
+    ) -> Result<Value> {
         validate_doctype(doctype)?;
         validate_name(name)?;
+        if doctype == crate::workspace_store::WORKSPACE {
+            crate::workspace_store::prepare_write(pool, name, &mut data).await?;
+        }
         let meta = effective_meta(pool, doctype).await?;
+        let mut ctx = context(doctype, "", meta.as_ref());
+        if let Some(expected) = expected_version {
+            ctx = ctx.with_expected_version(expected);
+        }
         let value = DocumentEngine::new(pool.clone())
-            .update(&context(doctype, "", meta.as_ref()), name, data)
+            .update(&ctx, name, data)
             .await?;
         invalidate_meta_after_write(doctype);
+        if doctype == "Workflow" {
+            ferris_document::reload_workflows(pool).await?;
+        }
         // The changed-field diff is not available here; the emitted event still
         // carries the full new document so subscribers can re-render.
         crate::notify::notify_doc_update(doctype, name, &value, &Value::Null, &Value::Null);
         Ok(value)
     }
 
-    pub async fn delete(pool: &Db, doctype: &str, name: &str) -> Result<()> {
+    /// Explicit partial write (`PATCH /api/resource/{doctype}/{name}`, the
+    /// functional equivalent of Frappe's `doc.db_set`).
+    ///
+    /// Only the fields present in the body change; the rest of the stored
+    /// document survives. The write is the ordinary engine update, so it runs
+    /// validation, field permissions and the full lifecycle (`OnChange`
+    /// included) exactly like `PUT`. What makes it a distinct verb is the
+    /// contract: it is a field patch, not a document round-trip, so the
+    /// engine-owned identity/bookkeeping fields are refused outright instead
+    /// of being silently ignored or accepted when they happen to repeat the
+    /// stored value. `PUT` keeps its read-modify-write tolerance.
+    ///
+    /// `name`, `owner` and `docstatus` have their own lifecycle
+    /// (`rename`/`create_owned_by`/`set_docstatus`); allowing them here would
+    /// let a patch forge lineage or skip the submit/cancel transition.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error for a malformed doctype/name or a protected
+    /// field in the body, and the engine's own permission, validation or
+    /// storage error from the update it delegates to.
+    #[allow(clippy::result_large_err)] // the crate-wide `Error`; siblings share it
+    pub async fn patch(pool: &Db, doctype: &str, name: &str, data: Value) -> Result<Value> {
         validate_doctype(doctype)?;
         validate_name(name)?;
+        if let Some(incoming) = data.as_object() {
+            for protected in ["name", "owner", "docstatus"] {
+                if incoming.contains_key(protected) {
+                    return Err(ferris_core::Error::Validation(
+                        ferris_core::ValidationError::Invalid(format!(
+                            "`{protected}` cannot be changed by a PATCH; use the dedicated \
+                             rename/ownership/docstatus operation"
+                        )),
+                    ));
+                }
+            }
+        }
+        Self::update(pool, doctype, name, data).await
+    }
+
+    pub async fn delete(pool: &Db, doctype: &str, name: &str) -> Result<()> {
+        Self::delete_with_version(pool, doctype, name, None).await
+    }
+
+    /// [`Self::delete`] with an optional optimistic-concurrency precondition.
+    ///
+    /// The stored `modified` must match `expected_version` (when present) before
+    /// the row is removed; a stale caller gets
+    /// [`ferris_core::DocumentError::VersionConflict`] instead of deleting a
+    /// document it never read.
+    pub async fn delete_with_version(
+        pool: &Db,
+        doctype: &str,
+        name: &str,
+        expected_version: Option<&str>,
+    ) -> Result<()> {
+        validate_doctype(doctype)?;
+        validate_name(name)?;
+        if doctype == crate::workspace_store::WORKSPACE {
+            // A standard page is re-seeded on boot and is the app's declaration:
+            // deleting it would make it vanish until a restart, and `reset`
+            // exists for undoing an edit without removing the row.
+            crate::workspace_store::ensure_deletable(pool, name).await?;
+        }
         let meta = effective_meta(pool, doctype).await?;
-        DocumentEngine::new(pool.clone())
-            .delete(&context(doctype, "", meta.as_ref()), name)
-            .await?;
+        let mut ctx = context(doctype, "", meta.as_ref());
+        if let Some(expected) = expected_version {
+            ctx = ctx.with_expected_version(expected);
+        }
+        DocumentEngine::new(pool.clone()).delete(&ctx, name).await?;
         invalidate_meta_after_write(doctype);
+        if doctype == "Workflow" {
+            ferris_document::reload_workflows(pool).await?;
+        }
         // The document is gone, so its own activity feed is no longer readable
         // (the endpoint gates on `Read`); the engine recorded the tombstone in
         // the delete transaction, so a later re-creation keeps a continuous

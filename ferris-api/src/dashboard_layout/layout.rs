@@ -7,7 +7,7 @@
 //! widget list differently.
 
 use ferris_core::ui_extensions::{GridSizeSpec, StyleSpec, find_widgets};
-use ferris_schema::contract::{GridSize, Sizing, WidgetInstance, layout};
+use ferris_schema::contract::{GridSize, Sizing, Stage, WidgetInstance, layout};
 
 /// The identity of one dashboard inside one app: `"{owner}:{dashboard}"`.
 ///
@@ -68,32 +68,67 @@ pub(super) fn style_spec(style: StyleSpec) -> ferris_schema::contract::StyleSpec
 /// `pub(crate)` for [`crate::dashboard_layout_doc`]: a document-format
 /// dashboard displays its bound field through this very rule, so the two
 /// backings cannot lay out the same list differently.
-pub(crate) fn normalize_widgets(owner: &str, widgets: &mut Vec<WidgetInstance>) {
-    let hints: Vec<(String, Sizing)> =
-        find_widgets(widgets.iter().map(|widget| widget.widget.as_str()), owner)
-            .into_iter()
-            .zip(widgets.iter())
-            .map(|(found, widget)| {
-                let sizing = found.map_or_else(
-                    || GridSize::resolve("", None, None),
-                    |(_, def)| {
-                        GridSize::resolve(
-                            &def.kind,
-                            def.size.map(grid_size),
-                            def.min.map(grid_size),
-                        )
-                    },
-                );
-                (widget.widget.clone(), sizing)
-            })
-            .collect();
+/// Stage-cell floors for the host widgets: a KPI is at least 3×3 and an
+/// action at least 2×2. They are fixed cells, so a stale catalogue minimum
+/// cannot shrink them below these floors.
+const HOST_STAT_MIN: (u8, u8) = (3, 3);
+const HOST_ACTION_MIN: (u8, u8) = (2, 2);
 
-    layout::normalize(widgets, |reference| {
-        hints
-            .iter()
-            .find(|(name, _)| name == reference)
-            .map_or_else(|| GridSize::resolve("", None, None), |(_, sizing)| *sizing)
-    });
+fn host_min(reference: &str) -> Option<(u8, u8)> {
+    match reference {
+        "host.stat" => Some(HOST_STAT_MIN),
+        "host.action" => Some(HOST_ACTION_MIN),
+        _ => None,
+    }
+}
+
+fn sizing_for(owner: &str, reference: &str, stage: Stage) -> Sizing {
+    let found = ferris_core::ui_extensions::find_widget(reference, owner);
+    let mut sizing = found.map_or_else(
+        || GridSize::resolve(stage, "", None, None),
+        |(_, def)| {
+            let mobile = stage.columns == Stage::MOBILE.columns;
+            GridSize::resolve(
+                stage,
+                &def.kind,
+                if mobile {
+                    def.mobile_size
+                        .map(grid_size)
+                        .or_else(|| def.size.map(grid_size))
+                } else {
+                    def.size.map(grid_size)
+                },
+                if mobile {
+                    def.mobile_min
+                        .map(grid_size)
+                        .or_else(|| def.min.map(grid_size))
+                } else {
+                    def.min.map(grid_size)
+                },
+            )
+        },
+    );
+    if let Some((min_span, min_rows)) = host_min(reference) {
+        let min = GridSize {
+            span: min_span.max(sizing.min.span).min(stage.columns),
+            rows: min_rows.max(sizing.min.rows).min(stage.rows),
+        };
+        let size = GridSize {
+            span: sizing.size.span.clamp(min.span, stage.columns),
+            rows: sizing.size.rows.clamp(min.rows, stage.rows),
+        };
+        sizing = Sizing { size, min };
+    }
+    sizing
+}
+
+pub(crate) fn normalize_widgets(owner: &str, widgets: &mut Vec<WidgetInstance>, stage: Stage) {
+    layout::normalize_nested(
+        widgets,
+        |reference, target| sizing_for(owner, reference, target),
+        |_, _| {},
+        stage,
+    );
 }
 
 /// Normalize a client-provided list to what may be saved: only references that
@@ -104,10 +139,25 @@ pub(crate) fn normalize_widgets(owner: &str, widgets: &mut Vec<WidgetInstance>) 
 /// `pub(crate)` for [`crate::dashboard_layout_doc`]: a document-format
 /// dashboard saves through this same filter, so "which widgets are valid" is
 /// decided in exactly one place for both backings.
-pub(crate) fn sanitize_widgets(owner: &str, widgets: &[WidgetInstance]) -> Vec<WidgetInstance> {
+pub(crate) fn sanitize_widgets(
+    owner: &str,
+    widgets: &[WidgetInstance],
+    stage: Stage,
+) -> Vec<WidgetInstance> {
+    let mut seen = std::collections::HashSet::new();
+    let mut kept = sanitize_level(owner, widgets, &mut seen, 0);
+    normalize_widgets(owner, &mut kept, stage);
+    kept
+}
+
+fn sanitize_level(
+    owner: &str,
+    widgets: &[WidgetInstance],
+    seen: &mut std::collections::HashSet<String>,
+    depth: usize,
+) -> Vec<WidgetInstance> {
     // Resolve the catalog once for the whole list instead of once per widget.
     let resolved = find_widgets(widgets.iter().map(|widget| widget.widget.as_str()), owner);
-    let mut seen = std::collections::HashSet::new();
     let mut kept: Vec<WidgetInstance> = widgets
         .iter()
         .zip(resolved)
@@ -117,16 +167,26 @@ pub(crate) fn sanitize_widgets(owner: &str, widgets: &[WidgetInstance]) -> Vec<W
         .filter(|(w, _)| seen.insert(w.id.trim().to_string()))
         .map(|(w, _)| w.clone())
         .collect();
-    // The subtitle is free text from the editor: a whitespace-only value is
-    // "no subtitle", not a blank line. The definition's description is the
-    // fallback, resolved by the Desk.
     for widget in &mut kept {
-        widget.subtitle = widget
-            .subtitle
-            .take()
-            .map(|subtitle| subtitle.trim().to_string())
-            .filter(|subtitle| !subtitle.is_empty());
+        trim_subtitle(widget);
+        if widget.widget.trim() == ferris_schema::contract::layout::CONTAINER_WIDGET
+            && depth < ferris_schema::contract::layout::MAX_NESTING_DEPTH
+        {
+            widget.children = sanitize_level(owner, &widget.children, seen, depth + 1);
+        } else {
+            widget.children.clear();
+        }
     }
-    normalize_widgets(owner, &mut kept);
     kept
+}
+
+/// The subtitle is free text from the editor: a whitespace-only value is
+/// "no subtitle", not a blank line. The definition's description is the
+/// fallback, resolved by the Desk.
+fn trim_subtitle(widget: &mut WidgetInstance) {
+    widget.subtitle = widget
+        .subtitle
+        .take()
+        .map(|subtitle| subtitle.trim().to_string())
+        .filter(|subtitle| !subtitle.is_empty());
 }

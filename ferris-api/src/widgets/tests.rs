@@ -30,13 +30,16 @@ fn def() -> WidgetDefSpec {
         icon: Some("📈".into()),
         category: Some("Charts".into()),
         preview: None,
-        size: Some(GridSizeSpec { span: 6, rows: 4 }),
-        min: Some(GridSizeSpec { span: 3, rows: 3 }),
+        size: Some(GridSizeSpec { span: 32, rows: 12 }),
+        min: Some(GridSizeSpec { span: 16, rows: 9 }),
+        mobile_size: Some(GridSizeSpec { span: 18, rows: 21 }),
+        mobile_min: Some(GridSizeSpec { span: 9, rows: 16 }),
         style: Some(StyleSpec {
             background: Some("card".into()),
             padding: Some(12),
             ..StyleSpec::default()
         }),
+        visible_in_editor: None,
         renderer: None,
         version: Some("1".into()),
         code_path: Some("ui/widgets/charts/sales.js".into()),
@@ -137,4 +140,44 @@ fn an_empty_footprint_stays_absent() {
     value.set("rows".to_string(), Value::number(0));
     let stored = stored_from_value(&value).unwrap();
     assert!(stored.def.size.is_none());
+}
+
+#[test]
+fn a_hidden_widget_roundtrips_and_seed_updates_keep_admin_visibility() {
+    let mut hidden = def();
+    hidden.visible_in_editor = Some(false);
+    let value = to_value("app", &hidden, "hash", true);
+    assert_eq!(
+        value.get("visible_in_editor").and_then(Value::as_bool),
+        Some(false)
+    );
+    let stored = stored_from_value(&value).expect("the row is complete");
+    assert_eq!(stored.def.visible_in_editor, Some(false));
+    let wire = to_contract(&stored);
+    assert!(!wire.visible_in_editor, "the feed carries the hidden flag");
+
+    // An update carrying an explicit seed value writes it; an absent seed
+    // value leaves the administrator's column untouched.
+    let update = to_value("app", &hidden, "hash", false);
+    assert_eq!(
+        update.get("visible_in_editor").and_then(Value::as_bool),
+        Some(false)
+    );
+    let mut undeclared = def();
+    undeclared.visible_in_editor = None;
+    let update = to_value("app", &undeclared, "hash", false);
+    assert!(
+        update.get("visible_in_editor").is_none(),
+        "an undeclared seed flag must not reset the admin's visibility"
+    );
+    let create = to_value("app", &undeclared, "hash", true);
+    assert_eq!(
+        create.get("visible_in_editor").and_then(Value::as_bool),
+        Some(true)
+    );
+    let wire = to_contract(&stored_from_value(&create).unwrap());
+    assert!(
+        wire.visible_in_editor,
+        "a fresh widget is visible by default"
+    );
 }

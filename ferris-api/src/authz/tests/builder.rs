@@ -14,13 +14,13 @@ use crate::authz::*;
 async fn a_stored_role_permission_row_reaches_the_engine() {
     let _scope = engine_scope();
     {
-        crate::core_doctypes::register_core_doctypes();
+        crate::doctypes::register_doctypes();
         let pool = ferris_db::memory_db().await.unwrap();
         let store = ferris_auth::docperm::DocPermStore::new(pool.clone());
         store.init().await.unwrap();
         store
             .upsert(&ferris_auth::docperm::DocPermRow {
-                doctype: crate::core_doctypes::NOTIFICATION.to_string(),
+                doctype: crate::doctypes::NOTIFICATION.to_string(),
                 role: "Audit-Lens".to_string(),
                 read: true,
                 ..Default::default()
@@ -33,7 +33,7 @@ async fn a_stored_role_permission_row_reaches_the_engine() {
             .unwrap();
         assert!(report.statements > 0, "{report:?}");
 
-        let grants = doc(crate::core_doctypes::NOTIFICATION, "N-1", "ada@example.com");
+        let grants = doc(crate::doctypes::NOTIFICATION, "N-1", "ada@example.com");
         let role = user("sam@example.com", &["Audit-Lens"]);
         assert!(
             ferris_auth::permissions::check_permission(&role, &grants, Permission::Read),
@@ -59,13 +59,13 @@ async fn a_stored_role_permission_row_reaches_the_engine() {
 async fn a_non_zero_permlevel_row_is_skipped_and_reported() {
     let _scope = engine_scope();
     {
-        crate::core_doctypes::register_core_doctypes();
+        crate::doctypes::register_doctypes();
         let pool = ferris_db::memory_db().await.unwrap();
         let store = ferris_auth::docperm::DocPermStore::new(pool.clone());
         store.init().await.unwrap();
         store
             .upsert(&ferris_auth::docperm::DocPermRow {
-                doctype: crate::core_doctypes::NOTIFICATION.to_string(),
+                doctype: crate::doctypes::NOTIFICATION.to_string(),
                 role: "Finance Manager".to_string(),
                 read: true,
                 permlevel: 2,
@@ -88,7 +88,7 @@ async fn a_non_zero_permlevel_row_is_skipped_and_reported() {
         assert!(
             !ferris_auth::permissions::check_permission(
                 &role,
-                &doc(crate::core_doctypes::NOTIFICATION, "N-1", "ada@example.com"),
+                &doc(crate::doctypes::NOTIFICATION, "N-1", "ada@example.com"),
                 Permission::Read
             ),
             "a skipped non-zero permlevel row must not grant an unconditioned right"
@@ -103,13 +103,13 @@ async fn a_non_zero_permlevel_row_is_skipped_and_reported() {
 async fn a_deleted_row_stops_granting_after_reinstall() {
     let _scope = engine_scope();
     {
-        crate::core_doctypes::register_core_doctypes();
+        crate::doctypes::register_doctypes();
         let pool = ferris_db::memory_db().await.unwrap();
         let store = ferris_auth::docperm::DocPermStore::new(pool.clone());
         store.init().await.unwrap();
         store
             .upsert(&ferris_auth::docperm::DocPermRow {
-                doctype: crate::core_doctypes::NOTIFICATION.to_string(),
+                doctype: crate::doctypes::NOTIFICATION.to_string(),
                 role: "Audit-Lens".to_string(),
                 read: true,
                 ..Default::default()
@@ -121,7 +121,7 @@ async fn a_deleted_row_stops_granting_after_reinstall() {
             .unwrap();
 
         let role = user("sam@example.com", &["Audit-Lens"]);
-        let doc_row = doc(crate::core_doctypes::NOTIFICATION, "N-1", "ada@example.com");
+        let doc_row = doc(crate::doctypes::NOTIFICATION, "N-1", "ada@example.com");
         assert!(ferris_auth::permissions::check_permission(
             &role,
             &doc_row,
@@ -129,7 +129,7 @@ async fn a_deleted_row_stops_granting_after_reinstall() {
         ));
 
         store
-            .delete(crate::core_doctypes::NOTIFICATION, "Audit-Lens")
+            .delete(crate::doctypes::NOTIFICATION, "Audit-Lens")
             .await
             .unwrap();
         install_policies_with_role_permissions(&pool, None)
@@ -150,13 +150,13 @@ async fn a_deleted_row_stops_granting_after_reinstall() {
 async fn a_stored_row_and_an_operator_document_merge_on_one_install() {
     let _scope = engine_scope();
     {
-        crate::core_doctypes::register_core_doctypes();
+        crate::doctypes::register_doctypes();
         let pool = ferris_db::memory_db().await.unwrap();
         let store = ferris_auth::docperm::DocPermStore::new(pool.clone());
         store.init().await.unwrap();
         store
             .upsert(&ferris_auth::docperm::DocPermRow {
-                doctype: crate::core_doctypes::NOTIFICATION.to_string(),
+                doctype: crate::doctypes::NOTIFICATION.to_string(),
                 role: "Audit-Lens".to_string(),
                 read: true,
                 ..Default::default()
@@ -188,7 +188,7 @@ async fn a_stored_row_and_an_operator_document_merge_on_one_install() {
         assert!(
             !ferris_auth::permissions::check_permission(
                 &role,
-                &doc(crate::core_doctypes::NOTIFICATION, "N-1", "ada@example.com"),
+                &doc(crate::doctypes::NOTIFICATION, "N-1", "ada@example.com"),
                 Permission::Read
             ),
             "the operator's deny must win over the stored row's allow"

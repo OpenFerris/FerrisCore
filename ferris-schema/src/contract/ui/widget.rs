@@ -4,16 +4,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::contract::style::StyleSpec;
 
-/// A widget's footprint in the `grid-12` layout: columns × rows.
+/// A widget's footprint in stage cells: columns × rows.
 ///
-/// Mirrors the definition-side pair (`widget-def.size` / `widget-def.min`):
-/// `size` is the footprint a new instance starts with and `min` the one the
-/// builder refuses to shrink below.
+/// The values are exact cells of the stage they apply to: the desktop stage is
+/// 64 × 36 and the mobile stage is 36 × 64. A widget definition may carry a
+/// separate mobile footprint; an instance list always belongs to one stage.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GridSize {
-    /// Columns (1..=12), the same axis as [`WidgetInstance::span`].
+    /// Columns in the active stage (1..=64 on desktop, 1..=36 on mobile).
     pub span: u8,
-    /// Rows (1..=64) of [`crate::contract::layout::CELL_HEIGHT_PX`] each.
+    /// Rows in the active stage (1..=36 on desktop, 1..=64 on mobile).
     pub rows: u8,
 }
 
@@ -112,16 +112,23 @@ pub struct WidgetDef {
     /// App-wide stylesheets still arrive through the app's asset manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style_url: Option<String>,
-    /// Footprint a new instance starts with; absent means the `kind` default
-    /// (`stat`→3, `table`→12, anything else→6, always [`DEFAULT_ROWS`]).
-    ///
-    /// [`DEFAULT_ROWS`]: crate::contract::layout::DEFAULT_ROWS
+    /// Desktop footprint a new instance starts with, in exact 64 × 36 stage
+    /// cells; absent means the `kind` default (stat 16 × 9, table 64 × 9,
+    /// anything else 32 × 9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<GridSize>,
-    /// Smallest footprint the builder lets the user shrink the widget to;
-    /// absent means one cell in both axes.
+    /// Desktop smallest footprint the builder lets the user shrink the widget
+    /// to (`1..=64` columns × `1..=36` rows); absent means one cell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min: Option<GridSize>,
+    /// Mobile footprint a new instance starts with, in exact 36 × 64 stage
+    /// cells; absent falls back to the `kind` default on mobile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile_size: Option<GridSize>,
+    /// Mobile smallest footprint (`1..=36` columns × `1..=64` rows); absent
+    /// means one cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile_min: Option<GridSize>,
     /// Default appearance this definition gives every instance: background,
     /// border, radius, padding, shadow. Absent means the Desk's defaults; an
     /// instance may override it field by field (see
@@ -129,6 +136,16 @@ pub struct WidgetDef {
     /// no style keeps rendering exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<StyleSpec>,
+    /// Whether the definition is offered in the visual dashboard editor's
+    /// palette. False keeps it resolvable for explicit fixture/Doctype
+    /// layouts while hiding it from the global widget catalogue; absent means
+    /// true (the usual publishable widget).
+    #[serde(default = "default_visible_in_editor")]
+    pub visible_in_editor: bool,
+}
+
+const fn default_visible_in_editor() -> bool {
+    true
 }
 
 /// One widget *instance* inside a dashboard: a reference to a global
@@ -169,12 +186,13 @@ pub struct WidgetInstance {
     /// (name, value) pairs for this instance; coerced per `value-type`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<(String, String)>,
-    /// Grid columns (1..12) in a `grid-12` layout; absent means the
-    /// definition's `kind` default (`stat`→3, `chart`→6, `table`→12).
+    /// Grid columns in the list's stage cells (1..=64 desktop, 1..=36 mobile);
+    /// absent means the definition's footprint for that stage, else the `kind`
+    /// default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span: Option<u8>,
-    /// 0-based grid column (x) of the widget's top-left cell; absent means
-    /// "place me at the first free cell", which
+    /// 0-based grid column (x) of the widget's top-left cell in the list's
+    /// stage; absent means "place me at the first free cell", which
     /// [`crate::contract::layout::normalize`] resolves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub col: Option<u8>,
@@ -182,10 +200,9 @@ pub struct WidgetInstance {
     /// an absent [`WidgetInstance::col`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row: Option<u16>,
-    /// Grid rows the widget is tall; absent means the definition's declared
-    /// `size.rows`, else [`DEFAULT_ROWS`].
-    ///
-    /// [`DEFAULT_ROWS`]: crate::contract::layout::DEFAULT_ROWS
+    /// Grid rows the widget is tall in the list's stage cells (1..=36 desktop,
+    /// 1..=64 mobile); absent means the definition's footprint for that stage,
+    /// else the `kind` default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<u8>,
     /// This instance's appearance, layered over its definition's
@@ -193,6 +210,13 @@ pub struct WidgetInstance {
     /// definition's style, which itself inherits the Desk's defaults".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<StyleSpec>,
+    /// Widgets arranged on this container's own inner grid, relative to its
+    /// placed span and rows. Only a `host.container` instance may carry
+    /// children; [`crate::contract::layout::normalize`] lays them out inside
+    /// the parent and clears children on any other widget. Empty means the
+    /// container has no widgets inside.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<WidgetInstance>,
 }
 
 /// The widget instances a JSON slot carries, from one shared parsing policy.

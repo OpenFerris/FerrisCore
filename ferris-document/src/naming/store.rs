@@ -3,12 +3,32 @@
 use super::pattern::format_series;
 use crate::engine::support::WriteSink;
 use ferris_core::{Error, Result, Value};
-use ferris_db::{
-    Db, Stmt,
-    sql::{Column, UpsertBuilder},
-};
+use ferris_db::{Db, Dialect, Stmt, sql::Column};
+use std::collections::HashSet;
+use std::sync::{LazyLock, RwLock};
 
 const TAB_SERIES: &str = "tab_series";
+
+/// Databases whose `tab_series` has already been created in this process.
+///
+/// `bump_via` used to call `Db::ensure_table` on every standalone mint, which
+/// takes the global DDL lock and executes `CREATE TABLE IF NOT EXISTS`. The
+/// table is created once per database; the readiness check is a read lock.
+static READY: LazyLock<RwLock<HashSet<u64>>> = LazyLock::new(|| RwLock::new(HashSet::new()));
+
+fn ready(db: &Db) -> bool {
+    READY
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&db.id())
+}
+
+fn mark_ready(db: &Db) {
+    READY
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(db.id());
+}
 
 /// Persistent, atomic naming series backed by the `tab_series` table.
 ///
@@ -27,8 +47,16 @@ impl NamingSeriesStore {
     }
 
     /// Create the backing table if it does not exist.
+    ///
+    /// The readiness is cached per database handle: a standalone create used
+    /// to execute the DDL on every mint, under the process-wide DDL lock.
     pub async fn ensure_table(db: &Db) -> Result<()> {
-        db.ensure_table(TAB_SERIES, &Self::table()).await
+        if ready(db) {
+            return Ok(());
+        }
+        db.ensure_table(TAB_SERIES, &Self::table()).await?;
+        mark_ready(db);
+        Ok(())
     }
 
     /// Atomically increment and format the next value for `series`.
@@ -70,18 +98,22 @@ impl NamingSeriesStore {
     /// it, read it back — all inside one transaction — and reject an exhausted
     /// (negative) counter before committing.
     async fn bump(db: &Db, key: &str) -> Result<u64> {
-        Self::ensure_table(db).await?;
-        let mut tx = db.begin().await?;
-        let current = Self::bump_via(&mut WriteSink::Tx(&mut tx), key).await?;
-        tx.commit().await?;
-        Ok(current)
+        Self::bump_via(&mut WriteSink::Db(db), key).await
     }
 
     /// The body of [`Self::bump`] against an explicit sink.
     ///
     /// A `Tx` sink leaves commit/rollback to the caller, so a naming mint inside
     /// a larger batch participates in that batch's atomicity instead of
-    /// committing on its own; a `Db` sink is already its own connection.
+    /// committing on its own.
+    ///
+    /// A `Db` sink gets its own transaction here. The mint is a single
+    /// statement, but MySQL reads the value back with a second one
+    /// (`LAST_INSERT_ID()`), and that read has to land on the same connection;
+    /// the transaction pins it. The transaction is also the atomicity boundary
+    /// for a caller that passes a `Db` sink; a later document failure still
+    /// burns the number, which is the accepted trade-off (a gap is harmless, a
+    /// duplicate is not).
     ///
     /// The table is ensured only for the `Db` sink. A caller that passes a
     /// transaction (i.e. `DocumentEngine::apply`) guarantees [`Self::ensure_table`]
@@ -89,36 +121,64 @@ impl NamingSeriesStore {
     /// exactly what this split exists to avoid — `apply` does that.
     async fn bump_via(sink: &mut WriteSink<'_>, key: &str) -> Result<u64> {
         if let WriteSink::Db(db) = &*sink {
-            Self::ensure_table(db).await?;
+            // Clone the pool handle so the immutable borrow of `sink` ends
+            // before the transaction below is driven.
+            let db = (**db).clone();
+            Self::ensure_table(&db).await?;
+            let mut tx = db.begin().await?;
+            let current = Self::bump_row(&mut WriteSink::Tx(&mut tx), key).await?;
+            tx.commit().await?;
+            return Ok(current);
         }
-        // Make sure the row exists, without disturbing it if it does: the
-        // increment below has to apply to one row, every time.
-        sink.execute(
-            &UpsertBuilder::new(sink.dialect(), TAB_SERIES)
-                .values(vec![
-                    ("name", Value::from(key)),
-                    ("current", Value::from(0)),
-                ])
-                .conflict_on(["name"])
-                .on_conflict_do_nothing()
-                .build()?
-                .into(),
-        )
-        .await?;
+        Self::bump_row(sink, key).await
+    }
 
-        sink.execute(&Stmt::new(
-            format!("UPDATE {TAB_SERIES} SET current = current + 1 WHERE name = ?"),
-            vec![Value::from(key)],
-        ))
-        .await?;
-
-        let row = sink
-            .fetch_one(&Stmt::new(
-                format!("SELECT current FROM {TAB_SERIES} WHERE name = ?"),
-                vec![Value::from(key)],
-            ))
-            .await?;
-        let current = row.i64("current")?;
+    /// The row-level half of [`Self::bump_via`], run on the caller's sink.
+    ///
+    /// One statement does the whole read-modify-write. The earlier shape
+    /// (upsert, then `UPDATE`, then `SELECT`) was correct inside a transaction
+    /// but held three separate locks on the same row; on InnoDB concurrent
+    /// `INSERT … ON DUPLICATE KEY UPDATE` sequences deadlocked under load.
+    /// SQLite/PostgreSQL return the new counter from `RETURNING`; MySQL has no
+    /// `RETURNING`, so `LAST_INSERT_ID(expr)` carries the value on the same
+    /// connection and the next statement reads it back. Both branches must run
+    /// on one connection, which the `Db` sink's transaction guarantees.
+    async fn bump_row(sink: &mut WriteSink<'_>, key: &str) -> Result<u64> {
+        let current = match sink.dialect() {
+            Dialect::SQLite | Dialect::Postgres => {
+                let row = sink
+                    .fetch_one(&Stmt::new(
+                        format!(
+                            "INSERT INTO {TAB_SERIES} (name, current) VALUES (?, 1) \
+                             ON CONFLICT (name) DO UPDATE SET current = {TAB_SERIES}.current + 1 \
+                             RETURNING current"
+                        ),
+                        vec![Value::from(key)],
+                    ))
+                    .await?;
+                row.i64("current")?
+            }
+            Dialect::MySQL => {
+                // `LAST_INSERT_ID(1)` on the insert branch and
+                // `LAST_INSERT_ID(current + 1)` on the update branch make the
+                // following read answer the minted value in both cases.
+                sink.execute(&Stmt::new(
+                    format!(
+                        "INSERT INTO {TAB_SERIES} (name, current) VALUES (?, LAST_INSERT_ID(1)) \
+                         ON DUPLICATE KEY UPDATE current = LAST_INSERT_ID(current + 1)"
+                    ),
+                    vec![Value::from(key)],
+                ))
+                .await?;
+                let row = sink
+                    .fetch_one(&Stmt::new(
+                        "SELECT LAST_INSERT_ID() AS current".to_string(),
+                        Vec::new(),
+                    ))
+                    .await?;
+                row.i64("current")?
+            }
+        };
 
         if current < 0 {
             return Err(Error::Document(

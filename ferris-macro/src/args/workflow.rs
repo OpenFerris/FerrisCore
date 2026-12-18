@@ -61,6 +61,8 @@ pub(crate) struct WorkflowState {
     pub allow_edit: Vec<String>,
     pub allowed_actions: Vec<String>,
     pub auto_assign: Option<String>,
+    pub capabilities: Vec<String>,
+    pub color: Option<String>,
 }
 
 impl Parse for WorkflowState {
@@ -73,6 +75,8 @@ impl Parse for WorkflowState {
             allow_edit: Vec::new(),
             allowed_actions: Vec::new(),
             auto_assign: None,
+            capabilities: Vec::new(),
+            color: None,
         };
 
         let content;
@@ -106,6 +110,16 @@ impl Parse for WorkflowState {
                         .collect();
                 }
                 "auto_assign" => state.auto_assign = Some(content.parse::<LitStr>()?.value()),
+                "capabilities" => {
+                    let arr_content;
+                    syn::bracketed!(arr_content in content);
+                    state.capabilities = arr_content
+                        .parse_terminated(syn::parse::ParseBuffer::parse::<LitStr>, Token![,])?
+                        .into_iter()
+                        .map(|s| s.value())
+                        .collect();
+                }
+                "color" => state.color = Some(content.parse::<LitStr>()?.value()),
                 _ => {
                     return Err(syn::Error::new(
                         ident.span(),
@@ -133,6 +147,8 @@ pub(crate) struct WorkflowTransition {
     pub allowed_roles: Vec<String>,
     pub required_fields: Vec<String>,
     pub notify: bool,
+    pub label: Option<String>,
+    pub capability: Option<String>,
 }
 
 impl Parse for WorkflowTransition {
@@ -146,6 +162,8 @@ impl Parse for WorkflowTransition {
             allowed_roles: Vec::new(),
             required_fields: Vec::new(),
             notify: false,
+            label: None,
+            capability: None,
         };
 
         let content;
@@ -179,6 +197,8 @@ impl Parse for WorkflowTransition {
                         .map(|s| s.value())
                         .collect();
                 }
+                "label" => transition.label = Some(content.parse::<LitStr>()?.value()),
+                "capability" => transition.capability = Some(content.parse::<LitStr>()?.value()),
                 "notify" => transition.notify = content.parse::<syn::LitBool>()?.value(),
                 _ => {
                     return Err(syn::Error::new(

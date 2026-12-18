@@ -37,6 +37,7 @@ pub mod site;
 pub mod style;
 pub mod theme;
 pub mod ui;
+pub mod workflow;
 
 pub use activity::{ActivityEntry, ActivityKind};
 pub use collaboration::{Assignment, Attachment, Share};
@@ -44,10 +45,11 @@ pub use customization::{CustomFieldSpec, Customization, ExportScope, PropertySet
 pub use desk::{
     DeskEvent, DeskIcon, DeskIconPlacement, DeskLayout, DeskModule, DeskSearchHit,
     DeskSidebarEntry, EventFeed, Notification, NotificationFeed, NotificationSettings,
+    WorkspaceBlock, WorkspaceBlocks,
 };
 pub use engagement::{EngagementPage, LikeState};
 pub use identity::WebUser;
-pub use layout::{CELL_HEIGHT_PX, COLUMN, DEFAULT_GAP_PX, DEFAULT_ROWS, Placement, Sizing};
+pub use layout::{CELL_HEIGHT_PX, DEFAULT_GAP_PX, MAX_ITEMS, Placement, Sizing, Stage};
 pub use list::{
     ApiResponse, FILTER_OPERATORS, Filter, FilterOp, ListRequest, Neighbors, or_groups,
 };
@@ -68,6 +70,7 @@ pub use ui::{
     UiExtension, UiFeed, Website, WebsiteRoute, WidgetDef, WidgetInstance, WidgetParam,
     revision_of,
 };
+pub use workflow::{WorkflowSpec, WorkflowStateSpec, WorkflowTransitionSpec};
 
 /// Humanize an underscore/kebab identifier ("sales_order" -> "Sales Order").
 ///

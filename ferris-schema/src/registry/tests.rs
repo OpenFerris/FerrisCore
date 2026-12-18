@@ -93,7 +93,7 @@ fn test_registry() {
         gantt_end_field: None,
         gantt_dependency_field: None,
         gantt_progress_field: None,
-        track_changes: false,
+        track_changes: Some(false),
         track_views: false,
         allow_rename: true,
         allow_copy: true,
@@ -104,15 +104,13 @@ fn test_registry() {
         allow_import: true,
         allow_export: true,
         allow_share: true,
-        allow_submit: false,
-        allow_cancel: false,
-        allow_amend: false,
         indexes: vec![],
         search_fields: vec![],
         sort_field: None,
         sort_order: None,
         image_field: None,
         title_field: None,
+        show_title_field_in_link: true,
         subject_field: None,
         sender_field: None,
         recipient_field: None,
@@ -188,9 +186,15 @@ fn test_registry() {
 }
 
 #[test]
-fn json_indexed_fields_collects_single_field_json_indexes() {
+fn json_indexed_fields_is_empty_without_a_data_blob() {
+    // A declared field now owns a real column and is indexed by
+    // `create_doc_type_statements`; there is no JSON expression target left.
     let meta = DoctypeMeta {
         name: "SolmecRead".to_string(),
+        fields: vec![
+            crate::FieldMeta::data("device_id"),
+            crate::FieldMeta::data("status"),
+        ],
         indexes: vec![
             IndexMeta {
                 name: "idx_reads_device".to_string(),
@@ -205,12 +209,6 @@ fn json_indexed_fields_collects_single_field_json_indexes() {
                 index_type: 0,
             },
             IndexMeta {
-                name: "idx_reads_status".to_string(),
-                fields: vec!["status".to_string()],
-                unique: false,
-                index_type: 0,
-            },
-            IndexMeta {
                 name: "idx_owner".to_string(),
                 fields: vec!["owner".to_string()],
                 unique: false,
@@ -219,11 +217,10 @@ fn json_indexed_fields_collects_single_field_json_indexes() {
         ],
         ..Default::default()
     };
-    let fields = meta.json_indexed_fields();
-    // `owner` is a column, so not returned; the mixed composite `idx_reads_device_ts`
-    // is unsupported, so only single blob fields.
-    assert_eq!(fields, vec!["device_id".to_string(), "status".to_string()]);
-    // Duplicates are coalesced: the same field declared twice would appear once.
+    assert!(
+        meta.json_indexed_fields().is_empty(),
+        "no JSON index remains"
+    );
 }
 
 /// Every registered `DocType` carries the `tags` standard field, without
@@ -307,7 +304,24 @@ fn assert_reserved(result: ferris_core::Result<()>, name: &str) {
 #[test]
 fn reserved_names_are_refused_before_the_framework_registers_them() {
     let registry = SchemaRegistry::new();
-    for name in ["User", "Role", "DocPerm", "Session", "DocType", "File"] {
+    for name in [
+        "User",
+        "Role",
+        "DocPerm",
+        "Session",
+        "DocType",
+        "File",
+        "Communication",
+        "Email Queue",
+        "Notification",
+        "ToDo",
+        "Tag",
+        "Event",
+        "Dashboard Settings",
+        "App Version",
+        "Report",
+        "Print Format",
+    ] {
         assert_reserved(registry.try_register_app("crm", named(name, "crm")), name);
     }
     // Normalization closes the whitespace/case spelling of the same name.
@@ -376,18 +390,33 @@ fn app_ownership_is_exclusive_and_the_host_sets_the_module() {
 #[test]
 fn a_doctype_cannot_collide_on_the_physical_table() {
     let registry = SchemaRegistry::new();
-    registry.register(named("ToDo", "Desk"));
-    match registry.try_register_app("crm", named("To Do", "crm")) {
+    registry.register(named("Probe Item", "Desk"));
+    match registry.try_register_app("crm", named("ProbeItem", "crm")) {
         Err(ferris_core::Error::Schema(ferris_core::SchemaError::DocTypeTableCollision {
             name,
             other,
             table,
         })) => {
-            assert_eq!(name, "To Do");
-            assert_eq!(other, "ToDo");
-            assert_eq!(table, "tabToDo");
+            assert_eq!(name, "ProbeItem");
+            assert_eq!(other, "Probe Item");
+            assert_eq!(table, "tabProbeItem");
         }
         other => panic!("expected DocTypeTableCollision, got {other:?}"),
+    }
+}
+
+/// The static list is the pre-registration defense, so every DocType this
+/// crate compiles must be in it. The feature crates keep the same test against
+/// their own declarations; a name that reaches the registry without a static
+/// reservation is a window an app could take first.
+#[test]
+fn every_schema_doctype_name_is_statically_reserved() {
+    for meta in crate::doctypes::doctype_metas() {
+        assert!(
+            super::reserved::is_reserved_doctype_name(&meta.name),
+            "{} is declared but missing from RESERVED_DOCTYPE_NAMES",
+            meta.name
+        );
     }
 }
 
@@ -484,4 +513,67 @@ fn app_doctypes_are_validated_before_registration() {
     registry
         .validate_app_doctype("crm", &valid)
         .expect("a clean declaration is accepted");
+}
+
+/// A declared `Link` may narrow its picker, but only with the list-filter
+/// grammar and only over fields the target stores.
+#[test]
+fn link_filters_are_validated_with_the_target_metadata() {
+    const TARGET: &str = "LinkFilterValidateTarget";
+    crate::register_doctype(DoctypeMeta {
+        name: TARGET.to_string(),
+        module: "Test".to_string(),
+        fields: vec![
+            FieldMeta::data("status"),
+            FieldMeta::section_break("layout"),
+        ],
+        ..Default::default()
+    });
+
+    let link = |filters: &str| {
+        let mut meta = named("LinkFilterValidateSource", "crm");
+        meta.fields = vec![
+            FieldMeta::data("title"),
+            FieldMeta::link("target", TARGET).link_filters(filters),
+        ];
+        meta
+    };
+
+    let registry = SchemaRegistry::new();
+    registry
+        .validate_app_doctype("crm", &link(r#"[["status","equals","Open"]]"#))
+        .expect("a filter over a target column is accepted");
+
+    for invalid in [
+        r#"[["status","=","Open"]]"#,
+        r#"[["status","regex","Open"]]"#,
+        r#"[["missing","equals","Open"]]"#,
+        r#"[["layout","equals","x"]]"#,
+        "not json",
+    ] {
+        assert!(
+            registry
+                .validate_app_doctype("crm", &link(invalid))
+                .is_err(),
+            "{invalid} should be refused"
+        );
+    }
+
+    let mut non_link = named("LinkFilterValidateOther", "crm");
+    non_link.fields =
+        vec![FieldMeta::data("title").link_filters(r#"[["status","equals","Open"]]"#)];
+    assert!(
+        registry.validate_app_doctype("crm", &non_link).is_err(),
+        "link_filters on a non-Link field is refused"
+    );
+}
+
+#[test]
+fn doctype_meta_tracks_changes_defaults_to_true_when_absent() {
+    let meta = DoctypeMeta::new("Invoice", "Accounts");
+    assert!(meta.tracks_changes());
+
+    let mut opted_out = DoctypeMeta::new("Invoice", "Accounts");
+    opted_out.track_changes = Some(false);
+    assert!(!opted_out.tracks_changes());
 }

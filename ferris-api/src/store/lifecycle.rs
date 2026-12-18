@@ -28,11 +28,26 @@ impl DocStore {
         name: &str,
         target: ferris_document::DocStatus,
     ) -> Result<Value> {
+        Self::set_docstatus_with_version(pool, doctype, name, target, None).await
+    }
+
+    /// [`Self::set_docstatus`] with an optional optimistic-concurrency
+    /// precondition (the `modified` the caller read).
+    pub async fn set_docstatus_with_version(
+        pool: &Db,
+        doctype: &str,
+        name: &str,
+        target: ferris_document::DocStatus,
+        expected_version: Option<&str>,
+    ) -> Result<Value> {
         validate_doctype(doctype)?;
         validate_name(name)?;
         let meta = effective_meta(pool, doctype).await?;
         let naming = doctype.to_uppercase();
-        let ctx = context(doctype, &naming, meta.as_ref());
+        let mut ctx = context(doctype, &naming, meta.as_ref());
+        if let Some(expected) = expected_version {
+            ctx = ctx.with_expected_version(expected);
+        }
         let value = DocumentEngine::new(pool.clone())
             .set_docstatus(&ctx, name, target)
             .await?;
@@ -45,6 +60,32 @@ impl DocStore {
             }
             ferris_document::DocStatus::Draft => {}
         }
+        Ok(value)
+    }
+
+    /// Execute a named workflow transition against a stored document.
+    pub async fn apply_workflow_action(
+        pool: &Db,
+        doctype: &str,
+        name: &str,
+        action: &str,
+        expected_version: Option<&str>,
+    ) -> Result<Value> {
+        validate_doctype(doctype)?;
+        validate_name(name)?;
+        let meta = effective_meta(pool, doctype).await?;
+        let naming_series = meta
+            .as_ref()
+            .map(|m| m.naming_series.clone())
+            .unwrap_or_default();
+        let mut ctx = context(doctype, &naming_series, meta.as_ref());
+        if let Some(expected) = expected_version {
+            ctx = ctx.with_expected_version(expected);
+        }
+        let value = DocumentEngine::new(pool.clone())
+            .apply_workflow_action(&ctx, name, action)
+            .await?;
+        crate::notify::notify_doc_update(doctype, name, &value, &Value::Null, &Value::Null);
         Ok(value)
     }
 

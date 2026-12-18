@@ -1,5 +1,212 @@
 use super::*;
 
+/// The keyset test walks a table while it is being written.
+///
+/// Inserts sort **before** the cursor (a smaller title) so they must never
+/// reach a later page, and an already-seen row is deleted so its absence cannot
+/// shift anything. The collected set must still be exactly the 5 000 rows that
+/// existed when the walk started: no duplicate, no hole.
+#[tokio::test]
+async fn keyset_pages_do_not_skip_or_repeat_under_concurrent_writes() {
+    const ROWS: i64 = 5_000;
+    const PAGE: u32 = 200;
+
+    let engine = engine().await;
+    let db = engine.db().clone();
+    let table = engine.ensure_table("ToDo").await.unwrap();
+
+    let insert = format!(
+        "INSERT INTO {table} (name, docstatus, creation, modified, title) VALUES (?, 0, ?, ?, ?)"
+    );
+    let mut tx = db.begin().await.unwrap();
+    for index in 0..ROWS {
+        tx.execute(&Stmt::new(
+            insert.clone(),
+            vec![
+                Value::string(format!("KEY-{index:05}")),
+                Value::from(1_700_000_000i64),
+                Value::from(1_700_000_000i64 + index),
+                // Three rows share each title, so the `name` tiebreaker is what
+                // makes the order total.
+                Value::string(format!("bucket-{:05}", index / 3)),
+            ],
+        ))
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let ctx = EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true);
+    let mut seen: Vec<String> = Vec::new();
+    let mut cursor = None;
+    let mut first_deleted = false;
+    loop {
+        let params = crate::ListQuery {
+            limit: Some(PAGE),
+            order_by: Some("title asc".to_string()),
+            cursor: cursor.clone(),
+            ..Default::default()
+        };
+        let page = engine.list_page(&ctx, &params).await.unwrap();
+        for document in &page.documents {
+            seen.push(
+                document
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+        }
+        let Some(next) = page.next_cursor else {
+            break;
+        };
+        cursor = Some(crate::ListCursor::decode(&next).unwrap());
+
+        if !first_deleted {
+            first_deleted = true;
+            db.execute(&Stmt::new(
+                format!("DELETE FROM {table} WHERE name = ?"),
+                vec![Value::string("KEY-00000")],
+            ))
+            .await
+            .unwrap();
+        }
+        // These sort before every `bucket-*`: a page that still used `OFFSET`
+        // would be pushed forward by them and skip rows.
+        db.execute(&Stmt::new(
+            insert.clone(),
+            vec![
+                Value::string(format!("AAA-{}", seen.len())),
+                Value::from(1_700_000_000i64),
+                Value::from(1_700_000_000i64),
+                Value::string("aaa-first"),
+            ],
+        ))
+        .await
+        .unwrap();
+    }
+
+    let unique: std::collections::HashSet<&String> = seen.iter().collect();
+    assert_eq!(seen.len(), ROWS as usize, "a row was returned twice");
+    assert_eq!(unique.len(), ROWS as usize, "a row was missed");
+    let expected: std::collections::HashSet<String> =
+        (0..ROWS).map(|index| format!("KEY-{index:05}")).collect();
+    assert_eq!(
+        unique
+            .into_iter()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>(),
+        expected
+    );
+}
+
+/// A short page ends the walk, and a **full final page** already reports
+/// `next_cursor: None` (the probe proves there is nothing after it), so a
+/// caller never makes an extra empty request.
+#[tokio::test]
+async fn the_cursor_terminates_and_a_full_final_page_is_the_end() {
+    let engine = engine().await;
+    let ctx = EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true);
+    for index in 0..4 {
+        let title = format!("t{index}");
+        engine
+            .create(&ctx, ferris_core::value!({ "title": title }))
+            .await
+            .unwrap();
+    }
+
+    let first = engine
+        .list_page(
+            &ctx,
+            &crate::ListQuery {
+                limit: Some(2),
+                order_by: Some("name asc".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Four rows in pages of two: the first page is full and has a successor.
+    assert_eq!(first.documents.len(), 2);
+    let cursor = crate::ListCursor::decode(&first.next_cursor.expect("second page")).unwrap();
+
+    let second = engine
+        .list_page(
+            &ctx,
+            &crate::ListQuery {
+                limit: Some(2),
+                order_by: Some("name asc".to_string()),
+                cursor: Some(cursor),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // The second page is *full* and still final: the probe must answer `None`.
+    assert_eq!(second.documents.len(), 2);
+    assert!(second.next_cursor.is_none());
+
+    // A short page is also the end.
+    let short = engine
+        .list_page(
+            &ctx,
+            &crate::ListQuery {
+                limit: Some(10),
+                order_by: Some("name asc".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(short.documents.len(), 4);
+    assert!(short.next_cursor.is_none());
+}
+
+/// A cursor issued for another order is refused, not silently applied.
+#[tokio::test]
+async fn a_cursor_from_another_order_is_a_typed_error() {
+    let engine = engine().await;
+    let ctx = EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true);
+    engine
+        .create(&ctx, ferris_core::value!({ "title": "one" }))
+        .await
+        .unwrap();
+    engine
+        .create(&ctx, ferris_core::value!({ "title": "two" }))
+        .await
+        .unwrap();
+
+    let first = engine
+        .list_page(
+            &ctx,
+            &crate::ListQuery {
+                limit: Some(1),
+                order_by: Some("name asc".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let cursor = crate::ListCursor::decode(&first.next_cursor.expect("more rows")).unwrap();
+
+    let error = engine
+        .list_page(
+            &ctx,
+            &crate::ListQuery {
+                limit: Some(1),
+                order_by: Some("name desc".to_string()),
+                cursor: Some(cursor),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("stale cursor");
+    assert!(matches!(
+        error,
+        Error::Validation(ValidationError::InvalidValue { ref field, .. }) if field == "cursor"
+    ));
+}
+
 #[tokio::test]
 async fn test_list_filters_and_total() {
     let engine = engine().await;
@@ -119,6 +326,7 @@ fn a_column_filter_becomes_a_bound_where_term() {
         .filters
         .insert("owner".to_string(), Value::string("alice@local"));
     let (plan, residual) = list_sql::Plan::build(
+        Dialect::SQLite,
         &params.filters,
         &params.filter_ops,
         params.search.as_deref(),
@@ -214,7 +422,7 @@ async fn ordering_by_docstatus_follows_the_lifecycle_not_the_alphabet() {
 /// `list` had none and materialized every row before paginating in Rust.
 #[test]
 fn a_list_request_carries_a_limit_into_sql() {
-    let (plan, _) = list_sql::Plan::build(&HashMap::new(), &[], None, None, &[]);
+    let (plan, _) = list_sql::Plan::build(Dialect::SQLite, &HashMap::new(), &[], None, None, &[]);
     let stmt = plan
         .select_page("tabToDo", Dialect::SQLite, 20, 40)
         .unwrap();
@@ -237,6 +445,7 @@ fn a_blob_filter_is_reported_and_not_spliced_into_sql() {
         .filters
         .insert("status".to_string(), Value::string("open"));
     let (plan, residual) = list_sql::Plan::build(
+        Dialect::SQLite,
         &params.filters,
         &params.filter_ops,
         params.search.as_deref(),
@@ -250,7 +459,7 @@ fn a_blob_filter_is_reported_and_not_spliced_into_sql() {
         .unwrap()
         .sql()
         .to_string();
-    assert!(!sql.contains("status"), "{sql}");
+    assert!(!sql.contains("\"status\""), "{sql}");
     assert!(!sql.contains("WHERE"), "{sql}");
     assert!(
         !plan.is_complete(),
@@ -285,7 +494,14 @@ fn a_name_set_becomes_an_in_predicate_in_sql() {
 /// collapses to a constant on SQLite/MySQL, so the order stays partial.
 #[test]
 fn paging_is_stable_across_identical_requests() {
-    let (plan, _) = list_sql::Plan::build(&HashMap::new(), &[], None, Some("modified desc"), &[]);
+    let (plan, _) = list_sql::Plan::build(
+        Dialect::SQLite,
+        &HashMap::new(),
+        &[],
+        None,
+        Some("modified desc"),
+        &[],
+    );
     for dialect in [Dialect::Postgres, Dialect::MySQL, Dialect::SQLite] {
         let first = plan.select_page("tabToDo", dialect, 5, 10).unwrap();
         let second = plan.select_page("tabToDo", dialect, 5, 10).unwrap();
@@ -328,6 +544,10 @@ async fn r1_json_index_is_materialized_and_serves_the_list() {
     // for a context that carries no metadata.
     ferris_schema::register_doctype(ferris_schema::DoctypeMeta {
         name: doctype.to_string(),
+        fields: vec![
+            ferris_schema::FieldMeta::data("device_id"),
+            ferris_schema::FieldMeta::int("reading"),
+        ],
         indexes: vec![ferris_schema::IndexMeta {
             name: "idx_reads_device".to_string(),
             fields: vec!["device_id".to_string()],
@@ -345,7 +565,8 @@ async fn r1_json_index_is_materialized_and_serves_the_list() {
     // A second engine over the same database re-runs the whole DDL against
     // an existing table, columns and index. The ensures tolerate the
     // duplicate errors, so this is a no-op and the index exists exactly
-    // once — the boot-after-migrate case.
+    // once — the boot-after-migrate case. `device_id` is a declared field, so
+    // the index is over its real column.
     DocumentEngine::new(db.clone())
         .ensure_table(doctype)
         .await
@@ -357,7 +578,11 @@ async fn r1_json_index_is_materialized_and_serves_the_list() {
         ))
         .await
         .unwrap();
-    assert_eq!(indexes.count("n"), 1, "the JSON index was created once");
+    assert_eq!(
+        indexes.count("n"),
+        1,
+        "the declared index was created once on the column"
+    );
 
     let ctx = EngineContext::new(doctype, "SOLR-.#####").allow_anonymous(true);
     for device in ["DEV-0001", "DEV-0001", "DEV-0002"] {
@@ -385,16 +610,26 @@ async fn r1_json_index_is_materialized_and_serves_the_list() {
     // justify it. A residual would leave the plan incomplete and SQL would
     // not be trusted for the page at all, so `is_complete` has to hold for
     // this check to mean anything.
-    let json_fields = ferris_schema::get_doctype(doctype)
+    let columns: Vec<ferris_schema::FieldMeta> = ferris_schema::get_doctype(doctype)
+        .as_deref()
         .unwrap()
-        .json_indexed_fields();
-    assert_eq!(json_fields, vec!["device_id".to_string()]);
+        .fields
+        .iter()
+        .filter(|field| {
+            ferris_schema::doctype_columns::field_column(field, db.dialect())
+                .ok()
+                .flatten()
+                .is_some()
+        })
+        .cloned()
+        .collect();
     let plan = crate::list_sql::Plan::build(
+        Dialect::SQLite,
         &params.filters,
         &params.filter_ops,
         params.search.as_deref(),
         params.order_by.as_deref(),
-        &json_fields,
+        &columns,
     )
     .0;
     assert!(
@@ -487,4 +722,96 @@ async fn list_hides_documents_the_caller_cannot_read() {
     };
     let (docs, total) = engine.list(&alice_ctx, &page).await.unwrap();
     assert_eq!((docs.len(), total), (1, 2));
+}
+
+/// The Rust fallback is bounded: a residual filter (here an undeclared field)
+/// cannot page in SQL, so the engine fetches at most `MAX_LIST_SCAN + 1` rows
+/// and refuses the request instead of materialising the whole table.
+#[tokio::test]
+async fn a_residual_filter_over_the_scan_cap_is_a_typed_error() {
+    let engine = engine().await;
+    let ctx = EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true);
+    for index in 0..11 {
+        let title = format!("row-{index}");
+        engine
+            .create(&ctx, ferris_core::value!({ "title": title }))
+            .await
+            .unwrap();
+    }
+
+    // `undeclared` has no column, so the plan is incomplete and the fallback
+    // runs. The test build caps it at 10 rows; 11 is one past the ceiling.
+    let mut params = crate::ListQuery::default();
+    params
+        .filters
+        .insert("undeclared".to_string(), Value::string("x"));
+    let error = engine
+        .list(&ctx, &params)
+        .await
+        .expect_err("the scan must be bounded");
+    match error {
+        Error::Validation(ValidationError::Invalid(message)) => {
+            assert!(message.contains("list scan for ToDo exceeded"), "{message}");
+            assert!(message.contains("narrow the filters"), "{message}");
+        }
+        other => panic!("expected a validation error, got {other:?}"),
+    }
+}
+
+/// `ReadScope::Owner` plus a share used to force the full Rust scan. It now
+/// pushes `owner = ? OR name IN (...)` into SQL, so the caller still sees the
+/// row they own and the row shared with them, with a truthful `total`.
+#[tokio::test]
+async fn owner_scope_with_a_share_is_pushed_into_sql() {
+    use crate::sharing::{ShareManager, SharePermission};
+
+    let engine = engine().await;
+    let db = engine.db().clone();
+    let admin = sysadmin();
+    let alice = plain_user();
+    let admin_ctx = EngineContext::new("ListShared", "L-.#####").with_user(&admin);
+    let alice_ctx = EngineContext::new("ListShared", "L-.#####").with_user(&alice);
+
+    // One row alice owns, one row owned by the admin and shared with alice.
+    for (owner, title) in [("alice@local", "mine"), ("admin@local", "shared")] {
+        engine
+            .create_owned_by(&admin_ctx, owner, ferris_core::value!({ "title": title }))
+            .await
+            .unwrap();
+    }
+    let (all, _) = engine
+        .list(&admin_ctx, &crate::ListQuery::default())
+        .await
+        .unwrap();
+    let shared_name = all
+        .iter()
+        .find(|doc| doc.get("title").and_then(Value::as_str) == Some("shared"))
+        .and_then(|doc| doc.get("name").and_then(Value::as_str))
+        .expect("the shared row is named")
+        .to_string();
+
+    let shares = ShareManager::with_db(db);
+    shares.init().await.unwrap();
+    shares
+        .share(
+            "ListShared",
+            &shared_name,
+            "alice@local",
+            vec![SharePermission::Read],
+            "admin@local",
+        )
+        .await
+        .unwrap();
+
+    let (docs, total) = engine
+        .list(&alice_ctx, &crate::ListQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(total, 2, "owner row plus shared row");
+    assert_eq!(docs.len(), 2);
+    let titles: std::collections::HashSet<&str> = docs
+        .iter()
+        .filter_map(|doc| doc.get("title").and_then(Value::as_str))
+        .collect();
+    assert_eq!(titles, std::collections::HashSet::from(["mine", "shared"]));
 }

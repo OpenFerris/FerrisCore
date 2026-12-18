@@ -32,13 +32,11 @@ fn app_package(root: &Path, name: &str) -> PathBuf {
     std::fs::write(package.join("world/customizations/ToDo.json"), "{}").unwrap();
     std::fs::write(package.join("world/data/starter.txt"), "starter").unwrap();
     std::fs::write(package.join("world/secrets/token"), "must-not-copy").unwrap();
-    std::fs::write(
-        package.join("plugin.toml"),
-        format!(
-            "name = \"{name}\"\nversion = \"0.1.0\"\n\n[config]\ncurrency = \"EUR\"\nlocale = \"es\"\n"
-        ),
-    )
-    .unwrap();
+    let manifest = format!(
+        "name = \"{name}\"\nversion = \"0.1.0\"\n\n[config]\ncurrency = \"EUR\"\nlocale = \"es\"\n"
+    );
+    std::fs::write(package.join("plugin.toml"), &manifest).unwrap();
+    std::fs::write(package.join("world/plugin.toml"), manifest).unwrap();
     std::fs::write(package.join(format!("{name}.wasm")), b"\0asm").unwrap();
     package
 }
@@ -398,4 +396,230 @@ fn site_config_round_trips_the_flat_frappe_keys() {
         .expect("mariadb maps to mysql");
     assert_eq!(mariadb.database.r#type, DatabaseType::MySQL);
     assert!(SiteConfig::from_json("{\"db_type\": \"oracle\"}", "erp").is_err());
+}
+
+/// A site copies the component and pins the version it installed: replacing
+/// the catalogue must not change what the site serves until `force`.
+#[test]
+fn the_instance_is_a_copy_pinned_to_the_installed_version() {
+    let (manager, root) = temp_manager("copy");
+    manager.create(site("acme")).unwrap();
+    let package = app_package(&root, "facturacion");
+    std::fs::write(package.join("facturacion.wasm"), b"version-one").unwrap();
+    manager.install_global_app(&package).unwrap();
+    manager.install_app("acme", "facturacion", false).unwrap();
+
+    let instance = manager
+        .sites_root()
+        .join("acme/plugins/facturacion/facturacion.wasm");
+    assert!(instance.is_file(), "the instance must carry the component");
+    assert!(
+        !std::fs::symlink_metadata(&instance)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the component must be a copy, not a symlink"
+    );
+    assert_eq!(std::fs::read(&instance).unwrap(), b"version-one");
+    assert_eq!(
+        manager
+            .installed_app_version("acme", "facturacion")
+            .unwrap(),
+        Some("0.1.0".to_string())
+    );
+
+    // Moving the catalogue forward does not touch the pinned copy.
+    std::fs::write(
+        manager.apps_root().join("facturacion/facturacion.wasm"),
+        b"version-two",
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(&instance).unwrap(),
+        b"version-one",
+        "the site keeps serving its pinned component"
+    );
+
+    // An explicit upgrade copies the new component.
+    manager.install_app("acme", "facturacion", true).unwrap();
+    assert_eq!(std::fs::read(&instance).unwrap(), b"version-two");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_old_site_config_loads_with_the_new_defaults() {
+    let json = r#"{"name":"acme","db_type":"sqlite","db_name":"acme"}"#;
+    let config = SiteConfig::from_json(json, "acme").unwrap();
+    assert_eq!(config.default_locale, "en");
+    assert!(config.supported_locales.contains(&"es".to_string()));
+    assert!(config.app_versions.is_empty());
+}
+
+/// A site installed before the copy model has a symlink to the catalogue.
+/// Booting or migrating it must turn that link into the pinned copy.
+#[cfg(unix)]
+#[test]
+fn a_legacy_symlink_is_materialized_into_a_copy() {
+    let (manager, root) = temp_manager("materialize");
+    manager.create(site("acme")).unwrap();
+    let package = app_package(&root, "facturacion");
+    manager.install_global_app(&package).unwrap();
+    manager.install_app("acme", "facturacion", false).unwrap();
+
+    let instance = manager
+        .sites_root()
+        .join("acme/plugins/facturacion/facturacion.wasm");
+    std::fs::remove_file(&instance).unwrap();
+    std::os::unix::fs::symlink(
+        manager.apps_root().join("facturacion/facturacion.wasm"),
+        &instance,
+    )
+    .unwrap();
+
+    // A pre-record install has no version yet.
+    let mut config = manager.get("acme").unwrap();
+    config.app_versions.clear();
+    manager.update(&config).unwrap();
+
+    assert_eq!(manager.materialize_instance_components("acme").unwrap(), 1);
+    assert!(
+        !std::fs::symlink_metadata(&instance)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the link must become a real copy"
+    );
+    assert_eq!(
+        manager
+            .installed_app_version("acme", "facturacion")
+            .unwrap(),
+        Some("0.1.0".to_string())
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `common_site_config.json` is a real default layer, not a write-only file.
+#[test]
+fn common_site_config_is_merged_under_the_site_config() {
+    let common = r#"{
+        "redis_url": "redis://common:6379",
+        "default_site": "erp",
+        "mail_footer": "Sent by Acme",
+        "nested": { "a": 1 }
+    }"#;
+    let site = r#"{
+        "name": "acme",
+        "redis_url": "redis://site:6380",
+        "mail_footer": "Site footer"
+    }"#;
+
+    let config = SiteConfig::from_json_with_common(site, Some(common), "acme").unwrap();
+    assert_eq!(config.redis_url, "redis://site:6380", "site wins");
+    assert_eq!(
+        config.conf("mail_footer").and_then(|v| v.as_str()),
+        Some("Site footer"),
+        "site wins over common"
+    );
+    assert_eq!(
+        config.conf("nested").and_then(|v| v.get("a")),
+        Some(&json!(1)),
+        "common keys survive when the site does not override them"
+    );
+
+    // A site that omits a known key inherits the common value, which in turn
+    // wins over the built-in default.
+    let inherited = SiteConfig::from_json_with_common(
+        r#"{"name": "erp"}"#,
+        Some(r#"{"redis_url": "redis://common:6379"}"#),
+        "erp",
+    )
+    .unwrap();
+    assert_eq!(inherited.redis_url, "redis://common:6379");
+}
+
+/// Unknown keys are preserved, and a round trip does not copy the common
+/// defaults into the site's own file.
+#[test]
+fn arbitrary_site_keys_survive_a_round_trip_without_copying_common() {
+    let (manager, root) = temp_manager("conf");
+    let dir = manager.site_dir("acme").unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("site_config.json"),
+        r#"{
+            "name": "acme",
+            "timezone": "Europe/Madrid",
+            "extra_config": { "feature_flag": true }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        manager.common_config_path(),
+        r#"{ "deployment_key": "shared", "timezone": "UTC" }"#,
+    )
+    .unwrap();
+
+    let config = manager.get("acme").unwrap();
+    assert_eq!(
+        config.conf("timezone").and_then(|v| v.as_str()),
+        Some("Europe/Madrid")
+    );
+    assert_eq!(
+        config.conf("deployment_key").and_then(|v| v.as_str()),
+        Some("shared")
+    );
+    assert_eq!(
+        config
+            .conf("feature_flag")
+            .and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
+
+    let rendered: serde_json::Value = serde_json::from_str(&config.to_json().unwrap()).unwrap();
+    assert_eq!(rendered["timezone"], json!("Europe/Madrid"));
+    assert_eq!(rendered["extra_config"]["feature_flag"], json!(true));
+    assert!(
+        rendered.get("deployment_key").is_none(),
+        "common defaults are not copied into site_config.json"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `ferris site use` writes `currentsite.txt`; `default_site` uses it before
+/// the common default and honours `serve_default_site = false`.
+#[test]
+fn the_current_site_is_the_default_and_a_missing_one_falls_back_to_common() {
+    let (manager, root) = temp_manager("default-site");
+    manager.create(site("acme")).unwrap();
+    manager.create(site("erp")).unwrap();
+
+    assert_eq!(manager.default_site().unwrap(), None);
+
+    manager.set_current_site("acme").unwrap();
+    assert_eq!(manager.current_site().unwrap().as_deref(), Some("acme"));
+    assert_eq!(manager.default_site().unwrap().as_deref(), Some("acme"));
+
+    // Without the marker, `default_site` in the common file is the fallback.
+    std::fs::remove_file(manager.sites_root().join(super::CURRENT_SITE_FILE)).unwrap();
+    std::fs::write(
+        manager.common_config_path(),
+        r#"{ "default_site": "erp", "serve_default_site": true }"#,
+    )
+    .unwrap();
+    assert_eq!(manager.default_site().unwrap().as_deref(), Some("erp"));
+
+    // The switch can disable the fallback without deleting the name.
+    std::fs::write(
+        manager.common_config_path(),
+        r#"{ "default_site": "erp", "serve_default_site": false }"#,
+    )
+    .unwrap();
+    assert_eq!(manager.default_site().unwrap(), None);
+
+    // A disabled site cannot be selected.
+    manager.set_enabled("acme", false).unwrap();
+    assert!(manager.set_current_site("acme").is_err());
+
+    let _ = std::fs::remove_dir_all(&root);
 }

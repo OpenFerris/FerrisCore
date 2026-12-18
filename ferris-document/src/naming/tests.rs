@@ -18,6 +18,18 @@ fn test_format_series_with_date() {
     assert!(name.ends_with("00007"), "{name}");
 }
 
+/// The year plus a four-digit counter is the shape an app can use for a
+/// human-facing order number: `PT-2026-0001`. The dots are separators; the
+/// hyphens are literal.
+#[test]
+fn test_format_series_with_full_year_and_four_digits() {
+    let year = Utc::now().format("%Y").to_string();
+    assert_eq!(
+        format_series("PT-.YYYY-.####", 1),
+        format!("PT-{year}-0001")
+    );
+}
+
 /// A dot-separated Expression concatenates its parts without an extra
 /// separator (Frappe's `parse_naming_series` appends each part directly);
 /// the literal hyphens in the pattern are what produce the final dashes.
@@ -82,15 +94,14 @@ async fn amend_names_take_the_next_counter() {
         .unwrap();
     for name in ["T-1", "T-1-1", "T-1-2", "T-1-4", "T-10-other"] {
         db.execute(&Stmt::new(
-            "INSERT INTO tabTicket (name, owner, docstatus, creation, modified, data) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tabTicket (name, owner, docstatus, creation, modified) \
+                 VALUES (?, ?, ?, ?, ?)",
             vec![
                 Value::from(name),
                 Value::from("admin@local"),
                 Value::from(0_i64),
                 Value::from(0_i64),
                 Value::from(0_i64),
-                Value::from("{}"),
             ],
         ))
         .await
@@ -170,4 +181,71 @@ async fn concurrent_callers_get_distinct_names() {
     names.sort();
     names.dedup();
     assert_eq!(names.len(), 8, "names collided: {names:?}");
+}
+
+/// A standalone `create` mints its series name through a pool sink. That mint
+/// used to run upsert/update/select as three autocommit statements, so two
+/// callers could read the same counter and produce the same name — a bug that
+/// only appears once the SQLite pool uses more than one connection. This is the
+/// regression: a file-backed pool of four connections, 32 concurrent creates,
+/// every one succeeds with a unique name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_creates_mint_unique_series_names() {
+    let path = std::env::temp_dir().join(format!(
+        "ferris-naming-race-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let db = ferris_db::open_unmanaged(&ferris_core::config::DatabaseConfig {
+        r#type: ferris_core::config::DatabaseType::SQLite,
+        name: path.to_string_lossy().into_owned(),
+        max_connections: 4,
+        min_connections: 0,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    NamingSeriesStore::ensure_table(&db).await.unwrap();
+    let engine = crate::engine::DocumentEngine::new(db);
+
+    let tasks: Vec<_> = (0..32)
+        .map(|_| {
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                let ctx = crate::engine::EngineContext::new("NamingRaceDoc", "RACE-.#####")
+                    .allow_anonymous(true);
+                engine
+                    .create(&ctx, ferris_core::value!({ "title": "race" }))
+                    .await
+            })
+        })
+        .collect();
+
+    let mut names = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let created = task
+            .await
+            .expect("the create task must not panic")
+            .expect("every concurrent create must succeed");
+        names.push(
+            created
+                .get("name")
+                .and_then(Value::as_str)
+                .expect("a created document has a name")
+                .to_string(),
+        );
+    }
+    names.sort();
+    let total = names.len();
+    names.dedup();
+    assert_eq!(
+        names.len(),
+        total,
+        "concurrent creates collided on a series name: {names:?}"
+    );
+    let _ = std::fs::remove_file(&path);
 }

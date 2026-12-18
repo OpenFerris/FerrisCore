@@ -3,7 +3,7 @@
 //! Everything here is a pure function of the metadata the server already sent,
 //! so the Desk never hardcodes a doctype name, field list or label.
 
-use crate::meta_types::{DynField, DynMeta};
+use crate::meta_types::{DynField, DynMeta, NamingType};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -97,7 +97,15 @@ pub fn list_columns(meta: &DynMeta) -> Vec<Column> {
         push_extra(fieldname, fieldname, "Data");
     }
 
-    if !seen.contains("name") {
+    // A `Field`-named doctype already shows its identifier through the field
+    // that mints it. Adding the implicit `name` column would paint the same
+    // value twice, so only fall back to `name` when that field is not visible.
+    let naming_field_is_the_id = meta.naming() == NamingType::Field
+        && meta
+            .naming_field
+            .as_deref()
+            .is_some_and(|field| seen.contains(field));
+    if !seen.contains("name") && !naming_field_is_the_id {
         cols.insert(
             0,
             Column {
@@ -144,9 +152,11 @@ pub fn standard_filter_fields(meta: &DynMeta) -> Vec<Column> {
 /// a filter has to reach any value the document stores. Layout-only breaks carry
 /// no value, so they are the only declared fields left out.
 ///
-/// The engine-stamped fields (`name`, `owner`, `docstatus`, `creation`,
-/// `modified`) are real columns on every document even when the doctype does not
-/// declare them, so they are appended when absent.
+/// The engine-stamped fields (`name`, `owner`, `creation`, `modified`) are real
+/// columns on every document even when the doctype does not declare them, so
+/// they are appended when absent. `docstatus` is appended only for a
+/// submittable doctype: the other lifecycle states do not exist for a plain
+/// document.
 pub fn filter_fields(meta: &DynMeta) -> Vec<Column> {
     let mut cols: Vec<Column> = meta
         .fields
@@ -194,6 +204,10 @@ pub fn filter_fields(meta: &DynMeta) -> Vec<Column> {
         ("modified", "Modified", "Datetime", None),
     ];
     for (fieldname, label, fieldtype, options) in SYSTEM_FIELDS {
+        // `docstatus` only carries a lifecycle on a submittable doctype.
+        if *fieldname == "docstatus" && !meta.is_submittable {
+            continue;
+        }
         if seen.insert((*fieldname).to_string()) {
             cols.push(Column {
                 fieldname: (*fieldname).to_string(),

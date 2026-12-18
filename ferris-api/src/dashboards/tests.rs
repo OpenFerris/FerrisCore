@@ -234,10 +234,10 @@ fn widget_rows_without_a_reference_are_dropped_and_geometry_is_clamped() {
         "reference-less rows are dropped"
     );
 
-    // `span` clamps into 1..=12, `col` into 0..=11, `rows` up to u8::MAX; a
-    // negative span is not a `u8` and stays absent for the layout rule to fill.
-    assert_eq!(dashboard.widgets[0].span, Some(12));
-    assert_eq!(dashboard.widgets[0].col, Some(11));
+    // Dimensions are stage cells; the reader clamps only to the `u8` range so
+    // the stage-aware layout rule remains the one place that bounds the stage.
+    assert_eq!(dashboard.widgets[0].span, Some(99));
+    assert_eq!(dashboard.widgets[0].col, Some(40));
     assert_eq!(dashboard.widgets[0].rows, Some(1));
     assert_eq!(dashboard.widgets[1].span, None);
 }

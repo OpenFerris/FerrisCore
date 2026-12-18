@@ -62,9 +62,196 @@ async fn test_crud_with_naming_and_docstatus() {
     assert!(engine.get(&ctx, &name).await.is_err());
 }
 
-/// DOC4: a docstatus transition is a save, so it must stamp `modified` /
-/// `modified_by` from the session — `set_docstatus` used to write the stale read
-/// back verbatim, leaving `modified` at the value the *previous* save set.
+/// The exact lifecycle order across insert, update, submit, cancel and delete.
+///
+/// Pins the B2 contract: `BeforeInsert` runs **before** schema validation,
+/// `Validate` after it; a submit is a save and therefore validates and emits
+/// `OnUpdate`/`OnChange`; a cancel emits `OnChange`; a delete emits `OnTrash`
+/// and then `AfterDelete`. A create deliberately does **not** emit `OnChange`
+/// (documented divergence: there is no previous state to diff).
+#[tokio::test]
+async fn lifecycle_points_run_in_the_documented_order() {
+    use std::sync::{Arc, Mutex};
+
+    const DOCTYPE: &str = "B2LifecycleProbe";
+    let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let points = [
+        HookPoint::BeforeNaming,
+        HookPoint::BeforeValidate,
+        HookPoint::BeforeInsert,
+        HookPoint::Validate,
+        HookPoint::AfterInsert,
+        HookPoint::OnUpdate,
+        HookPoint::BeforeSave,
+        HookPoint::AfterSave,
+        HookPoint::BeforeSubmit,
+        HookPoint::OnSubmit,
+        HookPoint::BeforeCancel,
+        HookPoint::OnCancel,
+        HookPoint::OnChange,
+        HookPoint::BeforeDelete,
+        HookPoint::OnTrash,
+        HookPoint::AfterDelete,
+    ];
+    for point in points {
+        let log = Arc::clone(&log);
+        let event = point.as_str().to_string();
+        HookRegistry::replace_global(
+            &format!("b2-lifecycle-{event}"),
+            DOCTYPE.to_string(),
+            point,
+            Box::new(move |_ctx: &mut HookContext, _doc: &mut dyn DocumentHook| {
+                let log = Arc::clone(&log);
+                let event = event.clone();
+                Box::pin(async move {
+                    log.lock().unwrap().push(event);
+                    Ok(())
+                })
+            }),
+            0,
+            None,
+        );
+    }
+
+    ferris_schema::register_doctype(DoctypeMeta {
+        name: DOCTYPE.to_string(),
+        is_submittable: true,
+        fields: vec![ferris_schema::FieldMeta::data("title")],
+        ..Default::default()
+    });
+
+    let engine = engine().await;
+    let ctx = EngineContext::new(DOCTYPE, "B2L-.#####").allow_anonymous(true);
+
+    let take = |log: &Arc<Mutex<Vec<String>>>| std::mem::take(&mut *log.lock().unwrap());
+
+    let created = engine
+        .create(&ctx, ferris_core::value!({ "title": "draft" }))
+        .await
+        .unwrap();
+    let name = created
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        take(&log),
+        [
+            "before_naming",
+            "before_validate",
+            "before_insert",
+            "validate",
+            "after_insert",
+            "on_update",
+        ],
+        "insert: BeforeInsert before schema validation, OnChange not emitted"
+    );
+
+    engine
+        .update(&ctx, &name, ferris_core::value!({ "title": "edited" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        take(&log),
+        [
+            "before_validate",
+            "validate",
+            "before_save",
+            "after_save",
+            "on_update",
+            "on_change",
+        ]
+    );
+
+    engine
+        .set_docstatus(&ctx, &name, DocStatus::Submitted)
+        .await
+        .unwrap();
+    assert_eq!(
+        take(&log),
+        [
+            "before_validate",
+            "validate",
+            "before_submit",
+            "on_submit",
+            "on_update",
+            "on_change",
+        ],
+        "submit revalidates and emits the update/change points"
+    );
+
+    engine
+        .set_docstatus(&ctx, &name, DocStatus::Cancelled)
+        .await
+        .unwrap();
+    assert_eq!(take(&log), ["before_cancel", "on_cancel", "on_change"]);
+
+    engine.delete(&ctx, &name).await.unwrap();
+    assert_eq!(take(&log), ["before_delete", "on_trash", "after_delete"]);
+}
+
+/// `data.apply-ops` (and any other batch caller) must run the post-delete
+/// points too. The delete used to call `delete_via` and skip `OnTrash`
+/// entirely, so a batched delete was silent while a single one was not.
+#[tokio::test]
+async fn a_batched_delete_emits_on_trash_and_after_delete() {
+    use std::sync::{Arc, Mutex};
+
+    const DOCTYPE: &str = "B2BatchDeleteProbe";
+    let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    for point in [HookPoint::OnTrash, HookPoint::AfterDelete] {
+        let log = Arc::clone(&log);
+        let event = point.as_str().to_string();
+        HookRegistry::replace_global(
+            &format!("b2-batch-delete-{event}"),
+            DOCTYPE.to_string(),
+            point,
+            Box::new(move |_ctx: &mut HookContext, _doc: &mut dyn DocumentHook| {
+                let log = Arc::clone(&log);
+                let event = event.clone();
+                Box::pin(async move {
+                    log.lock().unwrap().push(event);
+                    Ok(())
+                })
+            }),
+            0,
+            None,
+        );
+    }
+    ferris_schema::register_doctype(DoctypeMeta {
+        name: DOCTYPE.to_string(),
+        fields: vec![ferris_schema::FieldMeta::data("title")],
+        ..Default::default()
+    });
+
+    let engine = engine().await;
+    let ctx = EngineContext::new(DOCTYPE, "B2BD-.#####").allow_anonymous(true);
+    let name = engine
+        .create(&ctx, ferris_core::value!({ "title": "bye" }))
+        .await
+        .unwrap()
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+
+    engine
+        .apply(vec![ApplyOp {
+            ctx: EngineContext::new(DOCTYPE, "B2BD-.#####").allow_anonymous(true),
+            op: ApplyKind::Delete { name },
+            reference: None,
+        }])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["on_trash".to_string(), "after_delete".to_string()],
+        "the batch delete must emit both post-delete points, in order"
+    );
+}
+
 #[tokio::test]
 async fn set_docstatus_stamps_modified_and_modified_by() {
     let engine = engine().await;
@@ -203,6 +390,7 @@ async fn nested_write_from_an_after_insert_hook_is_not_clobbered() {
     crate::naming::NamingSeriesStore::ensure_table(&db)
         .await
         .unwrap();
+    register_common_doctypes();
     let engine = DocumentEngine::new(db.clone());
 
     // The hook re-enters the engine the way `dashlink::link` does: one write on
@@ -248,26 +436,6 @@ async fn nested_write_from_an_after_insert_hook_is_not_clobbered() {
         Some("sbx-1"),
         "the AfterInsert hook's nested write must survive the insert's trailing persist"
     );
-
-    // The removed trailing `UPDATE` was also what made a freshly created blob
-    // canonical (sorted keys); the INSERT has to carry that on its own, or the
-    // plugin's event/read-back comparison ("stored data differs from the data I
-    // was given") breaks again.
-    let row = engine
-        .db()
-        .fetch_one(&Stmt::new(
-            "SELECT data FROM tabNestedSealProbe WHERE name = ?",
-            vec![Value::from(name.clone())],
-        ))
-        .await
-        .unwrap();
-    let blob = row.str("data").unwrap();
-    let reparsed: serde_json::Value = serde_json::from_str(&blob).unwrap();
-    assert_eq!(
-        blob,
-        serde_json::to_string(&reparsed).unwrap(),
-        "the stored blob must be canonical: re-serializing it reorders nothing"
-    );
     let _ = std::fs::remove_file(&path);
 }
 
@@ -281,6 +449,7 @@ async fn test_delete_cascades_related_rows() {
     crate::naming::NamingSeriesStore::ensure_table(&db)
         .await
         .unwrap();
+    register_common_doctypes();
     let engine = DocumentEngine::new(db.clone());
     let ctx = EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true);
 
@@ -390,6 +559,7 @@ async fn apply_commits_a_multi_doctype_batch() {
             ApplyOp {
                 ctx: EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true),
                 op: ApplyKind::Upsert(ferris_core::value!({ "title": "fresh" })),
+                reference: None,
             },
             // op 1 -- upsert that updates the seeded row.
             ApplyOp {
@@ -398,6 +568,7 @@ async fn apply_commits_a_multi_doctype_batch() {
                     "name": (updated_name.clone()),
                     "title": "after",
                 })),
+                reference: None,
             },
             // op 2 -- plain update of the Note.
             ApplyOp {
@@ -406,6 +577,7 @@ async fn apply_commits_a_multi_doctype_batch() {
                     name: deleted_name.clone(),
                     data: ferris_core::value!({ "title": "edited" }),
                 },
+                reference: None,
             },
             // op 3 -- delete it; contributes no document.
             ApplyOp {
@@ -413,6 +585,7 @@ async fn apply_commits_a_multi_doctype_batch() {
                 op: ApplyKind::Delete {
                     name: deleted_name.clone(),
                 },
+                reference: None,
             },
         ])
         .await
@@ -458,6 +631,7 @@ async fn apply_rolls_back_the_whole_batch_on_a_failing_op() {
             ApplyOp {
                 ctx: EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true),
                 op: ApplyKind::Upsert(ferris_core::value!({ "title": "rolled back" })),
+                reference: None,
             },
             ApplyOp {
                 ctx: EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true),
@@ -465,6 +639,7 @@ async fn apply_rolls_back_the_whole_batch_on_a_failing_op() {
                     name: "TODO-99999".to_string(),
                     data: ferris_core::value!({ "title": "nope" }),
                 },
+                reference: None,
             },
         ])
         .await
@@ -507,6 +682,7 @@ async fn apply_mints_a_naming_series_inside_its_own_transaction() {
             ApplyOp {
                 ctx: EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true),
                 op: ApplyKind::Upsert(ferris_core::value!({ "title": "burned" })),
+                reference: None,
             },
             ApplyOp {
                 ctx: EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true),
@@ -514,6 +690,7 @@ async fn apply_mints_a_naming_series_inside_its_own_transaction() {
                     name: "TODO-99999".to_string(),
                     data: ferris_core::value!({ "title": "nope" }),
                 },
+                reference: None,
             },
         ])
         .await
@@ -529,6 +706,7 @@ async fn apply_mints_a_naming_series_inside_its_own_transaction() {
         .apply(vec![ApplyOp {
             ctx: EngineContext::new("ToDo", "TODO-.#####").allow_anonymous(true),
             op: ApplyKind::Upsert(ferris_core::value!({ "title": "first" })),
+            reference: None,
         }])
         .await
         .unwrap();

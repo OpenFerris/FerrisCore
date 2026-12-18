@@ -2,11 +2,26 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::contract::workflow::WorkflowSpec;
+
 use super::field::{DynField, DynIndex};
 use super::naming::NamingType;
 use super::permissions::{DynCustomPermission, DynPermissionRule};
 use super::relations::{DynDocAction, DynDocLink};
 use super::view::{CollectionView, DashboardView, DocView};
+
+/// A payload emitted before `show_title_field_in_link` existed keeps the
+/// historical behaviour: a `Link` shows the destination's `title_field`.
+const fn default_show_title_field_in_link() -> bool {
+    true
+}
+
+/// A payload emitted before the write affordances existed keeps the historical
+/// behaviour: the form offers Save and the engine refuses the write. The Desk
+/// endpoint narrows both flags with the caller's `DocPerm`.
+const fn default_write_affordance() -> bool {
+    true
+}
 
 /// Metadata of one DocType, as served by `GET /api/doctype/meta/{doctype}`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -14,7 +29,16 @@ pub struct DynMeta {
     pub name: String,
     #[serde(default)]
     pub module: String,
+    /// The DocType's human label, already resolved for the request's locale by
+    /// the host. `None` only in payloads written before the field existed.
+    #[serde(default)]
+    pub label: Option<String>,
     pub title_field: Option<String>,
+    /// Frappe's `show_title_field_in_link`: whether a `Link` to this doctype
+    /// shows `title_field` (true) or the document's `name` (false). Read it
+    /// through [`DynMeta::link_label_field`], not by hand.
+    #[serde(default = "default_show_title_field_in_link")]
+    pub show_title_field_in_link: bool,
     pub search_fields: Vec<String>,
     pub date_field: Option<String>,
     /// The doctype's declared naming series (`TASK-.#####`), empty when it
@@ -40,7 +64,11 @@ pub struct DynMeta {
     pub description: Option<String>,
     pub fields: Vec<DynField>,
     pub is_submittable: bool,
+    /// Lifecycle affordances, all derived from `is_submittable`: the engine
+    /// still authorizes the actual permission.
+    #[serde(default)]
     pub allow_submit: bool,
+    #[serde(default)]
     pub allow_cancel: bool,
     pub read_only: bool,
     pub is_virtual: bool,
@@ -96,6 +124,10 @@ pub struct DynMeta {
     #[serde(default)]
     pub gantt_progress_field: Option<String>,
     /// UI affordance flags (authorization still flows through the engine).
+    #[serde(default = "default_write_affordance")]
+    pub allow_write: bool,
+    #[serde(default = "default_write_affordance")]
+    pub allow_create: bool,
     #[serde(default)]
     pub allow_amend: bool,
     #[serde(default)]
@@ -120,6 +152,10 @@ pub struct DynMeta {
     /// refused.
     #[serde(default)]
     pub workflow: Option<String>,
+    /// The effective workflow definition for the Desk. The binding `workflow`
+    /// name above remains the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_spec: Option<WorkflowSpec>,
     /// Field roles the framework resolves generically (image, subject, sender,
     /// recipient, content, colour, icon) instead of hardcoding a field name in
     /// a view.
@@ -221,6 +257,19 @@ impl DynMeta {
         NamingType::resolve(self.naming_type, &self.naming_series)
     }
 
+    /// The field a `Link` to this doctype must display.
+    ///
+    /// One fallback for every consumer: `title_field` while
+    /// `show_title_field_in_link` is on, `name` otherwise (or when no title is
+    /// declared). The Link picker uses this instead of assuming `title_field`.
+    #[must_use]
+    pub fn link_label_field(&self) -> &str {
+        self.title_field
+            .as_deref()
+            .filter(|field| self.show_title_field_in_link && !field.is_empty())
+            .unwrap_or("name")
+    }
+
     /// Whether a caller holding `roles` should be **offered** a "create"
     /// affordance for this doctype.
     ///
@@ -260,6 +309,18 @@ impl DynMeta {
     /// browser.
     pub fn from_serde_meta(m: &crate::registry::DoctypeMeta) -> Result<Self, String> {
         let value = serde_json::to_value(m).map_err(|e| e.to_string())?;
-        serde_json::from_value(value).map_err(|e| e.to_string())
+        let mut payload: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        // Submit/cancel/amend are lifecycle affordances derived from the one
+        // lifecycle declaration; the engine still authorizes the actual
+        // permission.
+        payload.allow_submit = payload.is_submittable;
+        payload.allow_cancel = payload.is_submittable;
+        payload.allow_amend = payload.is_submittable;
+        // The Desk endpoint narrows these with the caller's policy; a context
+        // without a user (SSR, an app) keeps the historical affordance.
+        payload.allow_write = true;
+        payload.allow_create = true;
+        payload.track_changes = m.tracks_changes();
+        Ok(payload)
     }
 }

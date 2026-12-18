@@ -38,6 +38,15 @@ pub struct ListRequest {
     /// null` in every list body is noise on a hot path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only_liked: Option<bool>,
+    /// Page after this keyset boundary instead of after `limit_start` rows.
+    ///
+    /// The token is opaque: the server issued it as `next_cursor` on the page
+    /// before, and the client must send it back unchanged. It is what a large
+    /// migration uses, because a key boundary does not shift when rows are
+    /// written during the walk the way an offset does. `limit_start` is ignored
+    /// when a cursor is present; the Desk's numeric pager keeps using it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 /// Rows plus the pagination the UI needs to render a pager.
@@ -51,6 +60,10 @@ pub struct ApiResponse<T> {
     pub total: u64,
     pub page: u64,
     pub page_size: u64,
+    /// Send this back as [`ListRequest::cursor`] to page without `OFFSET`.
+    /// `None` when the page was short and there is nothing left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// The documents adjacent to one document in the doctype's list order

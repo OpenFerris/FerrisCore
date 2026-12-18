@@ -12,11 +12,12 @@ description = "Database boundary for the Ferris framework"
 workspace = true
 
 [dependencies]
+tokio = { workspace = true }
 ferris-core = { path = "../ferris-core" }
+rust_decimal = { workspace = true }
 sqlx = { workspace = true }
 tracing = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true }

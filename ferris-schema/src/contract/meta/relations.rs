@@ -2,33 +2,101 @@
 
 use serde::{Deserialize, Serialize};
 
-/// One document action, as the server reads it from a stored `DocType Action`
-/// row.
+use crate::contract::ui::WidgetParam;
+
+/// One document or global action, as the server reads it from a stored
+/// `DocType Action` row.
 ///
-/// Actions are declared on the DocType (form/list/report), not on each
-/// document, so they travel with the metadata instead of being hardcoded in
-/// the Desk. Every field is defaulted because the rows are stored data: an
-/// older or hand-authored row may omit any of them and must still parse.
+/// Actions are declared outside the code (on a `DocType`, or with an empty
+/// `document_type` for a global action), so they travel with the metadata
+/// instead of being hardcoded in the Desk. Every field is defaulted because the
+/// rows are stored data: an older or hand-authored row may omit any of them and
+/// must still parse. Rule fields (`requires`, `visible_if`, `enabled_if`) are
+/// expressions in the shared `depends_on` language, not a second rule engine.
+#[allow(clippy::struct_excessive_bools)] // The wire contract mirrors the stored row.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DynDocAction {
-    /// Row name, so the Customize editor can delete exactly this action.
+    /// Row name and the identifier the execution endpoint resolves.
     #[serde(default)]
     pub name: String,
+    /// `DocType` the action belongs to; empty for a global action.
+    #[serde(default)]
+    pub document_type: String,
     /// Button label; empty when the row did not set one.
     #[serde(default)]
     pub label: String,
-    /// `Server Action` or `Route` (Frappe's `action_type`).
+    /// `Server Action`, `Route` or `Widget` (Frappe's `action_type`).
     #[serde(default)]
     pub action_type: String,
-    /// The method/route the action invokes.
+    /// The method, route path or `app/widget` reference the action invokes.
     #[serde(default)]
     pub action: String,
+    /// `Document`, `Collection`, `Document + Collection` or `Global`.
+    #[serde(default)]
+    pub context: String,
+    /// `Document`, `Selection`, `Query` or `None`.
+    #[serde(default)]
+    pub target: String,
+    /// `Menu`, `Toolbar`, `Primary` or `Button`.
+    #[serde(default)]
+    pub placement: String,
     /// Optional grouping of actions in the Desk.
     #[serde(default)]
     pub group: Option<String>,
-    /// Hidden actions stay declared but are not offered in the UI.
+    /// Ascending position inside the group, then by label.
+    #[serde(default)]
+    pub order: i64,
+    /// Lucide icon name; unknown means no icon, never an error.
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// `Default`, `Primary` or `Danger`.
+    #[serde(default)]
+    pub variant: String,
+    /// Tooltip or menu subtitle.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Rule expression the caller must satisfy (fail-closed on the server).
+    #[serde(default)]
+    pub requires: Option<String>,
+    /// Rule expression controlling visibility.
+    #[serde(default)]
+    pub visible_if: Option<String>,
+    /// Rule expression controlling whether the action can run.
+    #[serde(default)]
+    pub enabled_if: Option<String>,
+    /// Paint a false `enabled_if` as disabled instead of hiding the action.
+    #[serde(default)]
+    pub show_disabled: bool,
+    /// Ask for confirmation before running.
+    #[serde(default)]
+    pub confirm: bool,
+    /// Confirmation copy; the Desk supplies a default when empty.
+    #[serde(default)]
+    pub confirm_message: Option<String>,
+    /// Arguments the action collects, in the shared widget parameter schema.
+    #[serde(default)]
+    pub params: Vec<WidgetParam>,
+    /// Message shown after a successful run; defaults to `label`.
+    #[serde(default)]
+    pub success_message: Option<String>,
+    /// `Auto`, `Document`, `List` or `None`.
+    #[serde(default)]
+    pub refresh: String,
+    /// `Toast`, `Dialog` or `None`.
+    #[serde(default)]
+    pub result_view: String,
+    /// Also offer the action in each list row (Document context only).
+    #[serde(default)]
+    pub row_action: bool,
+    /// Static hide.
     #[serde(default)]
     pub hidden: bool,
+    /// Owning app; empty means site-owned.
+    #[serde(default)]
+    pub app: Option<String>,
+    /// Set by `actions/` apply and reconciled on the next apply.
+    #[serde(default)]
+    pub managed: bool,
 }
 
 /// One document link, as the server reads it from a stored `DocType Link` row.

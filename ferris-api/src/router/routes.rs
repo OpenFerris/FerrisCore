@@ -4,26 +4,37 @@ use axum::{
     Router,
     extract::FromRef,
     middleware::from_fn_with_state,
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use ferris_auth::AuthState;
 use ferris_auth::middleware::require_csrf;
 use ferris_core::FeatureFlags;
 
 use super::ApiState;
+use super::action::{list_global, run_document, run_global};
 use super::doctype::{
     connections, doc_actions, meta, permission_matrix, permission_types, set_custom_permission,
 };
-use super::methods::{batch, call_method, jsonrpc, openapi};
+use super::doctype_admin::{
+    create as create_doctype, delete as delete_doctype, fieldtypes, modules,
+    update as update_doctype,
+};
+use super::methods::{batch, call_method, jsonrpc, openapi, run_doc_method};
 use super::resource::{
-    amend, cancel, create, get_one, get_single, list, list_requested_authed, neighbors, remove,
-    rename, restore, save_single, submit, update,
+    amend, cancel, create, get_one, get_single, list, list_requested_authed, neighbors, patch,
+    remove, rename, restore, save_single, submit, update, workflow_action,
 };
 use super::role_permissions::{
     delete_role_permission, list_role_permissions, upsert_role_permission,
 };
+use super::user_permissions::{
+    delete_user_permission, list_user_permissions, upsert_user_permission,
+};
 use super::widget_assets::{widget_script, widget_style};
-use crate::data::{bulk_update, export, import};
+use crate::data::{
+    bulk_delete, bulk_update, cancel_job, download_job, export, export_job, import, job_progress,
+    retry_job,
+};
 use crate::module::{Module, ModuleState};
 
 // One route table. A second, smaller table used to live here
@@ -40,7 +51,7 @@ use crate::module::{Module, ModuleState};
 ///
 /// The router carries its **internal** CSRF layer: for requests
 /// authenticated by session cookie, every mutating route demands the session's
-/// `X-CSRF-Token` header; bearer-JWT callers and `GET`/`HEAD`/`OPTIONS` are
+/// `X-CSRF-Token` header; API-key callers and `GET`/`HEAD`/`OPTIONS` are
 /// exempt. The gate sits *inside* `require_auth` (which callers layer on top),
 /// so it can use `AuthState` without re-authenticating, and the public auth
 /// routes (`login`/`verify_mfa`) stay outside it on purpose.
@@ -122,12 +133,27 @@ where
         .route("/api/resource/{doctype}/list", post(list_requested_authed))
         .route(
             "/api/resource/{doctype}/{name}",
-            get(get_one).put(update).delete(remove),
+            get(get_one).put(update).patch(patch).delete(remove),
         )
         .route("/api/resource/{doctype}/{name}/neighbors", get(neighbors))
+        // The document's write log, and the engine-mediated restore. The
+        // restore is a document write (`DocStore::update`), never a rewrite of
+        // `tab_version`, so a restored snapshot is versioned like any edit.
+        .route(
+            "/api/resource/{doctype}/{name}/versions",
+            get(super::versions::versions),
+        )
+        .route(
+            "/api/resource/{doctype}/{name}/versions/{version}/restore",
+            post(super::versions::restore),
+        )
         .route("/api/resource/{doctype}/{name}/submit", post(submit))
         .route("/api/resource/{doctype}/{name}/cancel", post(cancel))
         .route("/api/resource/{doctype}/{name}/amend", post(amend))
+        .route(
+            "/api/workflow/{doctype}/{name}/{action}",
+            post(workflow_action),
+        )
         .route("/api/resource/{doctype}/{name}/rename", post(rename))
         .route("/api/resource/{doctype}/restore/{token}", post(restore))
         // Bulk data entry points (Frappe's Data Import/Export/Bulk Update).
@@ -136,11 +162,42 @@ where
         // new. Kept next to the resource routes on purpose: this is the generic
         // store's own surface, not a vertical.
         .route("/api/data/import/{doctype}", post(import))
-        .route("/api/data/export/{doctype}", get(export))
+        // `POST` queues the same export as a resumable background job; the
+        // `GET` stays for a small, immediate download.
+        .route("/api/data/export/{doctype}", get(export).post(export_job))
+        .route("/api/data/jobs/{job_id}", get(job_progress))
+        .route("/api/data/jobs/{job_id}/download", get(download_job))
+        .route("/api/data/jobs/{job_id}/cancel", post(cancel_job))
+        .route("/api/data/jobs/{job_id}/retry", post(retry_job))
         .route("/api/data/bulk-update/{doctype}", post(bulk_update))
+        .route("/api/data/bulk-delete/{doctype}", post(bulk_delete))
+        // One number over a filtered list for the Desk's cards and charts. The
+        // static segment wins over `{name}`, and it runs on the same engine as
+        // `/api/resource/{doctype}/list`, so permissions and filters match.
+        .route(
+            "/api/resource/{doctype}/aggregate",
+            post(crate::aggregate::aggregate),
+        )
         .route("/api/single/{doctype}", get(get_single).put(save_single))
+        .route("/api/doctype", post(create_doctype))
+        .route(
+            "/api/doctype/{name}",
+            put(update_doctype).delete(delete_doctype),
+        )
+        // Builder catalogues. Static segments win over `{name}`, so these never
+        // shadow a DocType literally named `fieldtypes`/`modules` for the
+        // metadata route (`/api/doctype/meta/{doctype}`).
+        .route("/api/doctype/fieldtypes", get(fieldtypes))
+        .route("/api/doctype/modules", get(modules))
         .route("/api/doctype/meta/{doctype}", get(meta))
         .route("/api/doctype/actions/{doctype}", get(doc_actions))
+        // Stored actions: one endpoint per scope, so the client posts the row
+        // name and never a method name. `global` is a static segment, which
+        // axum matches before `{doctype}`; the document handler also refuses it
+        // (see `crate::action::RESERVED_DOCTYPE`).
+        .route("/api/actions", get(list_global))
+        .route("/api/action/global/{action}", post(run_global))
+        .route("/api/action/{doctype}/{action}", post(run_document))
         .route(
             "/api/doctype/form-tours/{doctype}",
             get(crate::form_tours::list),
@@ -154,6 +211,10 @@ where
             "/api/doctype/permissions/{doctype}/manage",
             get(permission_matrix).put(set_custom_permission),
         )
+        // A document-scoped method call (Frappe's `doc.run_method`). Static
+        // segment, so it wins over `{method}`; the name `run_doc_method` is
+        // therefore reserved and cannot be a plain registered method.
+        .route("/api/method/run_doc_method", post(run_doc_method))
         .route("/api/method/{method}", post(call_method))
         .route("/api/jsonrpc", post(jsonrpc))
         .route("/api/batch", post(batch))
@@ -204,6 +265,20 @@ where
         .route(
             "/api/desk-layout",
             get(crate::panel::get_desk_layout).put(crate::panel::put_desk_layout),
+        )
+        // Workspace pages: the management list, one page with its blocks, and
+        // the save/delete/reset verbs. Reads are filtered by the page flags;
+        // writes go through `DocStore` for permission and validation.
+        .route("/api/workspaces", get(crate::workspace_pages::list))
+        .route(
+            "/api/workspace/{name}",
+            get(crate::workspace_pages::get)
+                .put(crate::workspace_pages::put)
+                .delete(crate::workspace_pages::delete),
+        )
+        .route(
+            "/api/workspace/{name}/reset",
+            post(crate::workspace_pages::reset),
         )
         .route(
             "/api/dashboard-layout/{owner}/{dashboard}",
@@ -302,6 +377,23 @@ where
         .route(
             "/api/authz/role-permissions/{doctype}/{role}",
             delete(delete_role_permission),
+        )
+        // Frappe's `User Permission` manager: the rows the engine already
+        // narrows reads and writes with. A write republishes the runtime
+        // snapshot through `ferris-auth`, so the next query is enforced with
+        // the new rule.
+        .route(
+            "/api/authz/user-permissions",
+            get(list_user_permissions)
+                .post(upsert_user_permission)
+                .delete(delete_user_permission),
+        )
+        // Read-only password policy. The floor (`password_min_score`) is TOML
+        // configuration, so this projects the process's installed policy for
+        // the Security screen; there is deliberately no write verb.
+        .route(
+            "/api/auth/password-policy",
+            get(crate::password_policy::password_policy),
         )
         // Authenticated MFA self-service: enable/activate/disable.
         // These live inside `require_auth` and inside the CSRF gate.

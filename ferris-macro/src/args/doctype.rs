@@ -26,7 +26,7 @@ pub(crate) struct DoctypeArgs {
     /// Field the name is read from when `naming_type = "field"`.
     pub naming_field: Option<String>,
     pub workflow: Option<String>,
-    pub track_changes: bool,
+    pub track_changes: Option<bool>,
     pub track_views: bool,
     pub allow_rename: bool,
     pub allow_copy: bool,
@@ -37,9 +37,6 @@ pub(crate) struct DoctypeArgs {
     pub allow_import: bool,
     pub allow_export: bool,
     pub allow_share: bool,
-    pub allow_submit: bool,
-    pub allow_cancel: bool,
-    pub allow_amend: bool,
     pub is_submittable: bool,
     pub is_tree: bool,
     pub is_virtual: bool,
@@ -91,7 +88,9 @@ impl Parse for DoctypeArgs {
                 "naming_type" => parse_naming_type(input, &mut args.naming_type)?,
                 "naming_field" => args.naming_field = Some(input.parse::<LitStr>()?.value()),
                 "workflow" => args.workflow = Some(input.parse::<LitStr>()?.value()),
-                "track_changes" => args.track_changes = input.parse::<syn::LitBool>()?.value(),
+                "track_changes" => {
+                    args.track_changes = Some(input.parse::<syn::LitBool>()?.value())
+                }
                 "track_views" => args.track_views = input.parse::<syn::LitBool>()?.value(),
                 "allow_rename" => args.allow_rename = input.parse::<syn::LitBool>()?.value(),
                 "allow_copy" => args.allow_copy = input.parse::<syn::LitBool>()?.value(),
@@ -102,9 +101,6 @@ impl Parse for DoctypeArgs {
                 "allow_import" => args.allow_import = input.parse::<syn::LitBool>()?.value(),
                 "allow_export" => args.allow_export = input.parse::<syn::LitBool>()?.value(),
                 "allow_share" => args.allow_share = input.parse::<syn::LitBool>()?.value(),
-                "allow_submit" => args.allow_submit = input.parse::<syn::LitBool>()?.value(),
-                "allow_cancel" => args.allow_cancel = input.parse::<syn::LitBool>()?.value(),
-                "allow_amend" => args.allow_amend = input.parse::<syn::LitBool>()?.value(),
                 "is_submittable" => args.is_submittable = input.parse::<syn::LitBool>()?.value(),
                 "is_tree" => args.is_tree = input.parse::<syn::LitBool>()?.value(),
                 "is_virtual" => args.is_virtual = input.parse::<syn::LitBool>()?.value(),

@@ -12,31 +12,24 @@
 //! Frappe does not have this problem because its fields are columns
 //! (`frappe/model/db_query.py::DatabaseQuery.execute` composes `add_user_permissions`
 //! and `get_permission_query_conditions` into the SQL and applies
-//! `limit_page_length` there). Ferris stores the document as one JSON blob
-//! (`ferris-schema/src/migration.rs:41-50`), so most predicates cannot be
-//! expressed in SQL at all.
+//! `limit_page_length` there). Ferris now stores every declared field in a real
+//! column too (ADR 0001), so most predicates *can* be expressed in SQL.
 //!
 //! # What this module does about that
 //!
 //! It splits the work by what the storage layer can actually answer:
 //!
-//! - **Column fields** — `name`, `owner`, `docstatus`, `creation`, `modified`.
-//!   These are real, indexed columns ([`document_indexes`]). Filters, ordering
-//!   and pagination over them are pushed down to SQL, which is where an index
-//!   can be used.
-//! - **Indexed blob fields** — a document field a DocType declares through a
-//!   single-field `meta.indexes` entry. Because the declaration is a promise
-//!   that an index over `data.field` exists (materialized by
-//!   [`ferris_schema::migration::classify_index`] and
-//!   [`ferris_db::sql::ensure_json_index`]), an **exact** filter — `=` and
-//!   `in` — over such a field is pushed down as `json_extract(data,
-//!   '$.field') = ?` (or the dialect's spelling), so the database can serve it
-//!   from that index instead of scanning. Ranges and `LIKE` over an indexed
-//!   field stay in Rust: the Rust comparator is numeric-when-both-parse and
-//!   case-insensitive otherwise, and SQL text comparison would return
-//!   different rows, which this module refuses to do.
-//! - **Everything else** — living inside the `data` JSON without an index.
-//!   These stay in Rust, and [`Plan::residual`] says so.
+//! - **Column fields** — `name`, `owner`, `docstatus`, `creation`, `modified`,
+//!   `modified_by`, `amended_from`, `workflow_state`, plus every declared field
+//!   that owns a real column (`ferris_schema::doctype_columns`). These are
+//!   real, indexed columns ([`document_indexes`]). Filters, ordering and
+//!   pagination over them are pushed down to SQL, which is where an index can
+//!   be used. A declared field's value is bound with its column type
+//!   (`BIGINT`, `DOUBLE`, `BOOLEAN` or text), and a value that cannot be
+//!   coerced stays in Rust rather than being bound to the wrong domain.
+//! - **Everything else** — a field with no column (layout, virtual, a child
+//!   table) or a substring search. These stay in Rust over the reconstructed
+//!   document, and [`Plan::residual`] says so.
 //!
 //! The split is a **performance** boundary and never an **authorization** one.
 //! Permission filtering is computed by the caller (the engine's `can_read`) and
@@ -61,6 +54,20 @@ mod types;
 // The planner's public surface. `Plan` is what `list()` consumes; the reason
 // types are public so a caller can explain *why* a filter did not reach SQL.
 pub use types::{Plan, Residual, ResidualReason, is_column_field, is_filterable_field};
+
+/// Whether a document order value can be bound to its order column.
+///
+/// The engine builds a response cursor from a reconstructed row; if the value
+/// cannot be represented in the column's domain the next request would have to
+/// bind the wrong type (or a timestamp the column does not store). Asking here
+/// keeps a cursor the server issues always consumable.
+pub(crate) fn cursor_value_is_bindable(
+    field: &str,
+    value: &ferris_core::Value,
+    columns: &[ferris_schema::FieldMeta],
+) -> bool {
+    types::order_column_value(field, value, columns).is_some()
+}
 
 // The OR-group count and the `LIKE` escaper, re-exported only for the test
 // modules (`#[cfg(test)]`), which assert the planner agrees with the Rust

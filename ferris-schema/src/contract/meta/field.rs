@@ -9,6 +9,11 @@ pub struct DynField {
     pub label: Option<String>,
     pub fieldtype: String,
     pub options: Option<String>,
+    /// Narrowing for a `Link` picker: the `[field, operator, value, or?]` rows
+    /// the server applies to the target `DocType`. `None` means the picker
+    /// offers every document the caller may read.
+    #[serde(default)]
+    pub link_filters: Option<String>,
     pub reqd: bool,
     pub read_only: bool,
     pub hidden: bool,
@@ -109,6 +114,11 @@ pub struct DynField {
     pub sort_options: bool,
     #[serde(default)]
     pub no_copy: bool,
+    /// Frappe's `set_only_once`: the first save may set the value, a later
+    /// update cannot change it. The engine enforces it; the Desk paints the
+    /// field read-only once a value exists. Defaulted for older payloads.
+    #[serde(default)]
+    pub set_only_once: bool,
     #[serde(default)]
     pub ignore_user_permissions: bool,
     #[serde(default)]

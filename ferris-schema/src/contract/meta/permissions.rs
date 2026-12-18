@@ -36,6 +36,12 @@ pub struct DynPermissionRule {
     pub import: bool,
     #[serde(default)]
     pub export: bool,
+    /// Frappe's `select`: may see this DocType in a list or picker.
+    #[serde(default)]
+    pub select: bool,
+    /// Frappe's `set_user_permissions`: delegate `User Permission` management.
+    #[serde(default)]
+    pub set_user_permissions: bool,
     #[serde(default)]
     pub permlevel: u8,
     #[serde(default)]

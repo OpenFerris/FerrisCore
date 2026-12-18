@@ -1,5 +1,4 @@
-//! The Desk-feed helper DocTypes: personal tasks, tags, bulk edits and the
-//! notification log.
+//! The Desk-feed helper DocTypes: personal tasks and tags.
 //!
 //! Visible Desk items like the Data family, but they back desk widgets rather
 //! than the import/export tooling.
@@ -20,6 +19,7 @@ pub fn todo_meta() -> DoctypeMeta {
         .title_field("title")
         .sort("modified", "desc")
         .allow_delete()
+        .field(FieldMeta::section_break("section_details").label("Details"))
         .field(
             FieldMeta::data("title")
                 .label("Title")
@@ -46,7 +46,9 @@ pub fn todo_meta() -> DoctypeMeta {
         .field(FieldMeta::date("date").label("Due Date"))
         .field(FieldMeta::link("allocated_to", "User").label("Allocated To"))
         .field(FieldMeta::link("reference_type", "DocType").label("Reference DocType"))
-        .field(FieldMeta::data("reference_name").label("Reference Document"))
+        .field(
+            FieldMeta::dynamic_link("reference_name", "reference_type").label("Reference Document"),
+        )
         .permission(system_manager())
 }
 
@@ -75,67 +77,5 @@ pub fn tag_meta() -> DoctypeMeta {
                 .unique()
                 .in_list_view(),
         )
-        .permission(system_manager())
-}
-
-/// A one-shot bulk edit across documents of a DocType.
-#[must_use]
-pub fn bulk_update_meta() -> DoctypeMeta {
-    DoctypeMeta::new("Bulk Update", DESK_MODULE)
-        .description("A one-shot bulk edit across documents of a DocType.")
-        .title_field("document_type")
-        .sort("modified", "desc")
-        .allow_delete()
-        .field(
-            FieldMeta::link("document_type", "DocType")
-                .label("Document Type")
-                .required()
-                .in_list_view(),
-        )
-        .field(
-            FieldMeta::data("field")
-                .label("Field")
-                .required()
-                .in_list_view(),
-        )
-        .field(FieldMeta::data("value").label("Value"))
-        .field(FieldMeta::code("condition").label("Condition"))
-        .field(
-            FieldMeta::select("status", "Pending\nCompleted\nFailed")
-                .label("Status")
-                .default_value("Pending")
-                .in_list_view(),
-        )
-        .permission(system_manager())
-}
-
-/// One notification as it was delivered to a user.
-#[must_use]
-pub fn notification_log_meta() -> DoctypeMeta {
-    DoctypeMeta::new("Notification Log", DESK_MODULE)
-        .description("A notification as it was delivered to one user.")
-        .title_field("subject")
-        .sort("creation", "desc")
-        .allow_delete()
-        .field(
-            FieldMeta::data("subject")
-                .label("Subject")
-                .required()
-                .in_list_view(),
-        )
-        .field(
-            FieldMeta::link("for_user", "User")
-                .label("For User")
-                .in_list_view(),
-        )
-        .field(
-            FieldMeta::select("type", "Mention\nAssignment\nShare\nAlert\nSystem")
-                .label("Type")
-                .default_value("Alert")
-                .in_list_view(),
-        )
-        .field(FieldMeta::link("document_type", "DocType").label("Document Type"))
-        .field(FieldMeta::data("document_name").label("Document Name"))
-        .field(FieldMeta::check("read").label("Read").default_value("0"))
         .permission(system_manager())
 }

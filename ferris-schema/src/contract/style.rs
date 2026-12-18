@@ -150,16 +150,23 @@ pub struct DashboardStyle {
     /// `GAP_PX` when set. Clamped to [`MAX_GAP`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_px: Option<u8>,
-    /// The board's own inner padding, in pixels. Clamped to [`MAX_PADDING`].
+    /// Grid columns. Clamped to 1..=24. Defaults to 12.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub padding_px: Option<u8>,
-    /// The board's corner radius, in pixels. Clamped to [`MAX_RADIUS`].
+    pub columns: Option<u8>,
+    /// Row height in pixels. Clamped to 24..=200. Defaults to 72.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub border_radius: Option<u8>,
+    pub row_height_px: Option<u8>,
+    /// Maximum rows. Clamped to 1..=200. Defaults to 64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<u8>,
     /// Whether the board draws its title while it is in full-screen mode.
     /// Absent means yes: full screen keeps the title unless the board opts out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_full_screen: Option<bool>,
+    /// Whether the board can enter full-screen mode (the bar shows its expand
+    /// button). Absent means yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expandable: Option<bool>,
 }
 
 impl DashboardStyle {
@@ -169,9 +176,11 @@ impl DashboardStyle {
         self.background.is_none()
             && self.background_custom.is_none()
             && self.gap_px.is_none()
-            && self.padding_px.is_none()
-            && self.border_radius.is_none()
+            && self.columns.is_none()
+            && self.row_height_px.is_none()
+            && self.max_rows.is_none()
             && self.title_full_screen.is_none()
+            && self.expandable.is_none()
     }
 
     /// `self` (the dashboard override) layered over `base` (the Desk's global
@@ -185,9 +194,11 @@ impl DashboardStyle {
                 .clone()
                 .or_else(|| base.background_custom.clone()),
             gap_px: self.gap_px.or(base.gap_px),
-            padding_px: self.padding_px.or(base.padding_px),
-            border_radius: self.border_radius.or(base.border_radius),
+            columns: self.columns.or(base.columns),
+            row_height_px: self.row_height_px.or(base.row_height_px),
+            max_rows: self.max_rows.or(base.max_rows),
             title_full_screen: self.title_full_screen.or(base.title_full_screen),
+            expandable: self.expandable.or(base.expandable),
         }
     }
 
@@ -198,9 +209,11 @@ impl DashboardStyle {
             background: self.background.clone(),
             background_custom: self.background_custom.clone(),
             gap_px: self.gap_px.map(|n| n.min(MAX_GAP)),
-            padding_px: self.padding_px.map(|n| n.min(MAX_PADDING)),
-            border_radius: self.border_radius.map(|n| n.min(MAX_RADIUS)),
+            columns: self.columns.map(|n| n.clamp(1, 24)),
+            row_height_px: self.row_height_px.map(|n| n.clamp(24, 200)),
+            max_rows: self.max_rows.map(|n| n.clamp(1, 200)),
             title_full_screen: self.title_full_screen,
+            expandable: self.expandable,
         }
     }
 
@@ -402,11 +415,13 @@ mod tests {
             background: Some("background".to_string()),
             gap_px: Some(12),
             title_full_screen: Some(false),
+            expandable: Some(false),
             ..Default::default()
         };
         let override_style = DashboardStyle {
             background: Some("muted".to_string()),
             gap_px: Some(24),
+            expandable: Some(true),
             ..Default::default()
         };
         let effective = override_style.overlay(&global);
@@ -417,6 +432,7 @@ mod tests {
             Some(false),
             "unset falls to the global default"
         );
+        assert_eq!(effective.expandable, Some(true));
 
         assert!(DashboardConfig::default().is_empty());
         let config = DashboardConfig {

@@ -1,22 +1,19 @@
 //! Desk layout and search tests.
 
 use ferris_core::Value;
-use ferris_core::workspaces::WorkspaceSpec;
+use ferris_core::workspaces::{WorkspaceItemSpec, WorkspaceSpec};
 use ferris_schema::contract::{DeskIconPlacement, DeskLayout, DeskModule};
 
 use super::layout::build_layout;
-use super::modules::{auto_modules, workspace_warnings};
+use super::modules::{auto_modules, workspace_module_page_for, workspace_warnings};
 use super::search::{SEARCH_MAX_TOTAL, SEARCH_MAX_TOTAL_CAP, resolve_max_total};
+use crate::workspace_store::{StoredWorkspace, WorkspaceDefaultLink};
 
-/// The workspace registry is process-global and keyed by owner, so these
-/// tests must not overlap: one registering app's layout would otherwise be
-/// visible inside another's `/api/modules` build.
-static REGISTRY: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn serialized() -> std::sync::MutexGuard<'static, ()> {
-    REGISTRY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// The workspace registry is process-global and keyed by owner, so these tests
+/// take the shared process lock: one registering app's layout would otherwise
+/// be visible inside another's `/api/modules` build.
+fn serialized() -> crate::test_support::ScopeGuard {
+    crate::test_support::process_lock()
 }
 
 #[test]
@@ -61,15 +58,19 @@ fn declared_workspace_controls_sidebar() {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
     );
     let layout = build_layout(None);
     let ws = &workspace(&layout, "operations").items;
-    assert_eq!(ws[1].kind, "url");
-    assert_eq!(ws[1].href.as_deref(), Some("https://wiki.test"));
-    assert_eq!(ws[1].open_in_new_tab, true);
-    assert_eq!(ws[2].kind, "group");
-    assert_eq!(ws[2].children[0].kind, "route");
+    assert_eq!(ws[0].kind, "route");
+    assert_eq!(ws[0].label, "Dashboard");
+    assert_eq!(ws[0].route.as_deref(), Some("/desk/workspace/operations"));
+    assert_eq!(ws[2].kind, "url");
+    assert_eq!(ws[2].href.as_deref(), Some("https://wiki.test"));
+    assert_eq!(ws[2].open_in_new_tab, true);
+    assert_eq!(ws[3].kind, "group");
+    assert_eq!(ws[3].children[0].kind, "route");
 }
 
 /// A declared link to a DocType this install does not have is hidden, a
@@ -110,8 +111,8 @@ fn workspace_hides_links_to_missing_doctypes() {
     let layout = build_layout(None);
     let items = &workspace(&layout, "filter-ws").items;
     let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
-    assert_eq!(labels, vec!["Filter Present", "Kept"]);
-    let kept = &items[1];
+    assert_eq!(labels, vec!["Dashboard", "Filter Present", "Kept"]);
+    let kept = &items[2];
     assert_eq!(kept.kind, "group");
     assert_eq!(kept.children.len(), 1);
     assert_eq!(kept.children[0].label, "Filter Present");
@@ -478,6 +479,7 @@ fn workspace<'a>(layout: &'a DeskLayout, name: &str) -> &'a DeskModule {
 
 #[cfg(test)]
 mod search_tests {
+    use super::super::search::{is_searchable, search_kind, search_route};
     use super::*;
 
     #[test]
@@ -498,4 +500,96 @@ mod search_tests {
         let huge = settings(serde_json::json!({ "max_results": 10_000 }));
         assert_eq!(resolve_max_total(Some(&huge)), SEARCH_MAX_TOTAL_CAP);
     }
+
+    #[test]
+    fn pages_and_reports_are_searchable_even_without_the_document_flag() {
+        for name in ["Page", "Web Page", "Report"] {
+            let mut meta = ferris_schema::DoctypeMeta::new(name, "Build");
+            meta.in_global_search = false;
+            assert!(is_searchable(&meta), "{name} is a navigation target");
+        }
+
+        let mut plain = ferris_schema::DoctypeMeta::new("Private Note", "Build");
+        plain.in_global_search = false;
+        assert!(!is_searchable(&plain), "a non-opted document stays out");
+
+        let mut single = ferris_schema::DoctypeMeta::new("Settings", "Build");
+        single.in_global_search = true;
+        single.is_single = true;
+        assert!(!is_searchable(&single));
+    }
+
+    #[test]
+    fn hits_are_classified_and_routed_by_their_kind() {
+        assert_eq!(search_kind("Page"), "page");
+        assert_eq!(search_kind("Web Page"), "page");
+        assert_eq!(search_kind("Report"), "report");
+        assert_eq!(search_kind("Task"), "document");
+
+        let mut web = ferris_schema::DoctypeMeta::new("Web Page", "Website");
+        web.in_global_search = true;
+        assert_eq!(
+            search_route(&web, "home"),
+            "/desk/Website/Web Page/home",
+            "a stored page opens its form; the public URL is a full server load"
+        );
+
+        let report = ferris_schema::DoctypeMeta::new("Report", "Build");
+        assert_eq!(search_route(&report, "Ops"), "/desk/Build/Report/Ops");
+    }
+}
+
+#[test]
+fn module_page_filters_links_and_resolves_the_default_route() {
+    let spec = WorkspaceSpec {
+        name: "ops".into(),
+        label: "Ops".into(),
+        module: "Test".into(),
+        items: vec![WorkspaceItemSpec {
+            label: "Admin".into(),
+            route: Some("/desk/admin".into()),
+            roles: vec!["System Manager".into()],
+            ..WorkspaceItemSpec::default()
+        }],
+        ..WorkspaceSpec::default()
+    };
+    let mut page = StoredWorkspace::declared(&spec, 0);
+    page.default_links = vec![
+        WorkspaceDefaultLink {
+            role: "System Manager".into(),
+            link: "/desk/admin".into(),
+        },
+        WorkspaceDefaultLink {
+            role: String::new(),
+            link: "dashboard".into(),
+        },
+    ];
+
+    let mut worker = ferris_auth::User::system_user("ana@local".into(), "Ana".into());
+    worker.roles = vec!["Desk User".into()];
+    let module = workspace_module_page_for(&page, Some(&worker));
+    assert!(
+        module
+            .items
+            .iter()
+            .all(|item| item.route.as_deref() != Some("/desk/admin")),
+        "a role-restricted link is not served to a viewer without the role"
+    );
+    assert_eq!(
+        module.default_route.as_deref(),
+        Some("/desk/workspace/ops"),
+        "the role-less default falls back to the dashboard"
+    );
+
+    let mut admin = worker.clone();
+    admin.roles.push("System Manager".into());
+    let module = workspace_module_page_for(&page, Some(&admin));
+    assert!(
+        module
+            .items
+            .iter()
+            .any(|item| item.route.as_deref() == Some("/desk/admin")),
+        "an administrator sees the restricted link"
+    );
+    assert_eq!(module.default_route.as_deref(), Some("/desk/admin"));
 }

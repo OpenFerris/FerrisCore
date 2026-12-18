@@ -21,6 +21,13 @@ pub struct ListParams {
     /// Equality filters applied to the parsed document.
     #[serde(default)]
     pub filters: Option<HashMap<String, Value>>,
+    /// Link-picker narrowing: the `link_filters` a `Link` field declares, as
+    /// the `[[field, operator, value, or?], …]` JSON the list views already
+    /// send. The server validates it against the `DocType` being queried — the
+    /// fieldnames must be stored columns — and applies it on top of the
+    /// caller's permissions, never instead of them.
+    #[serde(default)]
+    pub link_filters: Option<String>,
     /// Optional field projection.
     #[serde(default)]
     pub fields: Option<Vec<String>>,
@@ -65,6 +72,11 @@ pub struct ListResponse<T> {
     pub offset: u32,
     pub page: u64,
     pub page_size: u32,
+    /// The token that asks for the next page without `OFFSET` (`None` when the
+    /// page was short). The Desk's pager keeps using `page`, but a migration or
+    /// a bulk export follows this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// JSON error body.

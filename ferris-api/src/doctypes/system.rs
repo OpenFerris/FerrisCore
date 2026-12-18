@@ -9,9 +9,12 @@
 use ferris_schema::{DoctypeMeta, FieldMeta};
 
 use super::constants::{
-    DESIRED_STATE, DESK_LAYOUT, DESK_MODULE, EVENT, NOTIFICATION, NOTIFICATION_SETTINGS,
+    DESIRED_STATE, DESK_LAYOUT, DESK_MODULE, EVENT, MOBILE_NAVIGATION, NOTIFICATION,
+    NOTIFICATION_SETTINGS,
 };
-use super::support::{all_users, field, required, system_manager, with_default, with_label};
+use super::support::{
+    all_users, field, required, system_manager, system_manager_single, with_default, with_label,
+};
 
 /// A notification addressed to one user.
 ///
@@ -29,12 +32,16 @@ pub fn notification_meta() -> DoctypeMeta {
         // needed for a feed nobody addresses by name.
         naming_series: String::new(),
         fields: vec![
+            FieldMeta::section_break("section_details").label("Details"),
             required(with_label(field("user", "Data"), "User")),
-            with_default(field("notification_type", "Data"), "General"),
+            with_label(
+                with_default(field("notification_type", "Data"), "General"),
+                "Notification Type",
+            ),
             required(with_label(field("title", "Data"), "Title")),
             with_label(field("description", "Text"), "Description"),
             with_label(field("route", "Data"), "Route"),
-            with_default(field("is_read", "Check"), "0"),
+            with_label(with_default(field("is_read", "Check"), "0"), "Read"),
         ],
         // A feed, not a document: keep it out of the workspace, search and
         // exports. It is reached only through the panel's own endpoints.
@@ -62,6 +69,7 @@ pub fn event_meta() -> DoctypeMeta {
         description: Some("A dated entry on the desk events feed.".to_string()),
         naming_series: String::new(),
         fields: vec![
+            FieldMeta::section_break("section_details").label("Details"),
             required(with_label(field("title", "Data"), "Title")),
             required(with_label(field("starts_on", "Datetime"), "Starts On")),
             with_label(field("ends_on", "Datetime"), "Ends On"),
@@ -78,6 +86,9 @@ pub fn event_meta() -> DoctypeMeta {
         // edit path, and a grant nobody uses is a grant nobody audits.
         permissions: vec![all_users(true)],
         in_calendar: true,
+        date_field: Some("starts_on".to_string()),
+        calendar_end_field: Some("ends_on".to_string()),
+        calendar_title_field: Some("title".to_string()),
         sort_field: Some("starts_on".to_string()),
         sort_order: Some("asc".to_string()),
         ..Default::default()
@@ -145,6 +156,38 @@ pub fn desk_layout_meta() -> DoctypeMeta {
     }
 }
 
+/// Installation defaults for the mobile tab bar.
+///
+/// A Single so every user reads the same baseline: which workspaces make the
+/// global bar (Inicio is always first) and which links each workspace shows as
+/// tabs. The user's own `mobile_preferences.tabs` layers over this row; an
+/// absent field means "inherit the installation default".
+#[must_use]
+pub fn mobile_navigation_meta() -> DoctypeMeta {
+    DoctypeMeta {
+        name: MOBILE_NAVIGATION.to_string(),
+        module: "Desk".to_string(),
+        description: Some(
+            "Installation defaults for the mobile tab bar: global workspaces and the \
+             links each workspace exposes as tabs."
+                .to_string(),
+        ),
+        naming_series: String::new(),
+        fields: vec![
+            with_label(field("global_tabs", "Code"), "Global Tabs"),
+            with_label(field("workspace_tabs", "Code"), "Workspace Tabs"),
+        ],
+        is_single: true,
+        hidden: true,
+        allow_delete: false,
+        // Every signed-in user reads the defaults; only the administrator writes
+        // the installation row. A Single's one row is created lazily, so the
+        // read grant is enough to materialise it.
+        permissions: vec![all_users(true), system_manager_single().into()],
+        ..Default::default()
+    }
+}
+
 /// Persistent desired state of one externally managed entity (R-FW-1b).
 ///
 /// The document's **name is the entity id**, so the pull route
@@ -166,7 +209,6 @@ pub fn desired_state_meta() -> DoctypeMeta {
             "The desired configuration of one externally managed entity, as published \
              by the control plane and pulled by edge agents.",
         )
-        .title_field("name")
         .sort("modified", "desc")
         .allow_delete()
         .hidden()

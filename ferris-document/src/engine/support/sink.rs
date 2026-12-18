@@ -1,11 +1,46 @@
 use super::super::*;
 use super::*;
-use ferris_core::hooks::HookPoint;
+use ferris_core::hooks::{HookPoint, JUST_INSERTED_KEY};
 use ferris_core::{DocumentError, Error, Result, SerializationError, Value};
 use ferris_db::{Affected, Db, Dialect, Stmt, Tx};
+use std::sync::Arc;
 
 pub(in crate::engine) async fn read_row_via(
     sink: &mut WriteSink<'_>,
+    db: &Db,
+    doctype: &str,
+    name: &str,
+    fallback: Option<&DoctypeMeta>,
+) -> Result<(Value, Option<String>)> {
+    let shape = DocShape::resolve(db, doctype, sink.dialect(), fallback).await?;
+    read_row_with_shape_via(sink, &shape, doctype, name).await
+}
+
+/// [`read_row_via`] for a document returned to the caller.
+///
+/// The stored read is the only shape a write path may see; a document that
+/// leaves the engine also carries its SQL-backed virtual fields, exactly as
+/// [`super::super::DocumentEngine::get`] needs.
+pub(in crate::engine) async fn read_row_for_read_via(
+    sink: &mut WriteSink<'_>,
+    db: &Db,
+    doctype: &str,
+    name: &str,
+    fallback: Option<&DoctypeMeta>,
+) -> Result<(Value, Option<String>)> {
+    let shape = DocShape::resolve(db, doctype, sink.dialect(), fallback).await?;
+    read_row_with_shape_read_via(sink, &shape, doctype, name).await
+}
+
+/// [`read_row_via`] with the physical shape already resolved.
+///
+/// A lifecycle operation (`update`, `delete`, `rename`, `restore`, `purge`)
+/// resolves the shape before it opens its transaction and passes it here, so the
+/// read and the write it drives agree on the same columns without resolving
+/// them twice.
+pub(in crate::engine) async fn read_row_with_shape_via(
+    sink: &mut WriteSink<'_>,
+    shape: &DocShape,
     doctype: &str,
     name: &str,
 ) -> Result<(Value, Option<String>)> {
@@ -13,7 +48,8 @@ pub(in crate::engine) async fn read_row_via(
     let row = sink
         .fetch_optional(&Stmt::new(
             format!(
-                "SELECT data, owner FROM {} WHERE name = ?",
+                "SELECT {} FROM {} WHERE name = ?",
+                shape.select_list(sink.dialect())?,
                 q(sink.dialect(), &table)?
             ),
             vec![Value::from(name)],
@@ -21,10 +57,44 @@ pub(in crate::engine) async fn read_row_via(
         .await?;
     match row {
         Some(row) => {
-            let data = row.str("data")?;
             let owner = row.opt_str("owner");
-            let value = serde_json::from_str(&data)
-                .map_err(|e| Error::Serialization(SerializationError::Json(e)))?;
+            let mut value = shape.row_to_document(&row)?;
+            read_children(sink, shape, doctype, name, &mut value).await?;
+            Ok((value, owner))
+        }
+        None => Err(Error::Document(DocumentError::NotFound {
+            doctype: doctype.to_string(),
+            name: name.to_string(),
+        })),
+    }
+}
+
+/// [`read_row_with_shape_via`] plus the SQL-backed virtual fields.
+///
+/// Only a read returned to the caller uses this: a write snapshot never
+/// contains a computed value, so a restore cannot write one back.
+pub(in crate::engine) async fn read_row_with_shape_read_via(
+    sink: &mut WriteSink<'_>,
+    shape: &DocShape,
+    doctype: &str,
+    name: &str,
+) -> Result<(Value, Option<String>)> {
+    let table = table_name(doctype)?;
+    let row = sink
+        .fetch_optional(&Stmt::new(
+            format!(
+                "SELECT {} FROM {} WHERE name = ?",
+                shape.select_list_read(sink.dialect())?,
+                q(sink.dialect(), &table)?
+            ),
+            vec![Value::from(name)],
+        ))
+        .await?;
+    match row {
+        Some(row) => {
+            let owner = row.opt_str("owner");
+            let mut value = shape.row_to_document(&row)?;
+            read_children(sink, shape, doctype, name, &mut value).await?;
             Ok((value, owner))
         }
         None => Err(Error::Document(DocumentError::NotFound {
@@ -118,26 +188,23 @@ impl WriteSink<'_> {
 }
 
 /// A document fully prepared for its row write: name, owner, docstatus and
-/// the before-insert hook output all resolved. `write_prepared` is the only
-/// step left, so `insert` (one row) and `create_bulk` (one transaction) share
-/// the exact same write path.
+/// the before-insert hook output all resolved. `insert_row` is the only step
+/// left, so `insert` (one row) and the batch paths share the exact same write
+/// path.
 pub(crate) struct PreparedInsert {
     pub(in crate::engine) table: String,
     pub(in crate::engine) name: String,
     /// Full document after the `Validate`/`BeforeInsert` hooks (authoritative).
     pub(in crate::engine) document: Value,
     pub(in crate::engine) dialect: Dialect,
-}
-
-/// Run one prepared insert through `sink`, then the after-insert lifecycle.
-pub(in crate::engine) async fn write_prepared(
-    sink: &mut WriteSink<'_>,
-    prepared: &PreparedInsert,
-    ctx: &EngineContext<'_>,
-) -> Result<Value> {
-    let mut document = insert_row(sink, prepared, ctx).await?;
-    run_after_insert_hooks(ctx, &prepared.name, &mut document).await?;
-    Ok(virtual_read(ctx, document)?)
+    /// The effective columns and child tables resolved from metadata.
+    pub(in crate::engine) shape: Arc<DocShape>,
+    /// Whether the full-text index is available for this database and DocType.
+    ///
+    /// Resolved once by the caller (`engine::search::ready_for`), because a
+    /// transaction cannot name its `Db` and the write path must not probe DDL
+    /// from inside one.
+    pub(in crate::engine) index_search: bool,
 }
 
 /// Write only the document row (no after-hooks, no virtual projection).
@@ -175,23 +242,32 @@ pub(in crate::engine) async fn insert_row(
         .map(docstatus_from_str)
         .unwrap_or(DocStatus::Draft);
 
-    let serialized = canonical_blob(&fields_to_value(fields.clone()))?;
+    let document = fields_to_value(fields.clone());
     let quoted = q(prepared.dialect, &prepared.table)?;
-    // `docstatus` is a SMALLINT on disk and a word in `data`; the two have to
-    // agree, so both are written from the same value.
+    let shape = &prepared.shape;
+    let extra_columns = column_list(&shape.columns, prepared.dialect)?;
+    let extra_placeholders = column_placeholders(&shape.columns, prepared.dialect);
+    let mut params = vec![
+        Value::from(field_str(&fields, "name").unwrap_or_default()),
+        Value::from(fields.get("owner").and_then(|v| v.as_str())),
+        Value::from(i64::from(docstatus as i16)),
+        Value::from(now),
+        Value::from(now),
+        Value::from(fields.get("modified_by").and_then(|v| v.as_str())),
+        Value::from(fields.get("amended_from").and_then(|v| v.as_str())),
+        Value::from(fields.get("workflow_state").and_then(|v| v.as_str())),
+    ];
+    params.extend(column_values(&shape.columns, &document));
+    // `docstatus` is a SMALLINT on disk and a word in the document; the two are
+    // written from the same value.
     sink.execute(&Stmt::new(
         format!(
-            "INSERT INTO {quoted} (name, owner, docstatus, creation, modified, data) \
-             VALUES (?, ?, ?, ?, ?, ?)"
+            "INSERT INTO {quoted} \
+             (name, owner, docstatus, creation, modified, modified_by, amended_from, \
+              workflow_state{extra_columns}) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?{extra_placeholders})"
         ),
-        vec![
-            Value::from(field_str(&fields, "name").unwrap_or_default()),
-            Value::from(fields.get("owner").and_then(|v| v.as_str())),
-            Value::from(i64::from(docstatus as i16)),
-            Value::from(now),
-            Value::from(now),
-            Value::from(serialized),
-        ],
+        params,
     ))
     .await
     .map_err(|e| match &e {
@@ -204,38 +280,60 @@ pub(in crate::engine) async fn insert_row(
         _ => e,
     })?;
 
-    Ok(fields_to_value(fields))
+    let name = field_str(&fields, "name").unwrap_or_default();
+    write_children(sink, shape, &ctx.doctype, &name, &document).await?;
+    if prepared.index_search
+        && let Err(error) = search::index(sink, &ctx.doctype, &document, shape).await
+    {
+        // The index is derived data: a document that was written stays written
+        // even when it could not be indexed. The next list search simply misses
+        // it until the next successful write.
+        tracing::warn!(
+            %error,
+            doctype = %ctx.doctype,
+            name = %name,
+            "document written but not indexed for full-text search"
+        );
+    }
+    Ok(document)
 }
 
 /// Run the after-insert points against a committed row.
 ///
-/// Kept separate from [`insert_row`] so the transactional create path can call
-/// it after `COMMIT`; the batch paths call it through [`write_prepared`] while
-/// their transaction is open. The hooks observe the row as inserted; a hook
-/// that writes it again (the `dashlink` seal) wins over the in-memory copy.
+/// Kept separate from [`insert_row`] so the transactional paths (single
+/// `create`, `create_bulk`, `apply`) call it after `COMMIT`: the row must be
+/// visible to a hook, and a reverted batch must announce nothing. The hooks
+/// observe the row as inserted; a hook that writes it again (the `dashlink`
+/// seal) wins over the in-memory copy.
 pub(in crate::engine) async fn run_after_insert_hooks(
     ctx: &EngineContext<'_>,
     name: &str,
     document: &mut Value,
 ) -> Result<()> {
     run_hooks(ctx, name, document, false, HookPoint::AfterInsert).await?;
-    run_hooks(ctx, name, document, false, HookPoint::OnUpdate).await?;
+    // The second point belongs to the same create. Mark it so a global observer
+    // (the document audit) records one row, not an insert plus a spurious
+    // update.
+    run_hooks_with_metadata(
+        ctx,
+        name,
+        document,
+        false,
+        HookPoint::OnUpdate,
+        &[(JUST_INSERTED_KEY, Value::Bool(true))],
+    )
+    .await?;
     Ok(())
 }
 
-/// The `data` blob every write persists: JSON with **sorted keys**.
+/// A JSON snapshot of `document` with **sorted keys**.
 ///
-/// `ferris_core::Value::Object` is a `HashMap`, so `serde_json::to_string` on it
-/// writes in iteration order, which is not stable between instances. The stored
-/// blob, the `data` a plugin event carries and `docstore::get`'s read-back have
-/// to be the *same string*, or the plugin's exact comparison fails although the
-/// content is identical ("stored data differs from the data I was given" from
-/// the `test` plugin's `after-save`). Going through `serde_json::to_value`
-/// reaches that canonical form because its `Map` is a `BTreeMap`.
-///
-/// Both places that write `data` — the INSERT in [`write_prepared`] and
-/// [`persist_written`] — must go through this one function; a second copy of
-/// the rule would drift and resurrect the ordering bug.
+/// Only historical snapshots (`tab_version`, `Deleted Document`) serialize a
+/// document now; the live table stores columns (ADR 0001). `Value::Object` is a
+/// `HashMap`, so `serde_json::to_string` on it writes in iteration order, which
+/// is not stable between instances. Going through `serde_json::to_value`
+/// reaches a canonical form because its `Map` is a `BTreeMap`, so a snapshot's
+/// hash and bytes do not depend on map iteration order.
 #[allow(clippy::result_large_err)] // `Error` is the crate-wide error type; boxing it would leak into every caller.
 pub(in crate::engine) fn canonical_blob(document: &Value) -> Result<String> {
     let canonical: serde_json::Value = serde_json::to_value(document)

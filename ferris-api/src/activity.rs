@@ -2,49 +2,108 @@
 //!
 //! The feed merges the write log (`tab_version`), the comments and the likes
 //! into a single time-ordered list ([`ferris_document::ActivityStore`]); this
-//! module is only the HTTP surface and the read-permission gate.
+//! module is the read-permission gate and the HTTP surface.
+//!
+//! [`feed`] is public so the framework base method `data.activity` reuses the
+//! exact same gate and field filter instead of maintaining a second timeline.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{FromRef, Path, State};
+use axum::extract::{FromRef, Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use ferris_auth::middleware::AuthenticatedUser;
-use ferris_document::ActivityStore;
+use ferris_core::Result;
+use ferris_db::Db;
+use ferris_document::{ActivityEntry, ActivityStore};
 
 use crate::ApiState;
+
+/// The activity timeline of one document, oldest first, for the ambient user.
+///
+/// Applies the same two rules as the HTTP handler:
+///
+/// * `Read` on the document (a history names its actors and its fields, so it
+///   is not public to anyone who can spell the name);
+/// * read-only and virtual fields are removed from every update, and an update
+///   left with no visible field is dropped instead of presenting a mysterious
+///   "updated" event.
+///
+/// # Errors
+///
+/// Returns the engine's authorization error when the caller cannot read the
+/// document, and the shared `404` when the document or its DocType is missing.
+pub async fn feed_page(
+    pool: &Db,
+    doctype: &str,
+    name: &str,
+    limit: u32,
+    offset: u32,
+) -> Result<Vec<ActivityEntry>> {
+    crate::store::validate_doctype(doctype)?;
+    crate::store::validate_name(name)?;
+    crate::store::ensure_readable(pool, doctype, name).await?;
+
+    let mut entries = ActivityStore::new(pool.clone())
+        .feed_page(doctype, name, limit, offset)
+        .await?;
+    // Read-only and virtual fields are computed or maintained by the framework
+    // (login counters, verified flags, derived values); they are not user edits
+    // and must not decorate the timeline.
+    let read_only: HashSet<String> = crate::store::effective_meta(pool, doctype)
+        .await
+        .ok()
+        .flatten()
+        .map(|meta| {
+            meta.fields
+                .iter()
+                .filter(|field| field.read_only || field.r#virtual)
+                .map(|field| field.fieldname.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    for entry in &mut entries {
+        entry.fields.retain(|field| !read_only.contains(field));
+    }
+    // Keep the filter but note it may empty a page; acceptable.
+    entries.retain(|entry| {
+        entry.kind != ferris_document::ActivityKind::Update || !entry.fields.is_empty()
+    });
+    Ok(entries)
+}
+
+pub async fn feed(pool: &Db, doctype: &str, name: &str) -> Result<Vec<ActivityEntry>> {
+    feed_page(pool, doctype, name, 200, 0).await
+}
 
 /// `GET /api/activity/{doctype}/{name}` — every recorded event of a document,
 /// oldest first.
 ///
-/// Guarded by `Read` on the document: a document's history names its fields,
-/// its actors and its discussion, so it is not public to anyone who can spell
-/// the name (see `crate::store::ensure_readable`).
+/// Guarded by `Read` on the document (see [`feed`]).
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ActivityQuery {
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    offset: Option<u32>,
+}
+
 pub async fn activity<S>(
     State(state): State<Arc<ApiState>>,
     _user: AuthenticatedUser,
     Path((doctype, name)): Path<(String, String)>,
+    Query(query): Query<ActivityQuery>,
 ) -> Response
 where
     Arc<ApiState>: FromRef<S>,
     ferris_auth::AuthState: FromRef<S>,
     S: Send + Sync,
 {
-    if let Err(e) = crate::store::validate_doctype(&doctype) {
-        return crate::router::error_response(e);
-    }
-    if let Err(e) = crate::store::validate_name(&name) {
-        return crate::router::error_response(e);
-    }
-    if let Err(e) = crate::store::ensure_readable(&state.pool, &doctype, &name).await {
-        return crate::router::error_response(e);
-    }
-
-    match ActivityStore::new(state.pool.clone())
-        .feed(&doctype, &name)
-        .await
-    {
-        Ok(feed) => Json(feed).into_response(),
+    let limit = query.limit.unwrap_or(200).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0);
+    match feed_page(&state.pool, &doctype, &name, limit, offset).await {
+        Ok(entries) => Json(entries).into_response(),
         Err(e) => crate::router::error_response(e),
     }
 }
@@ -53,6 +112,7 @@ where
 mod tests {
     use super::*;
     use crate::store::DocStore;
+    use crate::test_support::register_probe;
     use ferris_core::{AuthzError, Error, value};
     use ferris_document::{ActivityKind, EngineContext};
 
@@ -69,6 +129,7 @@ mod tests {
     /// own `modified`/`modified_by` must not appear as user edits).
     #[tokio::test]
     async fn rest_writes_are_recorded_in_the_activity_feed() {
+        register_probe();
         let pool = ferris_db::memory_db().await.unwrap();
         ferris_document::with_user(Some(admin()), async {
             DocStore::create(

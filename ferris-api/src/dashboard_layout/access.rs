@@ -9,7 +9,7 @@
 use ferris_auth::Permission;
 use ferris_auth::permissions::{Resource, check_permission};
 
-use crate::core_doctypes::DASHBOARD_LAYOUT;
+use crate::doctypes::DASHBOARD_LAYOUT;
 
 /// Whether `user` may edit this dashboard's shared row: the `Create` grant on
 /// the `Dashboard Layout` doctype, evaluated for the caller. The row is

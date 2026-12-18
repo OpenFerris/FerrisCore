@@ -309,6 +309,7 @@ fn every_field_property_reaches_the_wire_mirror() {
             label: Some("Amount".into()),
             fieldtype: "Currency".into(),
             options: Some("EUR".into()),
+            link_filters: Some(r#"[["status","equals","Open"]]"#.into()),
             default: Some("0".into()),
             reqd: true,
             read_only: true,
@@ -328,6 +329,7 @@ fn every_field_property_reaches_the_wire_mirror() {
             sort_options: true,
             allow_on_submit: true,
             no_copy: true,
+            set_only_once: true,
             ignore_user_permissions: true,
             ignore_xss_filter: true,
             convert_to_user_timezone: true,
@@ -362,12 +364,17 @@ fn every_field_property_reaches_the_wire_mirror() {
     assert_eq!(field.fieldname, "amount");
     assert_eq!(field.fieldtype, "Currency");
     assert_eq!(field.options.as_deref(), Some("EUR"));
+    assert_eq!(
+        field.link_filters.as_deref(),
+        Some(r#"[["status","equals","Open"]]"#)
+    );
     assert!(field.unique);
     assert!(field.r#virtual);
     assert!(field.mask);
     assert!(field.allow_on_submit);
     assert!(field.search_index);
     assert!(field.no_copy);
+    assert!(field.set_only_once);
     assert!(field.in_global_search);
     assert!(field.in_preview);
     assert_eq!(field.permlevel, 2);
@@ -387,7 +394,7 @@ fn doctype_flags_reach_the_wire_mirror() {
         name: "Treeish".into(),
         module: "Test".into(),
         is_tree: true,
-        track_changes: true,
+        track_changes: Some(true),
         quick_entry: true,
         workflow: Some("Approval".into()),
         image_field: Some("photo".into()),
@@ -420,4 +427,33 @@ fn doctype_flags_reach_the_wire_mirror() {
     assert!(meta.allow_export && meta.allow_share);
     assert!(meta.in_create && meta.in_dialog && meta.in_preview);
     assert!(meta.in_global_search && meta.in_sidebar && meta.in_dashboard);
+}
+
+/// A11: the link label is `title_field` only while the DocType's
+/// `show_title_field_in_link` flag is on; otherwise the picker uses `name`.
+#[cfg(feature = "native")]
+#[test]
+fn link_label_field_honours_show_title_field_in_link() {
+    let mut meta = crate::registry::DoctypeMeta::new("LinkTarget", "Test").title_field("label");
+    assert_eq!(meta.link_label_field(), "label");
+    assert_eq!(
+        DynMeta::from_serde_meta(&meta)
+            .expect("mirror parses")
+            .link_label_field(),
+        "label"
+    );
+
+    meta.show_title_field_in_link = false;
+    assert_eq!(meta.link_label_field(), "name");
+    assert_eq!(
+        DynMeta::from_serde_meta(&meta)
+            .expect("mirror parses")
+            .link_label_field(),
+        "name",
+        "the wire mirror must not re-enable the title"
+    );
+
+    // No declared title always falls back to the name.
+    let meta = crate::registry::DoctypeMeta::new("LinkTarget", "Test");
+    assert_eq!(meta.link_label_field(), "name");
 }

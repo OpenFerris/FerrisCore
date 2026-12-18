@@ -20,10 +20,18 @@ pub fn error_response(e: Error) -> Response {
         | Error::Workflow(ferris_core::WorkflowError::NotFound(_))
         | Error::Email(ferris_core::EmailError::NotFound(_))
         | Error::Tenant(ferris_core::error::TenantError::NotFound(_)) => StatusCode::NOT_FOUND,
+        Error::Validation(ferris_core::ValidationError::LinkNotFound { .. }) => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
         Error::Validation(_) | Error::Authz(ferris_core::AuthzError::InvalidPolicy(_)) => {
             StatusCode::BAD_REQUEST
         }
-        Error::Document(ferris_core::DocumentError::AlreadyExists { .. })
+        Error::Document(
+            ferris_core::DocumentError::AlreadyExists { .. }
+            | ferris_core::DocumentError::InvalidTransition { .. }
+            | ferris_core::DocumentError::VersionConflict { .. }
+            | ferris_core::DocumentError::IdempotencyConflict { .. },
+        )
         | Error::Workflow(ferris_core::WorkflowError::AlreadyExists(_))
         | Error::Tenant(ferris_core::error::TenantError::AlreadyExists(_))
         | Error::Schema(ferris_core::SchemaError::DuplicateField { .. }) => StatusCode::CONFLICT,
@@ -43,10 +51,25 @@ pub fn error_response(e: Error) -> Response {
             ferris_core::DocumentError::SingleNotCreatable { .. }
             | ferris_core::DocumentError::SingleNotDeletable { .. },
         ) => StatusCode::METHOD_NOT_ALLOWED,
+        // A Virtual DocType provider is an upstream: one that fails is a bad
+        // gateway, and one that outlived its call deadline is a gateway timeout.
+        // Either way the caller may retry, and the guest never blocks the
+        // server.
+        Error::Document(
+            ferris_core::DocumentError::VirtualDoctypeProviderFailed { .. }
+            | ferris_core::DocumentError::VirtualFieldProviderFailed { .. },
+        ) => StatusCode::BAD_GATEWAY,
+        Error::Document(ferris_core::DocumentError::VirtualDoctypeProviderTimeout { .. }) => {
+            StatusCode::GATEWAY_TIMEOUT
+        }
         // A call that ran out of time (a plugin method that hit its WASM
         // deadline, a job timeout surfaced through an RPC) is a gateway
         // timeout, not a defect in the request: the caller may retry it.
         Error::Job(ferris_core::JobError::Timeout) => StatusCode::GATEWAY_TIMEOUT,
+        // A resource that is momentarily occupied (a plugin re-entering its own
+        // busy instance) is retryable, but not a bad gateway: the service is
+        // unavailable for this call right now.
+        Error::Job(ferris_core::JobError::Busy(_)) => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     let label = status
@@ -71,13 +94,11 @@ pub fn error_response(e: Error) -> Response {
     };
     let mut response = (status, Json(ApiError::new(label, message))).into_response();
 
-    // Add WWW-Authenticate header for 401 responses. Both values are static,
-    // so `from_static` builds them without a fallible parse.
+    // A 401 is per-request: never let a proxy or the browser cache it. There is
+    // no `WWW-Authenticate` challenge: the browser credential is a session
+    // cookie and the API credential is the `token` scheme, neither of which is
+    // an HTTP authentication scheme a client can negotiate from this response.
     if status == StatusCode::UNAUTHORIZED {
-        response.headers_mut().insert(
-            axum::http::header::WWW_AUTHENTICATE,
-            axum::http::HeaderValue::from_static("Bearer"),
-        );
         response.headers_mut().insert(
             axum::http::header::CACHE_CONTROL,
             axum::http::HeaderValue::from_static("no-store"),
@@ -85,4 +106,40 @@ pub fn error_response(e: Error) -> Response {
     }
 
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferris_core::ValidationError;
+
+    /// A body that names a document which does not exist is syntactically fine
+    /// but unprocessable: it maps to 422, while the generic validation family
+    /// stays 400.
+    #[test]
+    fn a_missing_link_is_unprocessable_entity() {
+        let response = error_response(Error::Validation(ValidationError::LinkNotFound {
+            doctype: "Order".into(),
+            field: "customer".into(),
+            target: "Customer".into(),
+            value: "MISSING".into(),
+        }));
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let response = error_response(Error::Validation(ValidationError::Field {
+            field: "qty".into(),
+            message: "bad".into(),
+        }));
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// A momentarily occupied resource is retryable: `503`, never a `500` or a
+    /// misleading `404`.
+    #[test]
+    fn a_busy_resource_is_retryable_service_unavailable() {
+        let response = error_response(Error::Job(ferris_core::JobError::Busy(
+            "plugin re-entered its own instance".into(),
+        )));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
 }

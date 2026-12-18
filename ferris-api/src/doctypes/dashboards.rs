@@ -47,6 +47,11 @@ pub fn dashboard_layout_meta() -> DoctypeMeta {
             with_label(field("app_owner", "Data"), "App Owner"),
             with_label(field("dashboard", "Data"), "Dashboard"),
             with_label(field("widgets", "Code"), "Widgets"),
+            with_label(field("mobile_widgets", "Code"), "Mobile Widgets"),
+            // The stage contract the row was saved with. Rows without the
+            // current version are ignored in favour of the seed (the 48-column
+            // layouts cannot be mapped to the 64×36 stage).
+            with_label(field("stage", "Int"), "Stage"),
             // The board override (`DashboardConfig` JSON: background, gap,
             // padding, chrome flags). Absent or `{}` means the dashboard
             // declares no override and the Desk's global default alone applies.

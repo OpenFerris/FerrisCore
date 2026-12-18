@@ -1,8 +1,18 @@
 use super::*;
 
+/// One workflow plus the app that owns it, when it came from a bundle.
+///
+/// Native registrations (`#[workflow]` or a direct `register`) have no owner and
+/// win over an app: a bundle cannot replace a workflow the Rust host installed.
+#[derive(Debug, Clone)]
+struct RegisteredWorkflow {
+    workflow: Workflow,
+    owner: Option<String>,
+}
+
 /// Registry of workflows keyed by doctype.
 pub struct WorkflowEngine {
-    workflows: RwLock<HashMap<String, Workflow>>,
+    workflows: RwLock<HashMap<String, RegisteredWorkflow>>,
     listeners: RwLock<Vec<std::sync::Arc<WorkflowListener>>>,
 }
 
@@ -108,7 +118,19 @@ impl WorkflowEngine {
         }
     }
 
+    /// Install one workflow in a test or standalone engine.
+    ///
+    /// Production code writes the `Workflow` DocType and reloads the cache;
+    /// this first-wins helper is kept for the unit tests that drive a local
+    /// [`WorkflowEngine`] without a database.
+    ///
+    /// # Errors
+    ///
+    /// [`ferris_core::WorkflowError::InvalidDefinition`] for a malformed
+    /// definition, or `AlreadyExists` when the DocType already has one.
+    #[cfg(test)]
     pub fn register(&self, workflow: Workflow) -> Result<()> {
+        workflow.validate()?;
         // DOC15: the check and the insert happen under **one** write guard, via
         // `entry`. A read-guard `contains_key` followed by a write-guard
         // `insert` would let two concurrent registrations of the same doctype
@@ -123,19 +145,144 @@ impl WorkflowEngine {
                 )));
             }
             std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(workflow);
+                slot.insert(RegisteredWorkflow {
+                    workflow,
+                    owner: None,
+                });
             }
         }
         drop(workflows);
         Ok(())
     }
 
+    /// Install or replace the complete workflow set of one app.
+    ///
+    /// An app bundle is applied at boot and on every `ferris migrate`; a
+    /// re-apply must update the app's own workflows and remove the ones the
+    /// bundle no longer declares. A workflow owned by another app, or a native
+    /// registration, is never replaced: the conflict is returned before any
+    /// entry changes.
+    ///
+    /// Returns how many workflows the bundle installed.
+    ///
+    /// Test-only: production uses [`Self::replace_all`] after loading the
+    /// `Workflow` DocType rows.
+    ///
+    /// # Errors
+    ///
+    /// [`ferris_core::WorkflowError::InvalidDefinition`] when the owner is
+    /// empty, a definition is malformed or two files target the same DocType;
+    /// `AlreadyExists` when a DocType is owned by another app or by native code.
+    #[cfg(test)]
+    pub fn replace_owner(&self, owner: &str, workflows: Vec<Workflow>) -> Result<usize> {
+        let owner = owner.trim();
+        if owner.is_empty() {
+            return Err(Error::Workflow(
+                ferris_core::WorkflowError::InvalidDefinition(
+                    "an app workflow needs a non-empty owner".to_string(),
+                ),
+            ));
+        }
+
+        // Validate and index first: a bad file must not leave half the set
+        // installed, and two files cannot target the same doctype.
+        let mut next: HashMap<String, Workflow> = HashMap::with_capacity(workflows.len());
+        for workflow in workflows {
+            workflow.validate()?;
+            let doctype = workflow.doctype.clone();
+            if next.insert(doctype.clone(), workflow).is_some() {
+                return Err(Error::Workflow(
+                    ferris_core::WorkflowError::InvalidDefinition(format!(
+                        "workflow for `{doctype}` is declared twice in app `{owner}`"
+                    )),
+                ));
+            }
+        }
+
+        let mut registered = self.workflows.write();
+        for (doctype, _) in &next {
+            if let Some(existing) = registered.get(doctype)
+                && existing.owner.as_deref() != Some(owner)
+            {
+                return Err(Error::Workflow(ferris_core::WorkflowError::AlreadyExists(
+                    doctype.clone(),
+                )));
+            }
+        }
+
+        registered.retain(|doctype, registered| {
+            registered.owner.as_deref() != Some(owner) || next.contains_key(doctype)
+        });
+        let installed = next.len();
+        for (doctype, workflow) in next {
+            registered.insert(
+                doctype,
+                RegisteredWorkflow {
+                    workflow,
+                    owner: Some(owner.to_string()),
+                },
+            );
+        }
+        Ok(installed)
+    }
+
+    /// The app that owns `doctype`'s workflow, or `None` for a native one.
+    #[cfg(test)]
+    #[must_use]
+    pub fn owner_of(&self, doctype: &str) -> Option<String> {
+        self.workflows
+            .read()
+            .get(doctype)
+            .and_then(|registered| registered.owner.clone())
+    }
+
+    /// Replace the entire workflow registry with `workflows`.
+    ///
+    /// Every entry is validated before the map is touched; the replacement is
+    /// performed under a single write guard.
+    pub fn replace_all(&self, workflows: Vec<Workflow>) -> Result<usize> {
+        // Validate first, so a bad definition never partially replaces the map.
+        let mut next: HashMap<String, Workflow> = HashMap::with_capacity(workflows.len());
+        for workflow in workflows {
+            workflow.validate()?;
+            let doctype = workflow.doctype.clone();
+            if next.insert(doctype.clone(), workflow).is_some() {
+                return Err(Error::Workflow(
+                    ferris_core::WorkflowError::InvalidDefinition(format!(
+                        "workflow for `{doctype}` is declared twice"
+                    )),
+                ));
+            }
+        }
+        let count = next.len();
+        let mut registered = self.workflows.write();
+        registered.clear();
+        for (doctype, workflow) in next {
+            registered.insert(
+                doctype,
+                RegisteredWorkflow {
+                    workflow,
+                    owner: None,
+                },
+            );
+        }
+        drop(registered);
+        Ok(count)
+    }
+
     pub fn get(&self, doctype: &str) -> Option<Workflow> {
-        self.workflows.read().get(doctype).cloned()
+        self.workflows
+            .read()
+            .get(doctype)
+            .map(|registered| registered.workflow.clone())
     }
 
     pub fn list(&self) -> Vec<Workflow> {
-        self.workflows.read().values().cloned().collect()
+        self.workflows
+            .read()
+            .values()
+            .map(|registered| registered.workflow.clone())
+            .collect()
     }
 
     /// Apply an action to a doctype's workflow.

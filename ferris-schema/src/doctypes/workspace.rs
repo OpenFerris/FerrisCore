@@ -42,7 +42,7 @@ fn workspace_role(role: &str) -> RolePermission {
 #[must_use]
 pub fn workspace_meta() -> DoctypeMeta {
     DoctypeMeta::new("Workspace", BUILD_MODULE)
-        .description("A Desk workspace: a group of links, shortcuts and dashboards.")
+        .description("A Desk workspace: its sidebar links and the native dashboard it opens.")
         .title_field("label")
         .sort("modified", "desc")
         .allow_rename()
@@ -61,6 +61,8 @@ pub fn workspace_meta() -> DoctypeMeta {
 /// Only the layout-only breaks are missing; see [`workspace_meta`].
 fn workspace_fields() -> Vec<FieldMeta> {
     vec![
+        FieldMeta::tab_break("tab_workspace").label("Workspace"),
+        FieldMeta::section_break("section_identity").label("Identity"),
         // Identity and destination.
         FieldMeta::data("label")
             .label("Name")
@@ -71,8 +73,8 @@ fn workspace_fields() -> Vec<FieldMeta> {
         // framework emits and that is not in Frappe's list either, so with the allowlist enforced it would now be rejected at
         // registration. The value is a plain icon name, hence `Data`.
         FieldMeta::data("icon").label("Icon"),
-        FieldMeta::data("title").label("Title").required().in_list_view(),
-        FieldMeta::float("sequence_id").label("Sequence Id"),
+        FieldMeta::data("title").label("Title").in_list_view(),
+        FieldMeta::int("sequence_id").label("Sequence Id"),
         FieldMeta::data("for_user").label("For User"),
         FieldMeta::link("parent_page", "Workspace").label("Parent Page"),
         FieldMeta::link("module", "Module Def")
@@ -84,7 +86,15 @@ fn workspace_fields() -> Vec<FieldMeta> {
                 "The module this workspace belongs to. Decides which module's dock \
                  entry and sidebar it appears under.",
             ),
+        // Native dashboard rendered by this workspace (optional id, not a Link).
+        FieldMeta::data("dashboard").label("Dashboard"),
+        // Grid folder this workspace icon lands in (a `Folder` row name).
+        FieldMeta::data("folder").label("Folder"),
+        // Owning app when seeded from a fixture; empty for built-in/operator rows.
+        FieldMeta::data("app").label("App").hidden(),
         // Workspace vs. a plain link tile.
+        FieldMeta::tab_break("tab_content").label("Content"),
+        FieldMeta::section_break("section_links").label("Links"),
         FieldMeta::select("type", "Workspace\nLink\nURL")
             .label("Type")
             .default_value("Workspace")
@@ -129,12 +139,14 @@ fn workspace_fields() -> Vec<FieldMeta> {
 /// (`Has Role`) list.
 fn workspace_child_fields() -> Vec<FieldMeta> {
     vec![
-        FieldMeta::table("number_cards", "Workspace Number Card").label("Number Cards"),
-        FieldMeta::table("charts", "Workspace Chart").label("Charts"),
-        FieldMeta::table("shortcuts", "Workspace Shortcut").label("Shortcuts"),
+        FieldMeta::tab_break("tab_items").label("Items"),
+        FieldMeta::section_break("section_items").label("Workspace Items"),
         FieldMeta::table("links", "Workspace Link").label("Links"),
-        FieldMeta::table("quick_lists", "Workspace Quick List").label("Quick Lists"),
-        FieldMeta::table("custom_blocks", "Workspace Custom Block").label("Custom Blocks"),
+        FieldMeta::tab_break("tab_default_link").label("Default Link"),
+        FieldMeta::section_break("section_default_links").label("Default Links"),
+        FieldMeta::table("default_links", "Workspace Default Link").label("Default Links"),
+        FieldMeta::tab_break("tab_permissions").label("Permissions"),
+        FieldMeta::section_break("section_roles").label("Roles"),
         FieldMeta::table("roles", "Has Role").label("Roles"),
     ]
 }
@@ -148,6 +160,7 @@ pub fn workspace_link_meta() -> DoctypeMeta {
     DoctypeMeta::new("Workspace Link", BUILD_MODULE)
         .description("One link or card break in a workspace.")
         .child_table()
+        .field(FieldMeta::section_break("section_details").label("Details"))
         .field(
             FieldMeta::select("type", "Link\nCard Break")
                 .label("Type")
@@ -169,7 +182,7 @@ pub fn workspace_link_meta() -> DoctypeMeta {
                 .default_value("0"),
         )
         .field(
-            FieldMeta::select("link_type", "DocType\nPage\nReport")
+            FieldMeta::select("link_type", "DocType\nPage\nReport\nURL")
                 .label("Link Type")
                 .in_list_view(),
         )
@@ -178,9 +191,19 @@ pub fn workspace_link_meta() -> DoctypeMeta {
                 .label("Link To")
                 .in_list_view(),
         )
+        .field(FieldMeta::data("url").label("URL").options("URL"))
+        .field(FieldMeta::code("filters").label("Filters").options("JSON"))
         .field(FieldMeta::link("doctype_layout", "DocType Layout").label("DocType Layout"))
         .field(FieldMeta::data("dependencies").label("Dependencies"))
         .field(FieldMeta::link("only_for", "Country").label("Only for"))
+        .field(
+            FieldMeta::table_multi_select("roles", "Role")
+                .label("Roles")
+                .description(
+                    "Only show this link to users holding one of these roles. \
+                     Leave it empty to show it to everyone.",
+                ),
+        )
         .field(
             FieldMeta::check("onboard")
                 .label("Onboard")
@@ -199,136 +222,30 @@ pub fn workspace_link_meta() -> DoctypeMeta {
         )
 }
 
-/// The `Workspace Shortcut` child table: a shortcut tile.
+/// The `Workspace Default Link` child table: which link a workspace opens for a
+/// role when the user enters it.
 ///
-/// Frappe's `desk/doctype/workspace_shortcut`.
+/// Rows are evaluated in order: the first row whose `role` the viewer holds
+/// wins, then a row with no role (everyone), and finally the workspace
+/// dashboard. `link` is the target of one of the workspace's own links (its
+/// route or URL) or the literal `dashboard`.
 #[must_use]
-pub fn workspace_shortcut_meta() -> DoctypeMeta {
-    DoctypeMeta::new("Workspace Shortcut", BUILD_MODULE)
-        .description("One shortcut tile in a workspace.")
+pub fn workspace_default_link_meta() -> DoctypeMeta {
+    DoctypeMeta::new("Workspace Default Link", BUILD_MODULE)
+        .description("The link a workspace opens for a role when it is entered.")
         .child_table()
         .field(
-            FieldMeta::select("type", "DocType\nReport\nPage\nDashboard\nURL")
-                .label("Type")
+            FieldMeta::link("role", "Role")
+                .label("Role")
+                .description("Leave it empty to apply to everyone."),
+        )
+        .field(
+            FieldMeta::data("link")
+                .label("Link")
                 .required()
-                .in_list_view(),
+                .description(
+                    "The target of one of this workspace's links (its route or URL), \
+                     or `dashboard` for the workspace dashboard.",
+                ),
         )
-        .field(
-            FieldMeta::dynamic_link("link_to", "type")
-                .label("Link To")
-                .in_list_view(),
-        )
-        .field(FieldMeta::data("url").label("URL").in_list_view())
-        .field(
-            FieldMeta::select(
-                "doc_view",
-                "\nList\nReport Builder\nDashboard\nTree\nNew\nCalendar\nKanban\nImage",
-            )
-            .label("DocType View")
-            .in_list_view()
-            .description("Which view of the associated DocType should this shortcut take you to?"),
-        )
-        .field(FieldMeta::link("kanban_board", "Kanban Board").label("Kanban Board"))
-        .field(
-            FieldMeta::data("label")
-                .label("Label")
-                .required()
-                .in_list_view(),
-        )
-        .field(FieldMeta::data("icon").label("Icon"))
-        .field(FieldMeta::link("restrict_to_domain", "Domain").label("Restrict to Domain"))
-        .field(
-            FieldMeta::link("report_ref_doctype", "DocType")
-                .label("Report Ref DocType")
-                .read_only(),
-        )
-        .field(
-            FieldMeta::code("stats_filter")
-                .label("Count Filter")
-                .options("JSON"),
-        )
-        .field(FieldMeta::new("color", "Color").label("Color"))
-        .field(
-            FieldMeta::data("format")
-                .label("Format")
-                .description("For example: {} Open"),
-        )
-}
-
-/// The `Workspace Chart` child table: a dashboard chart shown in a workspace.
-///
-/// Frappe's `desk/doctype/workspace_chart`.
-#[must_use]
-pub fn workspace_chart_meta() -> DoctypeMeta {
-    DoctypeMeta::new("Workspace Chart", BUILD_MODULE)
-        .description("A dashboard chart shown in a workspace.")
-        .child_table()
-        .field(
-            FieldMeta::link("chart_name", "Dashboard Chart")
-                .label("Chart Name")
-                .required()
-                .in_list_view(),
-        )
-        .field(FieldMeta::data("label").label("Label").in_list_view())
-}
-
-/// The `Workspace Number Card` child table: a number card shown in a workspace.
-///
-/// Frappe's `desk/doctype/workspace_number_card`.
-#[must_use]
-pub fn workspace_number_card_meta() -> DoctypeMeta {
-    DoctypeMeta::new("Workspace Number Card", BUILD_MODULE)
-        .description("A number card shown in a workspace.")
-        .child_table()
-        .field(
-            FieldMeta::link("number_card_name", "Number Card")
-                .label("Number Card Name")
-                .required()
-                .in_list_view(),
-        )
-        .field(FieldMeta::data("label").label("Label").in_list_view())
-}
-
-/// The `Workspace Quick List` child table: a filtered list shown in a workspace.
-///
-/// Frappe's `desk/doctype/workspace_quick_list`.
-#[must_use]
-pub fn workspace_quick_list_meta() -> DoctypeMeta {
-    DoctypeMeta::new("Workspace Quick List", BUILD_MODULE)
-        .description("A filtered list shown in a workspace.")
-        .child_table()
-        .field(
-            FieldMeta::link("document_type", "DocType")
-                .label("DocType")
-                .required()
-                .in_list_view(),
-        )
-        .field(
-            FieldMeta::data("label")
-                .label("Label")
-                .required()
-                .in_list_view(),
-        )
-        .field(
-            FieldMeta::code("quick_list_filter")
-                .label("Quick List Filter")
-                .options("JSON")
-                .in_list_view(),
-        )
-}
-
-/// The `Workspace Custom Block` child table: a custom HTML block.
-///
-/// Frappe's `desk/doctype/workspace_custom_block`.
-#[must_use]
-pub fn workspace_custom_block_meta() -> DoctypeMeta {
-    DoctypeMeta::new("Workspace Custom Block", BUILD_MODULE)
-        .description("A custom HTML block shown in a workspace.")
-        .child_table()
-        .field(
-            FieldMeta::link("custom_block_name", "Custom HTML Block")
-                .label("Custom Block Name")
-                .in_list_view(),
-        )
-        .field(FieldMeta::data("label").label("Label").in_list_view())
 }

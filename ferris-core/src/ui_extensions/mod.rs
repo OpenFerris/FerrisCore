@@ -8,8 +8,8 @@
 //! Widgets are a two-level contract (Fase 3):
 //!
 //! - a **`WidgetDefSpec`** is a reusable *definition* an app publishes to the
-//!   global catalog (`widget-def` in `describe()`), with the parameters it
-//!   accepts;
+//!   global catalog (`Widget` DocType rows seeded by fixtures), with the
+//!   parameters it accepts;
 //! - a **`WidgetInstanceSpec`** is one *placement* of a definition inside a
 //!   dashboard, carrying its own parameter values and grid span. References
 //!   are `owner.name` (or bare `name` for the dashboard's own app), so any

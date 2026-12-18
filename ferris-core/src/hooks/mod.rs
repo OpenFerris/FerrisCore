@@ -4,4 +4,7 @@ mod registry;
 mod tests;
 
 pub use point::{DocStatus, HookPoint};
-pub use registry::{DocumentHook, Hook, HookContext, HookFn, HookRegistry, SUPPRESS_EVENTS_KEY};
+pub use registry::{
+    ALL_DOCTYPES, DocumentHook, Hook, HookContext, HookFn, HookRegistry, JUST_INSERTED_KEY,
+    SUPPRESS_EVENTS_KEY,
+};

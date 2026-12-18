@@ -2,7 +2,7 @@ use super::models::{
     AppsConfig, AuthConfig, Config, DatabaseConfig, DatabaseType, EmailConfig, FeatureFlags,
     FilesConfig, JobsConfig, LogFormat, LogOutput, LoggingConfig, OAuthConfig, QueueConfig,
     RealtimeConfig, RedisConfig, SchedulerConfig, SearchConfig, SecretsConfig, ServerConfig,
-    SslMode, StorageBackend, TelemetryConfig, default_roles,
+    SslMode, StorageBackend, TelemetryConfig, default_roles, default_slow_query_ms,
 };
 use crate::error::{ConfigError, Result};
 use figment::Figment;
@@ -103,6 +103,7 @@ impl Default for DatabaseConfig {
             connect_timeout_secs: 10,
             idle_timeout_secs: 600,
             max_lifetime_secs: 1800,
+            slow_query_ms: default_slow_query_ms(),
             ssl_mode: SslMode::Prefer,
             schema: Some("public".into()),
         }
@@ -144,20 +145,19 @@ impl Default for ServerConfig {
 impl Default for AuthConfig {
     fn default() -> Self {
         Self {
-            jwt_secret: None,
-            jwt_expiry_hours: 24,
-            refresh_expiry_days: 30,
             password_min_length: 8,
             password_require_uppercase: true,
             password_require_lowercase: true,
             password_require_numbers: true,
             password_require_symbols: false,
+            password_min_score: 0,
             max_login_attempts: 5,
             lockout_duration_minutes: 15,
-            mfa_enabled: false,
             mfa_issuer: "Ferris".into(),
             session_timeout_minutes: 60,
+            session_idle_timeout_minutes: 30,
             max_sessions_per_user: 5,
+            require_email_verification: false,
             oauth: OAuthConfig::default(),
         }
     }

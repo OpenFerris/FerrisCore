@@ -2,7 +2,7 @@
 //! affordance.
 
 use super::*;
-use crate::meta_types::{DynField, DynIndex, DynMeta, DynPermissionRule};
+use crate::meta_types::{DynField, DynIndex, DynMeta, DynPermissionRule, NamingType};
 
 fn meta_with(flags: &[(&str, bool)]) -> DynMeta {
     let mut m = DynMeta {
@@ -50,6 +50,39 @@ fn list_shows_only_declared_columns() {
     // `creation` comes along as a timestamp. `modified` is left to the
     // table's own fixed column.
     assert_eq!(names, vec!["name", "status", "creation"]);
+}
+
+/// A `Field`-named doctype paints its identifier through the field that mints
+/// it, not twice. When that field is the visible column, the implicit `name`
+/// column is redundant; when it is not visible, `name` is the only identifier
+/// left and must stay.
+#[test]
+fn a_visible_field_naming_column_replaces_the_implicit_name() {
+    let with_code = DynMeta {
+        name: "Client".into(),
+        fields: vec![field("code", true), field("title", false)],
+        naming_type: Some(NamingType::Field),
+        naming_field: Some("code".into()),
+        ..Default::default()
+    };
+    let names: Vec<String> = list_columns(&with_code)
+        .into_iter()
+        .map(|c| c.fieldname)
+        .collect();
+    assert_eq!(names, vec!["code", "creation"]);
+
+    let code_hidden = DynMeta {
+        name: "Client".into(),
+        fields: vec![field("code", false), field("title", false)],
+        naming_type: Some(NamingType::Field),
+        naming_field: Some("code".into()),
+        ..Default::default()
+    };
+    let names: Vec<String> = list_columns(&code_hidden)
+        .into_iter()
+        .map(|c| c.fieldname)
+        .collect();
+    assert_eq!(names, vec!["name", "creation"]);
 }
 
 /// An index says the app queries these fields, which is reason enough to
@@ -141,17 +174,30 @@ fn filter_fields_cover_every_stored_field_not_just_the_list_view() {
         .collect();
     assert_eq!(
         names,
-        vec![
-            "name",
-            "subject",
-            "status",
-            "owner",
-            "docstatus",
-            "creation",
-            "modified"
-        ]
+        vec!["name", "subject", "status", "owner", "creation", "modified"]
     );
     assert!(!names.contains(&"details".to_string()));
+    // A non-submittable doctype has no lifecycle, so `docstatus` is not offered.
+    assert!(!names.contains(&"docstatus".to_string()));
+}
+
+/// `docstatus` is a filter target only when the doctype declares a lifecycle.
+#[test]
+fn filter_fields_include_docstatus_for_a_submittable_doctype() {
+    let meta = DynMeta {
+        name: "Sales Invoice".into(),
+        is_submittable: true,
+        ..Default::default()
+    };
+
+    let names: Vec<String> = filter_fields(&meta)
+        .into_iter()
+        .map(|c| c.fieldname)
+        .collect();
+    assert_eq!(
+        names,
+        vec!["name", "owner", "docstatus", "creation", "modified"]
+    );
 }
 
 /// A doctype that declares one of the engine fields keeps its own label,

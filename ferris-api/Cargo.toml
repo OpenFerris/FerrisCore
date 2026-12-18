@@ -17,6 +17,7 @@ ferris-db = { path = "../ferris-db" }
 ferris-auth = { path = "../ferris-auth" }
 ferris-schema = { path = "../ferris-schema" }
 ferris-document = { path = "../ferris-document" }
+rust_decimal = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
@@ -25,7 +26,10 @@ tokio-stream = { workspace = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }
 axum = { workspace = true }
+axum-login = { workspace = true }
+tower-sessions = { workspace = true }
 uuid = { workspace = true }
+urlencoding = "2.1.3"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
@@ -33,3 +37,4 @@ tower = { version = "0.5", features = ["util"] }
 # provider's token/userinfo endpoints (AGENTS §4: the only sanctioned way to
 # exercise an external HTTP dependency).
 wiremock = "0.6"
+time = "0.3"

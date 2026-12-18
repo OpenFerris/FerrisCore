@@ -66,7 +66,14 @@ impl DeskSidebarEntry {
     }
 }
 
-/// A workspace (sidebar section) with its links, in display order.
+/// A workspace (sidebar section) with its links and page blocks, in display
+/// order.
+///
+/// The fields past `items` are additive: a `/api/modules` response from before
+/// the workspace page shipped still deserializes (every field defaults), and a
+/// client that does not know about blocks ignores them. They exist so the same
+/// document can answer both the sidebar feed and the page/management endpoints
+/// without a second, drifting shape.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeskModule {
     pub name: String,
@@ -78,6 +85,84 @@ pub struct DeskModule {
     pub icon: Option<String>,
     #[serde(default)]
     pub items: Vec<DeskSidebarEntry>,
+    /// Shipped by an app: `POST /api/workspace/{name}/reset` reapplies its
+    /// declaration. A standard page cannot be deleted through the generic
+    /// resource route.
+    #[serde(default)]
+    pub standard: bool,
+    /// Served to every signed-in user the workspace's roles admit.
+    #[serde(default)]
+    pub public: bool,
+    /// Private page owned by one user; `None` when the page is shared.
+    #[serde(default)]
+    pub for_user: Option<String>,
+    /// Declared display order (`Workspace.sequence_id`); lower comes first.
+    #[serde(default)]
+    pub sequence_id: i64,
+    /// `Workspace.is_hidden`: addressable by name, left out of the feed.
+    #[serde(default)]
+    pub hidden: bool,
+    /// `Workspace.type`: `Workspace`, `Link` or `URL`.
+    #[serde(default)]
+    pub kind: String,
+    /// Parent page of a nested workspace (`Workspace.parent_page`).
+    #[serde(default)]
+    pub parent_page: Option<String>,
+    /// Roles allowed to see a non-public page (`Workspace.roles` / `Has Role`).
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Native dashboard id this workspace renders (optional).
+    #[serde(default)]
+    pub dashboard: Option<String>,
+    /// Route the workspace opens for this viewer (`Workspace Default Link`,
+    /// resolved by role). `None` means the workspace dashboard.
+    #[serde(default)]
+    pub default_route: Option<String>,
+    /// The page's child-table blocks.
+    #[serde(default)]
+    pub blocks: WorkspaceBlocks,
+}
+
+/// The child-table blocks of a workspace page, each list in display order.
+///
+/// One list per Frappe child table rather than one heterogeneous list: the
+/// tables have different columns and the Desk renders each block differently, so
+/// keeping them apart at the wire is what lets a client skip the ones it does
+/// not know.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceBlocks {
+    /// `Workspace Link` rows: link cards and their `Card Break` headers.
+    #[serde(default)]
+    pub links: Vec<WorkspaceBlock>,
+}
+
+/// One navigation link of a workspace.
+///
+/// A flat row carrying the columns `Workspace Link` uses, including the
+/// `link_type = URL` rows that replaced the old shortcut table. `kind` is the
+/// table's `type` column and travels as `"type"` on the wire.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceBlock {
+    #[serde(default)]
+    pub idx: i64,
+    #[serde(default, rename = "type", alias = "kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub link_type: Option<String>,
+    #[serde(default)]
+    pub link_to: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub filters: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 /// One icon on the desk grid, in the order the user arranged it.
@@ -438,6 +523,89 @@ mod tests {
         let back: DeskSidebarEntry = serde_json::from_value(json).expect("entry parses");
         assert_eq!(back.doctype.as_deref(), Some("Sales Order"));
         assert_eq!(back.label, "Sales order");
+    }
+
+    /// The workspace-page fields are additive: the `/api/modules` payload a
+    /// client from before the page shipped still deserializes, with every new
+    /// field at its neutral default. Breaking this would make an older Desk
+    /// ignore the whole feed over one missing key.
+    #[test]
+    fn a_module_without_the_page_fields_still_deserializes() {
+        let module: DeskModule = serde_json::from_str(
+            r#"{
+                "name": "sales",
+                "label": "Sales",
+                "module": "Selling",
+                "items": [{ "kind": "doctype", "label": "Sales Order", "doctype": "Sales Order" }]
+            }"#,
+        )
+        .expect("the pre-page shape parses");
+        assert!(!module.standard);
+        assert!(!module.public);
+        assert!(module.for_user.is_none());
+        assert_eq!(module.sequence_id, 0);
+        assert!(!module.hidden);
+        assert!(module.parent_page.is_none());
+        assert!(module.roles.is_empty());
+        assert_eq!(module.blocks, WorkspaceBlocks::default());
+    }
+
+    /// A page round-trips with its flags and every block table, and the row's
+    /// `type` travels under the column name the child tables use.
+    #[test]
+    fn a_workspace_page_round_trips_with_its_blocks() {
+        let module = DeskModule {
+            name: "ops".into(),
+            label: "Operations".into(),
+            standard: true,
+            public: true,
+            sequence_id: 3,
+            kind: "Workspace".into(),
+            roles: vec!["Desk User".into()],
+            blocks: WorkspaceBlocks {
+                links: vec![
+                    WorkspaceBlock {
+                        idx: 1,
+                        kind: "Card Break".into(),
+                        label: "Management".into(),
+                        ..Default::default()
+                    },
+                    WorkspaceBlock {
+                        kind: "URL".into(),
+                        url: Some("https://wiki.test".into()),
+                        filters: Some(r#"{"status":"Open"}"#.into()),
+                        ..Default::default()
+                    },
+                ],
+            },
+            ..Default::default()
+        };
+
+        let body = serde_json::to_value(&module).expect("page serializes");
+        assert_eq!(
+            body["blocks"]["links"][0]["type"],
+            serde_json::json!("Card Break")
+        );
+        assert!(body["blocks"]["links"][0].get("kind").is_none());
+        // A block written in-process with the clearer name still parses.
+        let aliased: WorkspaceBlock = serde_json::from_value(serde_json::json!({
+            "kind": "Link", "label": "Tasks"
+        }))
+        .expect("the alias parses");
+        assert_eq!(aliased.kind, "Link");
+
+        let back: DeskModule = serde_json::from_value(body).expect("page parses back");
+        assert!(back.standard && back.public);
+        assert_eq!(back.sequence_id, 3);
+        assert_eq!(back.blocks.links.len(), 2);
+        assert_eq!(
+            back.blocks.links[1].url.as_deref(),
+            Some("https://wiki.test")
+        );
+        assert_eq!(
+            back.blocks.links[1].filters.as_deref(),
+            Some(r#"{"status":"Open"}"#)
+        );
     }
 
     /// The label is humanized by lowercasing every word after the first, which

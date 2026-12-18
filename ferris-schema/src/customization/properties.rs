@@ -66,6 +66,16 @@ pub(super) fn apply_field_property(field: &mut FieldMeta, property: &str, value:
             }
         }
         "options" => field.options = Some(value.to_string()),
+        // A `Link` picker's narrowing, in the list-filter grammar. An invalid
+        // stored row is dropped instead of applied: the write path refuses it,
+        // so this only covers a row edited straight in the database, and a
+        // filter the engine cannot parse must not reach the Desk as if it were
+        // in force.
+        "link_filters" => {
+            field.link_filters = crate::registry::normalize_link_filters(value, None)
+                .ok()
+                .filter(|canonical| canonical != "[]");
+        }
         "default" => field.default = Some(value.to_string()),
         "description" => field.description = Some(value.to_string()),
         "placeholder" => field.placeholder = Some(value.to_string()),
@@ -76,14 +86,73 @@ pub(super) fn apply_field_property(field: &mut FieldMeta, property: &str, value:
         "in_list_view" => field.in_list_view = parse_bool(value),
         "in_standard_filter" => field.in_standard_filter = parse_bool(value),
         "unique" => field.unique = parse_bool(value),
+        // ── Formatting and validation ───────────────────────────────────
+        "precision" => field.precision = parse_u8(value).map(|n| n.min(10)),
+        "max_length" => field.max_length = parse_u32(value),
+        "min_value" => field.min_value = none_when_empty(value),
+        "max_value" => field.max_value = none_when_empty(value),
+        "non_negative" => field.non_negative = parse_bool(value),
+        "width" => field.width = none_when_empty(value),
+        "print_width" => field.print_width = none_when_empty(value),
+        "length" => field.length = parse_u32(value),
+        "fetch_from" => field.fetch_from = none_when_empty(value),
+        "fetch_if_empty" => field.fetch_if_empty = parse_bool(value),
+        // ── Behaviour the Desk and the engine read ─────────────────────
+        "bold" => field.bold = parse_bool(value),
+        "allow_on_submit" => field.allow_on_submit = parse_bool(value),
+        "read_only_on_load" => field.read_only_on_load = parse_bool(value),
+        "no_copy" => field.no_copy = parse_bool(value),
+        "set_only_once" => field.set_only_once = parse_bool(value),
+        "search_index" => field.search_index = parse_bool(value),
+        "sort_options" => field.sort_options = parse_bool(value),
+        "in_global_search" => field.in_global_search = parse_bool(value),
+        "in_preview" => field.in_preview = parse_bool(value),
+        "in_filter" => field.in_filter = parse_bool(value),
+        "print_hide" => field.print_hide = parse_bool(value),
+        "report_hide" => field.report_hide = parse_bool(value),
+        "ignore_user_permissions" => field.ignore_user_permissions = parse_bool(value),
+        "ignore_xss_filter" => field.ignore_xss_filter = parse_bool(value),
+        "ignore_xss_filter_field" => field.ignore_xss_filter_field = parse_bool(value),
+        "convert_to_user_timezone" => field.convert_to_user_timezone = parse_bool(value),
+        "remember_last_selected_value" => field.remember_last_selected_value = parse_bool(value),
+        "hide_border" => field.hide_border = parse_bool(value),
+        "collapsible" => field.collapsible = parse_bool(value),
+        "collapsible_depends_on" => field.collapsible_depends_on = none_when_empty(value),
+        "mandatory_depends_on" => field.mandatory_depends_on = none_when_empty(value),
+        "read_only_depends_on" => field.read_only_depends_on = none_when_empty(value),
+        // ── Layout and access ───────────────────────────────────────────
+        // `columns` is the span of the field inside its section (1..=4 in the
+        // Desk's grid); a value outside the rendered range is clamped rather
+        // than stored and ignored.
+        "columns" => {
+            field.columns = parse_u8(value)
+                .map(|n| n.clamp(1, 4))
+                .unwrap_or(field.columns)
+        }
+        // `permlevel` is how the engine hides a field from a caller; `mask`
+        // redacts its value. The API additionally requires System Manager to
+        // write either one.
+        "permlevel" => {
+            field.permlevel = parse_u8(value).map(|n| n.min(9)).unwrap_or(field.permlevel)
+        }
+        "mask" => field.mask = parse_bool(value),
         _ => {}
     }
+}
+
+fn parse_u8(value: &str) -> Option<u8> {
+    value.trim().parse::<u8>().ok()
+}
+
+fn parse_u32(value: &str) -> Option<u32> {
+    value.trim().parse::<u32>().ok()
 }
 
 pub(super) fn apply_doctype_property(meta: &mut DoctypeMeta, property: &str, value: &str) {
     let trimmed = value.trim();
     match property {
         "title_field" => meta.title_field = Some(value.to_string()),
+        "show_title_field_in_link" => meta.show_title_field_in_link = parse_bool(value),
         "search_fields" => {
             meta.search_fields = value
                 .split(',')
@@ -94,6 +163,9 @@ pub(super) fn apply_doctype_property(meta: &mut DoctypeMeta, property: &str, val
         "naming_series" => meta.naming_series = value.to_string(),
         "sort_field" => meta.sort_field = Some(value.to_string()),
         "sort_order" => meta.sort_order = Some(value.to_string()),
+        // Runtime opt-out of the document history. An absent property keeps
+        // the declaration's value (and therefore the `None`-means-true rule).
+        "track_changes" => meta.track_changes = Some(parse_bool(value)),
         "description" => meta.description = Some(value.to_string()),
         // `DoctypeMeta::date_field` is the field the calendar groups by
         // (`ferris-web`'s `CalendarView` reads it from the metadata). Applying
@@ -201,5 +273,62 @@ mod tests {
         let mut meta = field("Password");
         apply_field_property(&mut meta, "fieldtype", "Secret");
         assert_eq!(meta.fieldtype, "Secret");
+    }
+
+    /// The advanced properties the inspector exposes reach the field, and a
+    /// value outside the rendered range is clamped instead of stored and
+    /// ignored.
+    #[test]
+    fn advanced_properties_are_applied_and_bounded() {
+        let mut meta = field("Float");
+        apply_field_property(&mut meta, "precision", "3");
+        apply_field_property(&mut meta, "max_length", "120");
+        apply_field_property(&mut meta, "bold", "1");
+        apply_field_property(&mut meta, "allow_on_submit", "1");
+        apply_field_property(&mut meta, "fetch_from", "customer.tax_id");
+        apply_field_property(&mut meta, "columns", "9");
+        apply_field_property(&mut meta, "permlevel", "42");
+        apply_field_property(
+            &mut meta,
+            "mandatory_depends_on",
+            "eval:doc.status == 'open'",
+        );
+
+        assert_eq!(meta.precision, Some(3));
+        assert_eq!(meta.max_length, Some(120));
+        assert!(meta.bold);
+        assert!(meta.allow_on_submit);
+        assert_eq!(meta.fetch_from.as_deref(), Some("customer.tax_id"));
+        assert_eq!(meta.columns, 4, "the Desk grid has four columns");
+        assert_eq!(meta.permlevel, 9, "the engine has ten permission levels");
+        assert_eq!(
+            meta.mandatory_depends_on.as_deref(),
+            Some("eval:doc.status == 'open'")
+        );
+    }
+
+    #[test]
+    fn write_once_and_link_title_properties_apply() {
+        let mut field = field("Data");
+        apply_field_property(&mut field, "set_only_once", "1");
+        assert!(field.set_only_once);
+
+        let mut meta = DoctypeMeta::new("Probe", "test").title_field("title");
+        assert_eq!(meta.link_label_field(), "title");
+        apply_doctype_property(&mut meta, "show_title_field_in_link", "0");
+        assert!(!meta.show_title_field_in_link);
+        assert_eq!(meta.link_label_field(), "name");
+    }
+
+    #[test]
+    fn track_changes_property_opts_out_and_can_be_re_enabled() {
+        let mut meta = DoctypeMeta::new("Probe", "test");
+        assert!(meta.tracks_changes());
+
+        apply_doctype_property(&mut meta, "track_changes", "0");
+        assert!(!meta.tracks_changes());
+
+        apply_doctype_property(&mut meta, "track_changes", "1");
+        assert!(meta.tracks_changes());
     }
 }

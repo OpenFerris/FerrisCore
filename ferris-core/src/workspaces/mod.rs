@@ -37,8 +37,8 @@ pub use registry::{
 };
 pub use set::{WorkspaceRegistration, WorkspaceSet};
 pub use specs::{
-    AppWorkspaces, DEFAULT_FOLDER_ICON, FERRIS_FOLDER, WorkspaceFolderSpec, WorkspaceItemKind,
-    WorkspaceItemSpec, WorkspaceSpec, ferris_folder,
+    AppWorkspaces, DEFAULT_FOLDER_ICON, FERRIS_FOLDER, FERRIS_LOGO_SVG, WorkspaceFolderSpec,
+    WorkspaceItemKind, WorkspaceItemSpec, WorkspaceSpec, ferris_folder,
 };
 
 #[cfg(test)]

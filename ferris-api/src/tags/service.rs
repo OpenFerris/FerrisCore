@@ -184,7 +184,14 @@ pub async fn sync_document(db: &Db, doctype: &str, name: &str, tags: Option<&Val
     if doctype == TAG || doctype == TAG_LINK {
         return Ok(());
     }
-    let labels = parse_tags(tags);
+    // No `tags` value at all means the document has never carried one, so there
+    // can be no `Tag Link` row to reconcile; skip before the engine (and its
+    // table lookups) is built. An explicit clear arrives as `Some("")` or an
+    // empty array, which still reconciles below so stale links are dropped.
+    let Some(tags) = tags else {
+        return Ok(());
+    };
+    let labels = parse_tags(Some(tags));
     let engine = DocumentEngine::new(db.clone());
     for label in &labels {
         ensure_tag(&engine, label).await?;

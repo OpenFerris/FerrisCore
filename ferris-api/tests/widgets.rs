@@ -71,6 +71,10 @@ async fn seeding_upserts_and_an_admin_edit_survives_a_second_sync() {
     assert_eq!(app.widgets[0].params[0].name, "doctype");
     assert_eq!(app.widgets[0].params[0].value_type, "doctype");
     assert_eq!(app.widgets[0].events, vec!["refresh".to_string()]);
+    assert!(
+        app.widgets[0].visible_in_editor,
+        "a migrated widget is visible in the editor palette by default"
+    );
     assert_eq!(
         app.widgets[0]
             .style
@@ -133,5 +137,51 @@ async fn seeding_upserts_and_an_admin_edit_survives_a_second_sync() {
     assert_eq!(
         row.get("script").and_then(Value::as_str),
         Some("export const x = 2;")
+    );
+}
+
+/// An administrator can keep a widget out of the visual editor palette. The
+/// check lives on the `Widget` row, survives the seed sync even when the
+/// definition changes, and travels to the feed as `visible_in_editor: false`.
+#[tokio::test]
+async fn an_admin_hidden_widget_survives_a_seed_update() {
+    let pool = ferris_db::memory_db().await.expect("in-memory database");
+    ferris_schema::register_doctype(ferris_schema::doctypes::widget_meta());
+    ferris_schema::register_doctype(ferris_schema::doctypes::widget_param_meta());
+    let owner = "widget-hidden-test";
+    let name = "widget-hidden-test.sales-chart";
+    replace_widgets(owner, vec![def()]);
+    assert!(ferris_api::widgets::sync(&pool).await);
+
+    let meta = ferris_schema::get_doctype("Widget");
+    let mut ctx = ferris_document::EngineContext::new("Widget", "");
+    ctx.meta = meta.as_deref();
+    let mut admin = ferris_auth::User::system_user("admin@local".to_string(), "Admin".to_string());
+    admin.roles = vec!["System Manager".to_string()];
+    ctx.user = Some(admin);
+    ferris_document::DocumentEngine::new(pool.clone())
+        .update(
+            &ctx,
+            name,
+            ferris_core::value!({ "visible_in_editor": false }),
+        )
+        .await
+        .expect("the editor-visibility edit is written");
+
+    // A changed seed re-runs the migration but must leave the admin choice.
+    let mut changed = def();
+    changed.version = Some("2".into());
+    replace_widgets(owner, vec![changed]);
+    assert!(ferris_api::widgets::sync(&pool).await);
+    let apps = ferris_api::widgets::list_apps(&pool)
+        .await
+        .expect("the Widget rows are readable");
+    let app = apps
+        .iter()
+        .find(|app| app.owner == owner)
+        .expect("the seeded app");
+    assert!(
+        !app.widgets[0].visible_in_editor,
+        "a changed seed without an explicit visibility flag keeps the row hidden"
     );
 }

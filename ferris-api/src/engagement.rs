@@ -69,15 +69,49 @@ fn restrict<S: BuildHasher>(
 /// policy; a name that fails (denied, gone, or a metadata error) is dropped
 /// rather than answered — fail closed, because the alternative is an existence
 /// oracle with counts attached.
+///
+/// The checks run in bounded batches (8 at a time) instead of one after the
+/// other: a list page is up to 100 rows and each check is an independent read.
+/// The ambient user is captured before the spawn because
+/// `ferris_document::current_user` is a task-local, and a spawned task does not
+/// inherit it; every check re-scopes the same identity, so the permission
+/// decision is identical to the sequential loop's.
 async fn readable_names(pool: &Db, doctype: &str, names: HashSet<String>) -> HashSet<String> {
+    /// Enough parallelism to hide read latency without flooding a small pool.
+    const CONCURRENCY: usize = 8;
+
+    let user = ferris_document::current_user();
     let mut readable = HashSet::with_capacity(names.len());
-    for name in names {
-        match crate::store::ensure_readable(pool, doctype, &name).await {
-            Ok(()) => {
-                readable.insert(name);
-            }
-            Err(error) => {
-                tracing::debug!(%error, %name, %doctype, "engagement: skipping an unreadable docname");
+    // `JoinSet` rather than `futures::stream::buffer_unordered`: `ferris-api`
+    // does not depend on `futures`, and adding a crate for this one fan-out is
+    // not worth it.
+    let names: Vec<String> = names.into_iter().collect();
+    for chunk in names.chunks(CONCURRENCY) {
+        let mut tasks = tokio::task::JoinSet::new();
+        for name in chunk {
+            let pool = pool.clone();
+            let doctype = doctype.to_string();
+            let name = name.clone();
+            let user = user.clone();
+            tasks.spawn(async move {
+                let outcome = ferris_document::with_user(user, async {
+                    crate::store::ensure_readable(&pool, &doctype, &name).await
+                })
+                .await;
+                (name, doctype, outcome)
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok((name, _, Ok(()))) => {
+                    readable.insert(name);
+                }
+                Ok((name, doctype, Err(error))) => {
+                    tracing::debug!(%error, %name, %doctype, "engagement: skipping an unreadable docname");
+                }
+                Err(error) => {
+                    tracing::debug!(%error, %doctype, "engagement: a readability task failed");
+                }
             }
         }
     }

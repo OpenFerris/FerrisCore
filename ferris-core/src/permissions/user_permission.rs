@@ -256,12 +256,9 @@ mod tests {
         }
     }
 
-    /// The port is process-wide; a test that installs a source must not race
-    /// another one in the same binary.
-    static SERIALISE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    /// The port is process-wide; the suite shares one lock per binary.
     struct Installed {
-        _guard: std::sync::MutexGuard<'static, ()>,
+        _guard: crate::test_scope::ScopeGuard,
     }
 
     impl Drop for Installed {
@@ -271,9 +268,7 @@ mod tests {
     }
 
     fn install(rules: Vec<UserPermissionRule>) -> Installed {
-        let guard = SERIALISE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = crate::test_scope::lock();
         set_user_permission_source(Arc::new(Static(rules)));
         Installed { _guard: guard }
     }

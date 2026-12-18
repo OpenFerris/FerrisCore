@@ -64,7 +64,7 @@ impl DocumentEngine {
         if legal_hold_from_env() {
             return Err(legal_hold_error());
         }
-        let table = self.ensure_table(&ctx.doctype).await?;
+        let table = self.ensure_table_with(&ctx.doctype, ctx.meta).await?;
         self.ensure_runtime_tables().await?;
         // The side tables are created lazily, so only the ones that exist are
         // cleaned. Discovered before the transaction so a batch cascades the
@@ -85,7 +85,13 @@ impl DocumentEngine {
         {
             Ok(mut existing) => {
                 tx.commit().await?;
+                // Both post-delete points observe the committed removal:
+                // `OnTrash` is the historical Ferris name and `AfterDelete` is
+                // Frappe's `after_delete`. Running them here (not inside the
+                // transaction) matches the row's committed state, and a hook
+                // that re-enters the engine cannot resurrect an uncommitted row.
                 run_hooks(ctx, name, &mut existing, false, HookPoint::OnTrash).await?;
+                run_hooks(ctx, name, &mut existing, false, HookPoint::AfterDelete).await?;
                 Ok(())
             }
             Err(e) => {
@@ -98,7 +104,9 @@ impl DocumentEngine {
 
     /// [`Self::delete`] through an explicit [`WriteSink`] (`apply`'s open
     /// transaction, or the pool). Returns the deleted document so the caller
-    /// can run the `OnTrash` hook after the transaction commits.
+    /// can run the `OnTrash`/`AfterDelete` hooks after the transaction commits;
+    /// the batch path does exactly that, so a `data.apply-ops` delete is not
+    /// silent.
     pub(super) async fn delete_via(
         &self,
         sink: &mut WriteSink<'_>,
@@ -130,7 +138,11 @@ impl DocumentEngine {
         if legal_hold_from_env() {
             return Err(legal_hold_error());
         }
-        let (mut existing, owner_column) = read_row_via(sink, &ctx.doctype, name).await?;
+        // One shape for the whole operation: the read below and the child
+        // cascade at the end must agree on the same `Table` fields.
+        let shape = DocShape::resolve(&self.db, &ctx.doctype, sink.dialect(), ctx.meta).await?;
+        let (mut existing, owner_column) =
+            read_row_with_shape_via(sink, &shape, &ctx.doctype, name).await?;
 
         let status = existing
             .get("docstatus")
@@ -145,6 +157,23 @@ impl DocumentEngine {
             )));
         }
 
+        // B1: a workflow state without the `delete` capability refuses the
+        // delete, but the base Submitted block above is absolute and is never
+        // overridden by a capability.
+        if let Some(workflow) = crate::workflow::global_workflow_engine().get(&ctx.doctype) {
+            let state_name = existing
+                .get("workflow_state")
+                .and_then(Value::as_str)
+                .filter(|state| !state.is_empty())
+                .unwrap_or(workflow.initial_state.as_str());
+            if !workflow.allows(state_name, "delete") {
+                return Err(Error::Validation(ValidationError::Invalid(format!(
+                    "`{}` is not deletable from workflow state `{}`",
+                    ctx.doctype, state_name
+                ))));
+            }
+        }
+
         self.authorize(
             ctx,
             name,
@@ -152,6 +181,13 @@ impl DocumentEngine {
             Permission::Delete,
         )
         .await?;
+        // The owner/role decision says "may delete this DocType"; the stored
+        // row decides *which* row. Without this, a `User Permission` was a
+        // read-only illusion for deletes.
+        enforce_user_permission(ctx, &existing, Permission::Delete)?;
+        // The delete replaces the row it just read, so its `modified` is the
+        // version the client must still hold.
+        super::check_expected_version(ctx, &ctx.doctype, name, &existing)?;
         run_hooks(ctx, name, &mut existing, false, HookPoint::BeforeDelete).await?;
 
         // Only a cancelled document is booked evidence; its snapshot goes to
@@ -173,6 +209,22 @@ impl DocumentEngine {
                 doctype: ctx.doctype.clone(),
                 name: name.to_string(),
             }));
+        }
+        // The document is gone, so nothing may keep pointing at it: the child
+        // rows are unreachable without their parent and would resurface under a
+        // reused name. Same transaction, so a failed hook still rolls them back.
+        delete_children_via(sink, &shape, &ctx.doctype, name).await?;
+        if search::ready_for(&self.db, &ctx.doctype)
+            && let Err(error) = search::remove(sink, &ctx.doctype, name).await
+        {
+            // The row is gone either way; a stale index entry can only make a
+            // search return a name the SQL then fails to find.
+            tracing::warn!(
+                %error,
+                doctype = %ctx.doctype,
+                name,
+                "document deleted but still present in the full-text index"
+            );
         }
         for side in side_tables {
             // The cancelled document's history is the audit trail the tombstone

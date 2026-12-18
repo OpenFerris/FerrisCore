@@ -209,6 +209,49 @@ async fn sync_reconciles_and_remove_clears_links() {
     );
 }
 
+/// A document that carries no `tags` value never touches the tag tables: the
+/// hook runs on every save, and for the common untagged document the reconcile
+/// read would be the only work it did.
+#[tokio::test]
+async fn no_tags_value_skips_the_sync_entirely() {
+    crate::doctypes::register_doctypes();
+    let db = pool().await;
+
+    sync_document(&db, "ToDo", "TODO-1", None)
+        .await
+        .expect("a missing tags value is not an error");
+
+    assert!(
+        !db.table_exists("tabTagLink").await.unwrap(),
+        "no tag link table is opened for an untagged document"
+    );
+    assert!(
+        !db.table_exists("tabTag").await.unwrap(),
+        "no tag catalogue table is opened for an untagged document"
+    );
+}
+
+/// An explicit clear is `Some("")`, not `None`: the sync still reconciles and
+/// drops the links, so the skip above cannot strand stale associations.
+#[tokio::test]
+async fn an_explicit_empty_value_still_clears_the_links() {
+    crate::doctypes::register_doctypes();
+    let db = pool().await;
+
+    sync_document(&db, "ToDo", "TODO-1", Some(&Value::string("Urgent")))
+        .await
+        .expect("first sync");
+    assert_eq!(documents_with_tag(&db, "Urgent").await.unwrap().len(), 1);
+
+    sync_document(&db, "ToDo", "TODO-1", Some(&Value::string("")))
+        .await
+        .expect("clear");
+    assert!(
+        documents_with_tag(&db, "Urgent").await.unwrap().is_empty(),
+        "an explicit empty tags value removes the document's links"
+    );
+}
+
 /// `Tag`/`Tag Link` are the service's own output: syncing them would reconcile
 /// their own standard `tags` field and write associations *under themselves*.
 /// This is the one place the exclusion lives (`install` skips mounting a hook on

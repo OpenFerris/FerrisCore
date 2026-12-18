@@ -1,7 +1,7 @@
 use super::super::support::*;
 use super::super::*;
-use ferris_core::{DocumentError, Error, Result, SerializationError, ValidationError, Value};
-use ferris_db::Stmt;
+use ferris_core::{DocumentError, Error, Result, ValidationError, Value};
+use ferris_db::{Dialect, Stmt};
 
 /// The optional metadata table Frappe consults before every other naming rule.
 /// The physical table of Frappe's `Document Naming Rule` DocType.
@@ -115,6 +115,51 @@ pub(crate) async fn mint_name(
     }
 }
 
+/// Reject an update that would split a `Field`-named document's identifier.
+///
+/// `name` is minted from `naming_field` **once**, at insert. While the stored
+/// `name` still equals the stored field value the two are the same identifier,
+/// so changing the field would leave the document with two identities: the key
+/// in the URL/Links and the value in the field. A rename is the supported way
+/// to move it (and [`DocumentEngine::rename`] keeps the field in step).
+///
+/// A legacy row whose `name` is not the field value (for example a UUID minted
+/// before the DocType declared `Field`) is left alone: there the field is
+/// ordinary data, not the current key, and changing it is allowed.
+///
+/// With any other naming type this is a no-op.
+pub(crate) fn ensure_naming_field_stable(
+    ctx: &EngineContext<'_>,
+    name: &str,
+    stored: &HashMap<String, Value>,
+    document: &Value,
+) -> Result<()> {
+    if ctx.naming_type != NamingType::Field {
+        return Ok(());
+    }
+    let Some(field) = ctx.naming_field.as_deref() else {
+        return Ok(());
+    };
+    let previous = stored
+        .get(field)
+        .map(crate::naming::text)
+        .unwrap_or_default();
+    if previous.is_empty() || previous != name {
+        return Ok(());
+    }
+    let current = document
+        .get(field)
+        .map(crate::naming::text)
+        .unwrap_or_default();
+    if current != previous {
+        return Err(Error::Validation(ValidationError::Invalid(format!(
+            "`{field}` is the identifier of `{}` (`{name}`); rename the document instead of editing it",
+            ctx.doctype
+        ))));
+    }
+    Ok(())
+}
+
 /// The pattern of an Expression naming method.
 ///
 /// An Expression is declared either on the DocType (`naming_series`) or, like
@@ -143,6 +188,24 @@ async fn next_counter(naming: &mut WriteSink<'_>, key: &str) -> Result<u64> {
     })
 }
 
+/// The columns a `Document Naming Rule` row is read from.
+///
+/// Columns are the only source of truth (ADR 0001); the rule stores its
+/// counter, prefix and match condition as columns. A table created before this
+/// layout lacks them, which is a schema mismatch the SELECT reports.
+const RULE_COLUMNS: [&str; 10] = [
+    "document_type",
+    "priority",
+    "prefix",
+    "prefix_digits",
+    "digits",
+    "counter",
+    "apply_if",
+    "fieldname",
+    "condition",
+    "disabled",
+];
+
 /// Apply the highest-priority matching Document Naming Rule, if one exists.
 ///
 /// The rule table is optional metadata: a database that never migrated its
@@ -156,28 +219,50 @@ async fn document_naming_rule(
     if !naming.table_exists(&rule_table()?).await? {
         return Ok(None);
     }
-    let quoted = q(naming.dialect(), &rule_table()?)?;
+    let dialect = naming.dialect();
+    let quoted = q(dialect, &rule_table()?)?;
+    let select = RULE_COLUMNS
+        .iter()
+        .map(|column| q(dialect, column))
+        .collect::<Result<Vec<_>>>()?
+        .join(", ");
+    // Only this DocType's rules can apply: the table holds every DocType's, and
+    // reading them all on each insert was pure waste.
     let rows = naming
         .fetch_all(&Stmt::new(
-            format!("SELECT name, data FROM {quoted}"),
-            Vec::new(),
+            format!(
+                "SELECT {name}, {select} FROM {quoted} WHERE document_type = ? ORDER BY name",
+                name = q(dialect, "name")?
+            ),
+            vec![Value::from(ctx.doctype.as_str())],
         ))
         .await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    // One query for every rule's conditions instead of one per rule: the child
+    // table is tiny and its rows are only meaningful for the parents here.
+    let mut conditions = naming_rule_conditions(naming).await?;
 
     let mut rules: Vec<(i64, String, Value)> = Vec::new();
     for row in rows {
         let name = row.str("name")?;
-        let data = row.str("data")?;
-        let value: Value = serde_json::from_str(&data)
-            .map_err(|error| Error::Serialization(SerializationError::Json(error)))?;
-        if truthy(value.get("disabled")) {
+        if row.opt_bool("disabled").unwrap_or(false) {
             continue;
         }
-        if value.get("document_type").and_then(Value::as_str) != Some(ctx.doctype.as_str()) {
-            continue;
+        let priority = row.opt_i64("priority").unwrap_or(0);
+        let mut rule = ferris_core::Map::new();
+        for column in RULE_COLUMNS {
+            if let Some(value) = row.opt_str(column) {
+                rule.insert(column.to_string(), Value::from(value));
+            } else if let Some(value) = row.opt_i64(column) {
+                rule.insert(column.to_string(), Value::from(value));
+            }
         }
-        let priority = integer(value.get("priority")).unwrap_or(0);
-        rules.push((priority, name, value));
+        if let Some(children) = conditions.remove(&name) {
+            rule.insert("conditions".to_string(), Value::Array(children));
+        }
+        rules.push((priority, name, Value::Object(rule)));
     }
     // Higher priority first; the name is the tie-breaker so two rules of the
     // same priority cannot apply in a different order between processes.
@@ -190,6 +275,46 @@ async fn document_naming_rule(
         return mint_from_rule(&rule, &row_name, naming).await.map(Some);
     }
     Ok(None)
+}
+
+/// The stored `Document Naming Rule Condition` rows, grouped by their rule.
+///
+/// One query for the whole child table: the caller then picks the conditions of
+/// the rule it is evaluating. A site without the child table simply has no
+/// conditions.
+async fn naming_rule_conditions(naming: &mut WriteSink<'_>) -> Result<HashMap<String, Vec<Value>>> {
+    let mut grouped: HashMap<String, Vec<Value>> = HashMap::new();
+    let table = table_name("Document Naming Rule Condition")?;
+    if !naming.table_exists(&table).await? {
+        return Ok(grouped);
+    }
+    let dialect = naming.dialect();
+    let quoted = q(dialect, &table)?;
+    let rows = naming
+        .fetch_all(&Stmt::new(
+            format!(
+                "SELECT parent, field, condition, value FROM {quoted} \
+                 WHERE parentfield = ? ORDER BY parent, idx"
+            ),
+            vec![Value::from("conditions")],
+        ))
+        .await?;
+    for row in &rows {
+        let Some(parent) = row.opt_str("parent") else {
+            continue;
+        };
+        let mut condition = ferris_core::Map::new();
+        for column in ["field", "condition", "value"] {
+            if let Some(value) = row.opt_str(column) {
+                condition.insert(column.to_string(), Value::from(value));
+            }
+        }
+        grouped
+            .entry(parent)
+            .or_default()
+            .push(Value::Object(condition));
+    }
+    Ok(grouped)
 }
 
 /// Whether a Document Naming Rule applies to this document.
@@ -288,6 +413,7 @@ fn compare(left: Option<&Value>, operator: &str, expected: &str) -> Result<bool>
 fn numeric(value: &Value) -> Option<f64> {
     match value {
         Value::Number(number) => number.as_f64(),
+        Value::Decimal(_) => value.as_f64(),
         Value::String(text) => text.trim().parse().ok(),
         Value::Bool(flag) => Some(f64::from(u8::from(*flag))),
         Value::Null | Value::Array(_) | Value::Object(_) => None,
@@ -301,6 +427,7 @@ fn truthy(value: Option<&Value>) -> bool {
         None | Some(Value::Null) => false,
         Some(Value::Bool(flag)) => *flag,
         Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
+        Some(Value::Decimal(number)) => !number.is_zero(),
         Some(Value::String(text)) => {
             !text.is_empty() && text != "0" && !text.eq_ignore_ascii_case("false")
         }
@@ -312,12 +439,19 @@ fn truthy(value: Option<&Value>) -> bool {
 fn integer(value: Option<&Value>) -> Option<i64> {
     match value {
         Some(Value::Number(number)) => number.as_i64(),
+        Some(value @ Value::Decimal(_)) => value.as_i64(),
         Some(Value::String(text)) => text.parse().ok(),
         _ => None,
     }
 }
 
 /// Mint from a matched rule and persist the bumped counter on its own row.
+///
+/// The counter is incremented **by the database**, not in Rust: reading it in
+/// the caller and writing `counter + 1` back loses an update when two inserts
+/// read the same value. SQLite and PostgreSQL return the new value from the
+/// `UPDATE … RETURNING`; MySQL has no `RETURNING`, so it uses
+/// `LAST_INSERT_ID(expr)` and reads the per-connection value back.
 ///
 /// The UPDATE runs on the caller's sink, inside the same transaction as the
 /// document INSERT: a rolled-back insert must not burn a rule number.
@@ -333,22 +467,58 @@ async fn mint_from_rule(
         .filter(|digits| *digits > 0)
         .and_then(|digits| usize::try_from(digits).ok())
         .unwrap_or(5);
-    let counter = integer(rule.get("counter")).unwrap_or(0).saturating_add(1);
-    let name = format!("{prefix}{counter:0digits$}");
 
-    let mut updated = rule.clone();
-    updated.set("counter".to_string(), Value::from(counter));
-    let serialized = canonical_blob(&updated)?;
     let quoted = q(naming.dialect(), &rule_table()?)?;
-    naming
-        .execute(&Stmt::new(
-            format!("UPDATE {quoted} SET data = ?, modified = ? WHERE name = ?"),
-            vec![
-                Value::from(serialized),
-                Value::from(chrono::Utc::now().timestamp()),
-                Value::from(row_name),
-            ],
-        ))
+    let counter = match naming.dialect() {
+        Dialect::SQLite | Dialect::Postgres => {
+            let row = naming
+                .fetch_one(&Stmt::new(
+                    format!(
+                        "UPDATE {quoted} SET counter = COALESCE(counter, 0) + 1, \
+                         modified = ? WHERE name = ? RETURNING counter"
+                    ),
+                    vec![modified(), Value::from(row_name)],
+                ))
+                .await?;
+            row.i64("counter")?
+        }
+        // `LAST_INSERT_ID(expr)` is per **connection**, so the UPDATE and the
+        // SELECT must share one. A standalone create hands this function a pool
+        // sink; open a transaction so the two statements cannot land on
+        // different pooled connections. Batch callers already pass a `Tx`.
+        Dialect::MySQL => {
+            if let WriteSink::Db(db) = &*naming {
+                let db = (**db).clone();
+                let mut tx = db.begin().await?;
+                let counter =
+                    mysql_bump_counter(&mut WriteSink::Tx(&mut tx), &quoted, row_name).await?;
+                tx.commit().await?;
+                counter
+            } else {
+                mysql_bump_counter(naming, &quoted, row_name).await?
+            }
+        }
+    };
+    let counter = counter.max(1);
+    Ok(format!("{prefix}{counter:0digits$}"))
+}
+
+/// The two-statement MySQL counter bump, on one sink (one connection).
+async fn mysql_bump_counter(sink: &mut WriteSink<'_>, quoted: &str, row_name: &str) -> Result<i64> {
+    sink.execute(&Stmt::new(
+        format!(
+            "UPDATE {quoted} SET counter = LAST_INSERT_ID(COALESCE(counter, 0) + 1), \
+             modified = ? WHERE name = ?"
+        ),
+        vec![modified(), Value::from(row_name)],
+    ))
+    .await?;
+    let row = sink
+        .fetch_one(&Stmt::new("SELECT LAST_INSERT_ID() AS counter", Vec::new()))
         .await?;
-    Ok(name)
+    row.i64("counter")
+}
+
+fn modified() -> Value {
+    Value::from(chrono::Utc::now().timestamp())
 }

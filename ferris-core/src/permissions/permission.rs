@@ -24,6 +24,16 @@ pub enum Permission {
     Report,
     Import,
     Export,
+    /// Frappe's `select`: the right to see this `DocType` in a list/picker.
+    ///
+    /// It is a real document right, not a storage flag. A `DocPerm` row that
+    /// carries it grants [`Permission::Select`] and nothing else; it never
+    /// replaces or widens another right.
+    Select,
+    /// Frappe's `set_user_permissions`: the right to manage `User Permission`
+    /// rows, i.e. to delegate value-level narrowing without handing over the
+    /// role matrix.
+    SetUserPermissions,
     Manage,
 }
 
@@ -54,6 +64,8 @@ impl Permission {
             Permission::Report,
             Permission::Import,
             Permission::Export,
+            Permission::Select,
+            Permission::SetUserPermissions,
             Permission::Manage,
         ]
     }
@@ -73,6 +85,8 @@ impl Permission {
             Permission::Report => "report",
             Permission::Import => "import",
             Permission::Export => "export",
+            Permission::Select => "select",
+            Permission::SetUserPermissions => "set_user_permissions",
             Permission::Manage => "manage",
         }
     }
@@ -95,6 +109,8 @@ impl Permission {
             "report" => Some(Permission::Report),
             "import" => Some(Permission::Import),
             "export" => Some(Permission::Export),
+            "select" => Some(Permission::Select),
+            "set_user_permissions" => Some(Permission::SetUserPermissions),
             "manage" => Some(Permission::Manage),
             _ => None,
         }
@@ -128,6 +144,7 @@ impl std::fmt::Display for Permission {
 /// over-grant. Frappe spells the same thing with absent checkboxes in the
 /// `DocPerm` child table (`frappe/core/doctype/docperm/docperm.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PermissionRule {
     pub role: String,
     pub read: bool,
@@ -143,6 +160,13 @@ pub struct PermissionRule {
     pub report: bool,
     pub import: bool,
     pub export: bool,
+    /// Frappe's `select` right: may see this `DocType` in a list/picker.
+    ///
+    /// This is the `Custom DocPerm.select` / `DocPerm.select` checkbox. It is
+    /// deliberately **not** the override marker the old merge used; that role
+    /// now belongs to `Custom DocPerm.replace_standard`.
+    pub select: bool,
+    pub set_user_permissions: bool,
     pub permlevel: u8,
     pub if_owner: bool,
     pub apply_to_all_doctypes: bool,
@@ -168,7 +192,7 @@ impl PermissionRule {
     ///   … as well.
     ///
     /// [`doc_type_policy`] keeps the two apart by iterating [`DOC_RIGHTS`],
-    /// which omits `Manage`, so a three-right row never becomes a thirteen-right
+    /// which omits `Manage`, so a three-right row never becomes a full-rights
     /// policy statement. The test `manage_is_rwdelete_on_a_row_and_everything_in_a_policy`
     /// pins both directions.
     pub fn check(&self, perm: Permission) -> bool {
@@ -186,6 +210,8 @@ impl PermissionRule {
             Permission::Report => self.report,
             Permission::Import => self.import,
             Permission::Export => self.export,
+            Permission::Select => self.select,
+            Permission::SetUserPermissions => self.set_user_permissions,
             Permission::Manage => self.read && self.write && self.delete,
         }
     }
@@ -222,6 +248,30 @@ pub const ALL_USER_ROLE: &str = "All";
 /// shortcuts (`ferris-realtime/src/handler.rs:182-190`).
 pub const SYSTEM_MANAGER_ROLE: &str = "System Manager";
 
+/// The framework's second superuser role. Frappe's `Administrator` user carries
+/// it and bypasses every permission check; Ferris keeps the same explicit
+/// bypass instead of relying on a `"*", "*"` grant that an operator could
+/// accidentally narrow.
+pub const ADMINISTRATOR_ROLE: &str = "Administrator";
+
+/// Frappe's anonymous principal. It only applies when a context explicitly
+/// presents [`crate::user::User::guest`]; `allow_anonymous` contexts keep their
+/// own opt-in and are not widened to every `Guest` grant.
+pub const GUEST_ROLE: &str = "Guest";
+
+/// The role every `SystemUser` receives automatically (Frappe's `Desk User`).
+pub const DESK_USER_ROLE: &str = "Desk User";
+
+/// Whether `user` is one of the framework's superusers.
+///
+/// Both `System Manager` and `Administrator` bypass every engine decision. The
+/// helper is the single place that answers the question, so `check_permission`,
+/// `read_scope`, field levels and the WASM `can` bridge cannot drift apart.
+#[must_use]
+pub fn is_superuser(user: &crate::user::User) -> bool {
+    user.has_role(SYSTEM_MANAGER_ROLE) || user.has_role(ADMINISTRATOR_ROLE)
+}
+
 /// The roles Frappe ships with, in the same hierarchy order.
 ///
 /// Often called the *seeded* app roles: Frappe installs them as `Role`
@@ -236,11 +286,11 @@ pub const SYSTEM_MANAGER_ROLE: &str = "System Manager";
 /// framework's own names (e.g. to refuse assigning "All" to a user, which
 /// Frappe forbids because it is woven into every role list).
 pub const STANDARD_ROLES: &[&str] = &[
-    "Administrator",
+    ADMINISTRATOR_ROLE,
     SYSTEM_MANAGER_ROLE,
     ALL_USER_ROLE,
-    "Guest",
-    "Desk User",
+    GUEST_ROLE,
+    DESK_USER_ROLE,
     "Website User",
 ];
 
@@ -288,7 +338,7 @@ pub fn has_permlevel_access(
     action: Permission,
     permlevel: u8,
 ) -> bool {
-    if permlevel == 0 || user.has_role(SYSTEM_MANAGER_ROLE) {
+    if permlevel == 0 || is_superuser(user) {
         return true;
     }
     rules.iter().any(|rule| {
@@ -396,8 +446,41 @@ fn check_context(user: &crate::user::User, resource: &Resource) -> HashMap<Strin
 /// every read and write, which is why it lives in `ferris-core` next to the
 /// engine it drives: `ferris-document` cannot depend on `ferris-auth`.
 pub fn check_permission(user: &crate::user::User, resource: &Resource, action: Permission) -> bool {
-    if user.has_role(SYSTEM_MANAGER_ROLE) {
-        return true;
+    matches!(
+        check_decision(Some(user), resource, action, false),
+        Decision::Allow
+    )
+}
+
+/// The tri-state decision for `user`, with the owner shortcut already applied.
+///
+/// [`check_permission`] is this function collapsed to "is it `Allow`". Two
+/// callers need the middle state: the engine's share path distinguishes "no
+/// statement matched" (a share may grant the action) from "a statement denied
+/// it" (nothing may). Re-deriving the owner shortcut and the engine lock
+/// there was how the two could disagree about who is allowed.
+///
+/// `allow_anonymous` is the engine context's bypass for an unauthenticated
+/// caller; `None` is that caller.
+#[must_use]
+pub fn check_decision(
+    user: Option<&crate::user::User>,
+    resource: &Resource,
+    action: Permission,
+    allow_anonymous: bool,
+) -> Decision {
+    let Some(user) = user else {
+        // The anonymous default-deny is not an operator revocation; the
+        // context's explicit bypass is the one way through.
+        return if allow_anonymous {
+            Decision::Allow
+        } else {
+            Decision::Deny
+        };
+    };
+
+    if is_superuser(user) {
+        return Decision::Allow;
     }
 
     // `User Permission` narrows *which values* a user reaches; the role rules
@@ -406,47 +489,38 @@ pub fn check_permission(user: &crate::user::User, resource: &Resource, action: P
     // is the value. Link fields elsewhere are enforced by the document engine
     // (`ferris_document`), which can see the field list.
     if value_denied_by_user_permissions(&user.id, &resource.resource_type, &resource.name) {
-        return false;
+        return Decision::Deny;
     }
 
     // Explicit policy evaluation. Deny always wins over allow; absence of a
-    // matching statement means no access (default-deny).
-    let mut allowed = false;
-    let mut denied = false;
-    {
+    // matching statement means no opinion, and the owner shortcut below may
+    // still allow a row-level action.
+    let decision = {
         let engine = global_engine_ref()
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let principals = caller_principals(user);
         let context = check_context(user, resource);
-        match engine.check_principals(&principals, action, resource, &context) {
-            Decision::Allow => allowed = true,
-            Decision::Deny => denied = true,
-            Decision::NotApplicable => {}
-        }
-    }
-
-    if denied {
-        return false;
-    }
-    if allowed {
-        return true;
-    }
-
-    // Owners may read and write their own document, but never gain elevated
-    // actions (delete/submit/cancel/import/export/…).
-    if matches!(
-        action,
-        Permission::Read | Permission::Write | Permission::Amend
-    ) {
-        if let Some(owner) = &resource.owner {
-            if user.id == *owner {
-                return true;
+        engine.check_principals(&principals, action, resource, &context)
+    };
+    match decision {
+        Decision::Allow | Decision::Deny => decision,
+        Decision::NotApplicable => {
+            // Owners may read and write their own document, but never gain
+            // elevated actions (delete/submit/cancel/import/export/…).
+            if matches!(
+                action,
+                Permission::Read | Permission::Write | Permission::Amend
+            ) && matches!(
+                &resource.owner,
+                Some(owner) if !owner.is_empty() && *owner == user.id
+            ) {
+                Decision::Allow
+            } else {
+                Decision::NotApplicable
             }
         }
     }
-
-    false
 }
 
 /// Which rows of `doctype` this user can `Read`, as a `WHERE`-able shape.
@@ -461,7 +535,7 @@ pub fn check_permission(user: &crate::user::User, resource: &Resource, action: P
 /// The principal list comes from [`caller_principals`], the same helper
 /// [`check_permission`] uses, so the two cannot drift.
 pub fn read_scope(user: &crate::user::User, doctype: &str) -> ReadScope {
-    if user.has_role(SYSTEM_MANAGER_ROLE) {
+    if is_superuser(user) {
         return ReadScope::All;
     }
     // A `User Permission` turns the read decision into a function of the row's

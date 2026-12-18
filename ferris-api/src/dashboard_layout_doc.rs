@@ -39,7 +39,9 @@ use ferris_auth::middleware::AuthenticatedUser;
 use ferris_core::{Error, Result, ValidationError, Value};
 use ferris_db::Db;
 use ferris_schema::DoctypeMeta;
-use ferris_schema::contract::{DashboardLayout, DashboardLayoutPayload, DocView, DocumentFormat};
+use ferris_schema::contract::{
+    DashboardLayout, DashboardLayoutPayload, DocView, DocumentFormat, Stage,
+};
 
 use crate::ApiState;
 use crate::dashboard_layout::{normalize_widgets, sanitize_widgets};
@@ -147,7 +149,10 @@ where
     let data = doc.to_json();
 
     let mut widgets = format.widgets_in(&data);
-    normalize_widgets(OWNER, &mut widgets);
+    let config = format.config_in(&data).unwrap_or_default();
+    // The document's desktop arrangement is normalized against the fixed
+    // 64 × 36 stage; its style cannot widen or narrow it.
+    normalize_widgets(OWNER, &mut widgets, Stage::DESKTOP);
 
     // The editor flag: a denial means read-only, any other failure is
     // answered as itself — a read-only view must never hide a broken store.
@@ -161,7 +166,8 @@ where
         editable,
         customized: false,
         widgets,
-        config: format.config_in(&data).unwrap_or_default(),
+        mobile_widgets: Vec::new(),
+        config,
     })
     .into_response()
 }
@@ -200,13 +206,13 @@ where
         return crate::router::error_response(e);
     }
 
-    let effective = sanitize_widgets(OWNER, &body.widgets);
-    let stored = serde_json::to_string(&effective).unwrap_or_else(|_| "[]".to_string());
     // The config is clamped like the geometry, so a hand-crafted payload cannot
     // store a padding that breaks the board. A doctype that never bound the
     // config field simply has nowhere to keep it — its override is discarded,
     // matching what its `GET` reports (no override at all).
     let config = body.config.clamped();
+    let effective = sanitize_widgets(OWNER, &body.widgets, Stage::DESKTOP);
+    let stored = serde_json::to_string(&effective).unwrap_or_else(|_| "[]".to_string());
 
     let mut fields = serde_json::Map::new();
     fields.insert(
@@ -226,6 +232,7 @@ where
             editable: true,
             customized: false,
             widgets: effective,
+            mobile_widgets: Vec::new(),
             config,
         })
         .into_response(),
@@ -263,7 +270,7 @@ fn config_as_stored(
 mod tests {
     use super::*;
     use ferris_schema::FieldMeta;
-    use ferris_schema::contract::{DashboardConfig, DashboardView};
+    use ferris_schema::contract::{DashboardConfig, DashboardView, Stage};
 
     /// A doctype declaration shaped for the gate: the view kind, the binding
     /// and the field names the format may name.

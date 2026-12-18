@@ -18,8 +18,21 @@ pub struct DatabaseConfig {
     pub connect_timeout_secs: u64,
     pub idle_timeout_secs: u64,
     pub max_lifetime_secs: u64,
+    /// Statements slower than this are logged as slow queries. `0` disables the
+    /// check. Only the statement text (already parameterized) and the resolved
+    /// `DocType` are logged, never a bound value.
+    #[serde(default = "default_slow_query_ms")]
+    pub slow_query_ms: u64,
     pub ssl_mode: SslMode,
     pub schema: Option<String>,
+}
+
+/// Default slow-query threshold: half a second.
+///
+/// Fast enough to catch a missing index on an interactive request, slow enough
+/// that ordinary list traffic does not flood the log.
+pub const fn default_slow_query_ms() -> u64 {
+    500
 }
 
 impl fmt::Debug for DatabaseConfig {
@@ -36,6 +49,7 @@ impl fmt::Debug for DatabaseConfig {
             .field("connect_timeout_secs", &self.connect_timeout_secs)
             .field("idle_timeout_secs", &self.idle_timeout_secs)
             .field("max_lifetime_secs", &self.max_lifetime_secs)
+            .field("slow_query_ms", &self.slow_query_ms)
             .field("ssl_mode", &self.ssl_mode)
             .field("schema", &self.schema)
             .finish()

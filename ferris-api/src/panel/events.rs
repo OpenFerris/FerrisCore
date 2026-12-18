@@ -13,7 +13,7 @@ use ferris_schema::contract::{DeskEvent, EventFeed};
 
 use super::context::{EVENT_LIMIT, caller_context, str_field, to_event};
 use crate::ApiState;
-use crate::core_doctypes::EVENT;
+use crate::doctypes::EVENT;
 use crate::store::effective_meta;
 
 /// `GET /api/events` — upcoming events: shared ones plus the user's own.

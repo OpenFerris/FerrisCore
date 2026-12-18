@@ -327,3 +327,153 @@ async fn execute_script_runs_several_statements() {
     assert_eq!(db.count(&Stmt::raw("SELECT * FROM a")).await.unwrap(), 0);
     assert_eq!(db.count(&Stmt::raw("SELECT * FROM b")).await.unwrap(), 0);
 }
+
+/// The pool keeps the concrete driver instead of being erased to `Any`.
+#[tokio::test]
+async fn the_pool_carries_the_concrete_backend() {
+    let db = open_unmanaged(&memory_db()).await.unwrap();
+    assert!(matches!(db.pool(), DbPool::Sqlite(_)));
+    assert_eq!(db.dialect(), Dialect::SQLite);
+}
+
+/// Binding a bool and a float reaches the driver at their own Rust types
+/// rather than as the lowered `Any` representation.
+#[tokio::test]
+async fn booleans_and_floats_bind_at_their_native_types() {
+    let db = open_unmanaged(&memory_db()).await.unwrap();
+    db.ensure_table(
+        "measurements",
+        &[
+            col("id", "INTEGER"),
+            col("enabled", "BOOLEAN"),
+            col("amount", "REAL"),
+        ],
+    )
+    .await
+    .unwrap();
+
+    db.execute(&Stmt::new(
+        "INSERT INTO measurements (id, enabled, amount) VALUES (?, ?, ?)",
+        vec![Value::from(1_i64), Value::from(true), Value::from(1.5_f64)],
+    ))
+    .await
+    .unwrap();
+
+    let row = db
+        .fetch_one(&Stmt::raw("SELECT enabled, amount FROM measurements"))
+        .await
+        .unwrap();
+    assert!(row.bool("enabled").unwrap());
+    // 1.5 is exactly representable, so an exact comparison is meaningful.
+    #[allow(clippy::float_cmp)]
+    let amount = row.opt_f64("amount").unwrap();
+    assert_eq!(amount, 1.5);
+}
+
+/// `fetch_scalar` decodes the first column through the concrete driver.
+#[tokio::test]
+async fn fetch_scalar_decodes_the_first_column() {
+    let db = open_unmanaged(&memory_db()).await.unwrap();
+    let number = db
+        .fetch_scalar::<i64>(&Stmt::raw("SELECT 7"))
+        .await
+        .unwrap();
+    assert_eq!(number, Some(7));
+    let text = db
+        .fetch_scalar::<String>(&Stmt::raw("SELECT 'seven'"))
+        .await
+        .unwrap();
+    assert_eq!(text.as_deref(), Some("seven"));
+    let absent = db
+        .fetch_scalar::<i64>(&Stmt::raw("SELECT 7 WHERE 1 = 0"))
+        .await
+        .unwrap();
+    assert_eq!(absent, None);
+}
+
+/// `table_exists` caches its catalogue answer, but every framework DDL helper
+/// invalidates it for that database. A table created by `ensure_table` must be
+/// visible immediately, not after the cache expires.
+#[tokio::test]
+async fn table_exists_sees_a_table_created_by_ensure_table() {
+    let db = open_unmanaged(&memory_db()).await.unwrap();
+
+    assert!(
+        !db.table_exists("t1").await.unwrap(),
+        "absent before the create is cached"
+    );
+    db.ensure_table("t1", &[col("name", "VARCHAR(255)")])
+        .await
+        .unwrap();
+    assert!(
+        db.table_exists("t1").await.unwrap(),
+        "present immediately after ensure_table"
+    );
+
+    // A script is a schema change too, even though it does not go through
+    // `ensure_table`; the answer must not stay stale.
+    db.execute_script("CREATE TABLE t2 (id INTEGER)")
+        .await
+        .unwrap();
+    assert!(db.table_exists("t2").await.unwrap());
+
+    // And so is a drop.
+    db.drop_table("t2").await.unwrap();
+    assert!(!db.table_exists("t2").await.unwrap());
+}
+
+/// A value of the wrong type is a query fault, not an absent row: swallowing
+/// the decode error used to turn it into `None`.
+#[tokio::test]
+async fn fetch_scalar_propagates_a_decode_error() {
+    let db = open_unmanaged(&memory_db()).await.unwrap();
+    let error = db
+        .fetch_scalar::<i64>(&Stmt::raw("SELECT 'not-a-number' AS value"))
+        .await
+        .expect_err("text is not an i64");
+    assert!(
+        matches!(error, Error::Database(_)),
+        "expected a database error, got {error:?}"
+    );
+}
+
+/// A statement is recorded only when it crosses the configured threshold; the
+/// label is the document table, never a bound value.
+#[tokio::test]
+async fn slow_queries_are_counted_above_the_threshold_only() {
+    let mut db = open_unmanaged(&memory_db()).await.unwrap();
+    // A recursive count reliably takes more than a millisecond in the test
+    // profile, and it names no document table.
+    let heavy = Stmt::raw(
+        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 200000) \
+         SELECT COUNT(*) FROM cnt",
+    );
+
+    db.set_slow_query_ms(u64::MAX);
+    db.fetch_scalar::<i64>(&heavy).await.unwrap();
+    assert_eq!(db.slow_queries(), 0, "below the threshold is silent");
+
+    db.set_slow_query_ms(1);
+    db.fetch_scalar::<i64>(&heavy).await.unwrap();
+    assert_eq!(db.slow_queries(), 1, "above the threshold is recorded");
+
+    db.set_slow_query_ms(0);
+    db.fetch_scalar::<i64>(&heavy).await.unwrap();
+    assert_eq!(db.slow_queries(), 1, "0 disables the check");
+}
+
+#[test]
+fn the_slow_query_label_is_the_document_table() {
+    assert_eq!(
+        doctype_of("SELECT name FROM tabPathLog WHERE status_code = ?"),
+        Some("PathLog")
+    );
+    assert_eq!(
+        doctype_of("SELECT * FROM \"tabAPIRequestLog\" WHERE duration_ms > ?"),
+        Some("APIRequestLog")
+    );
+    assert_eq!(doctype_of("SELECT 1"), None);
+    assert!(is_slow(Duration::from_millis(5), 1));
+    assert!(!is_slow(Duration::from_millis(1), 5));
+    assert!(!is_slow(Duration::from_secs(1), 0), "0 disables");
+}

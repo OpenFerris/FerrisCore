@@ -3,8 +3,8 @@
 //!
 //! These read and write the persisted customizations that
 //! `ferris_schema::CustomizationStore` applies to a `DocType`'s effective
-//! metadata: custom fields (`tab_custom_field`) and property setters
-//! (`tab_property_setter`). A change here is visible on the next request without
+//! metadata: custom fields (`tabCustomField`) and property setters
+//! (`tabPropertySetter`). A change here is visible on the next request without
 //! a recompilation, which is what "customizable at runtime, persisted on the
 //! server" means.
 //!
@@ -245,10 +245,21 @@ pub async fn remove_custom_field(
 ) -> Result<()> {
     crate::store::validate_doctype(doctype)?;
     ensure_can_customize(user, doctype)?;
-    store_with(pool)
-        .await?
-        .delete_custom_field(doctype, fieldname)
-        .await
+    let store = store_with(pool).await?;
+    // The field row and its setters are separate tables. Deleting only the row
+    // left the setters behind: they would reappear if a field with the same
+    // name was created again, and they leaked into a whole-DocType export.
+    let existing = read_customization(pool, user, doctype).await?;
+    for setter in existing
+        .properties
+        .iter()
+        .filter(|setter| setter.fieldname.as_deref() == Some(fieldname))
+    {
+        store
+            .delete_property_setter(doctype, Some(fieldname), &setter.property)
+            .await?;
+    }
+    store.delete_custom_field(doctype, fieldname).await
 }
 
 /// Add or replace a property setter, returning the stored spec.
@@ -266,6 +277,36 @@ pub async fn save_property_setter(
     crate::store::validate_doctype(doctype)?;
     ensure_can_customize(user, doctype)?;
     ensure_fieldtype_change(user, doctype, spec)?;
+    // `permlevel` hides a field from callers and `mask` redacts its value: a
+    // site manager may edit the form, but not the access policy.
+    if matches!(spec.property.as_str(), "permlevel" | "mask") && !user.has_role(SYSTEM_MANAGER_ROLE)
+    {
+        return Err(Error::Authz(AuthzError::PermissionDenied {
+            action: format!("set `{}`", spec.property),
+            resource: format!("doctype `{doctype}`"),
+        }));
+    }
+    // A position that names no field is accepted by the store and ignored by
+    // the merge; rejecting it here turns a silent no-op into an answer.
+    if spec.property == "insert_after"
+        && let (Some(fieldname), anchor) = (spec.fieldname.as_deref(), spec.value.trim())
+        && !anchor.is_empty()
+        && anchor != "__first__"
+        && anchor != fieldname
+    {
+        let meta = crate::store::effective_meta(pool, doctype)
+            .await?
+            .ok_or_else(|| {
+                Error::Schema(ferris_core::SchemaError::DocTypeNotFound(
+                    doctype.to_string(),
+                ))
+            })?;
+        if !meta.fields.iter().any(|field| field.fieldname == anchor) {
+            return Err(Error::Validation(ValidationError::Invalid(format!(
+                "insert_after: `{anchor}` is not a field of `{doctype}`"
+            ))));
+        }
+    }
     store_with(pool)
         .await?
         .set_property(PropertySetter {
@@ -442,23 +483,10 @@ pub use export::{ExportRequest, export, export_customization, export_customizati
 mod fieldtype_tests {
     use super::*;
     use ferris_core::permissions::{
-        PermissionEngine, Policy, PolicyStatement, Principal, Resource, global_engine_ref,
-        set_global_engine,
+        PermissionEngine, Policy, PolicyStatement, Principal, Resource, set_global_engine,
     };
 
-    /// The permission engine is process-wide; serialise the test that swaps it.
-    static SERIALISE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct Restore {
-        _serialised: std::sync::MutexGuard<'static, ()>,
-        previous: PermissionEngine,
-    }
-
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            set_global_engine(self.previous.clone());
-        }
-    }
+    use crate::test_support::{EngineScope, engine_scope};
 
     fn user(roles: &[&str]) -> ferris_auth::User {
         let mut user =
@@ -470,14 +498,8 @@ mod fieldtype_tests {
 
     /// A `Manage` grant for `role` over `doctype`, installed as the global
     /// engine for the duration of the test.
-    fn manage_scope(doctype: &str, role: &str) -> Restore {
-        let serialised = SERIALISE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = global_engine_ref()
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+    fn manage_scope(doctype: &str, role: &str) -> EngineScope {
+        let scope = engine_scope();
         let mut engine = PermissionEngine::default();
         engine.add_policy(Policy::new(vec![PolicyStatement::allow(
             vec![Principal::role(role)],
@@ -485,10 +507,7 @@ mod fieldtype_tests {
             vec![Resource::new(doctype, "*"), Resource::new(doctype, "")],
         )]));
         set_global_engine(engine);
-        Restore {
-            _serialised: serialised,
-            previous,
-        }
+        scope
     }
 
     fn password_probe(doctype: &str) {

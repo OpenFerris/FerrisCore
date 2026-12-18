@@ -260,6 +260,37 @@ fn index_names_are_qualified_with_their_table() {
     }
 }
 
+/// A long `DocType` name must not push the qualified index name past the
+/// 63/64-byte identifier limit. The truncation is deterministic and keeps the
+/// name a valid identifier, so repeated DDL still targets the same index.
+#[test]
+fn long_index_names_are_truncated_to_a_valid_stable_identifier() {
+    let table = format!("tab{}", "VeryLongDocTypeName".repeat(6));
+    let sql = ensure_index(Dialect::Postgres, "idx_owner", &table, &["owner"], false).unwrap();
+    let name = sql
+        .split('"')
+        .nth(1)
+        .expect("the rendered index name is quoted");
+    assert_eq!(name.chars().count(), 60, "{name}");
+    assert!(name.starts_with("idx_tabVeryLong"), "{name}");
+    assert!(Ident::new(name).is_ok(), "{name} is a valid identifier");
+    assert!(sql.contains(&format!("\"{name}\"")));
+
+    // Same input, same name; different table, different name.
+    let again = ensure_index(Dialect::Postgres, "idx_owner", &table, &["owner"], false).unwrap();
+    assert_eq!(sql, again);
+    let other_table = format!("{table}Other");
+    let other = ensure_index(
+        Dialect::Postgres,
+        "idx_owner",
+        &other_table,
+        &["owner"],
+        false,
+    )
+    .unwrap();
+    assert_ne!(sql, other);
+}
+
 #[test]
 fn add_column_renders_per_dialect_and_widens_text_defaults() {
     let simple = Column::new("mfa_secret", "TEXT").default("''");

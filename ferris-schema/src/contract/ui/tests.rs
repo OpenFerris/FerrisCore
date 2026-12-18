@@ -301,6 +301,12 @@ fn the_put_payload_pairs_widgets_and_config() {
 
     let full = DashboardLayoutPayload {
         widgets: payload.widgets,
+        mobile_widgets: vec![WidgetInstance {
+            id: "m1".to_string(),
+            widget: "host.stat".to_string(),
+            span: Some(9),
+            ..Default::default()
+        }],
         config: DashboardConfig {
             dashboard_id: Some("home".to_string()),
             style: DashboardStyle {
@@ -311,6 +317,7 @@ fn the_put_payload_pairs_widgets_and_config() {
     };
     let wire = serde_json::to_value(&full).expect("serializes");
     assert_eq!(wire["widgets"][0]["span"], 3);
+    assert_eq!(wire["mobile_widgets"][0]["span"], 9);
     assert_eq!(wire["config"]["style"]["gap_px"], 16);
     let back: DashboardLayoutPayload = serde_json::from_value(wire).expect("parses");
     assert_eq!(back, full);

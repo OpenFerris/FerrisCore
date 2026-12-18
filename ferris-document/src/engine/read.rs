@@ -6,9 +6,34 @@ use ferris_core::permissions::Permission;
 use ferris_core::permissions::ReadScope;
 use ferris_core::{DocumentError, Error, Result, ValidationError, Value};
 use ferris_db::Db;
-use ferris_schema::DoctypeMeta;
 use std::collections::HashSet;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::RwLock;
+
+/// Serializes the first `ensure_table` of each database.
+///
+/// The readiness set is shared per `Db`, but the check and the `CREATE TABLE`
+/// are separated by an `await`. A cold form opens the document, its neighbours
+/// and its engagement at once; without this lock they all run the same DDL and
+/// SQLite rejects every writer but one with `database is locked`.
+static ENSURE_TABLE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Hard ceiling on the rows the non-exhaustive list fallback will materialise.
+///
+/// The fallback filters in Rust because a predicate or a permission decision
+/// cannot reach SQL; the page itself is taken afterwards, so the scan cannot be
+/// limited to the requested page. This ceiling is what stops one list request
+/// over a large table from becoming an out-of-memory. Production is generous
+/// (a table that needs a Rust-side filter this large should be narrowed in the
+/// query); tests use a small value so the overflow path is cheap to exercise.
+#[cfg(not(test))]
+const MAX_LIST_SCAN: u32 = 50_000;
+#[cfg(test)]
+const MAX_LIST_SCAN: u32 = 10;
+
+/// The fallback scan cap, resolved at compile time.
+const fn max_list_scan() -> u32 {
+    MAX_LIST_SCAN
+}
 
 impl DocumentEngine {
     /// The document engine over `db`.
@@ -18,10 +43,8 @@ impl DocumentEngine {
     /// cached process-wide per database), so a caller never has to know whether
     /// a site ran the side-table migration.
     pub fn new(db: Db) -> Self {
-        Self {
-            db,
-            ensured: Arc::new(OnceLock::new()),
-        }
+        let ensured = ensured_for(db.id());
+        Self { db, ensured }
     }
 
     /// The backing database, for callers that need the same connection.
@@ -34,86 +57,177 @@ impl DocumentEngine {
     }
 
     /// Create the table for `doctype` if needed (cached per process).
+    ///
+    /// The columns are resolved from the **effective** metadata, so a custom
+    /// field gets a real column even though it is not in the compiled
+    /// declaration. A `DocType` with no registry entry only gets the system
+    /// columns, which keeps ad-hoc test names working.
     pub async fn ensure_table(&self, doctype: &str) -> Result<String> {
+        self.ensure_table_with(doctype, None).await
+    }
+
+    /// [`Self::ensure_table`] with the caller's metadata as a fallback when the
+    /// registry has no entry for `doctype`.
+    pub async fn ensure_table_with(
+        &self,
+        doctype: &str,
+        fallback: Option<&DoctypeMeta>,
+    ) -> Result<String> {
         let table = table_name(doctype)?;
-        if self
-            .ensured_tables()
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&table)
-        {
+        let ready = || {
+            self.ensured_tables()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&table)
+        };
+        if ready() {
             return Ok(table);
         }
+        let _guard = ENSURE_TABLE_LOCK.lock().await;
+        if ready() {
+            return Ok(table);
+        }
+        let dialect = self.db.dialect();
+        let shape = DocShape::resolve(&self.db, doctype, dialect, fallback).await?;
         // The shared definition, so a lazily-created table and a migrated one
         // are the same table. `ensure_table` is already `IF NOT EXISTS`, so this
         // is a no-op when the migration already ran.
         self.db
             .ensure_table(&table, &ferris_schema::migration::document_columns())
             .await?;
-        for (name, columns, unique) in ferris_schema::migration::document_indexes() {
-            self.db.ensure_index(name, &table, columns, unique).await?;
+        // A table created before these columns existed gains them nullable.
+        for name in ["modified_by", "amended_from", "workflow_state"] {
+            self.db
+                .ensure_column(&table, &ferris_db::sql::Column::new(name, "VARCHAR(255)"))
+                .await?;
         }
-        // The DocType's own `meta.indexes` joined the DDL in
-        // [`ferris_schema::migration::create_table_statements`], so the lazy
-        // path has to materialize the same declarations or a table created here
-        // and one created by `ferris migrate` stop being the same table. The
-        // migration runner sees `meta.indexes` from the in-process registry, so
-        // this looks the same declaration up there; both DDL paths classify an
-        // entry identically and both ensures are idempotent, so running them
-        // after a migration is a no-op. A DocType with no registered metadata
-        // (a test, a runtime name) declares no indexes, which is the status quo.
-        if let Some(meta) = ferris_schema::get_doctype(doctype) {
-            for index in &meta.indexes {
-                match ferris_schema::migration::classify_index(index) {
-                    ferris_schema::migration::DeclaredIndex::Columns => {
-                        let columns: Vec<&str> = index.fields.iter().map(String::as_str).collect();
-                        self.db
-                            .ensure_index(&index.name, &table, &columns, index.unique)
-                            .await?;
-                    }
-                    ferris_schema::migration::DeclaredIndex::JsonField(field) => {
-                        // A blob field has no column; its index is over the JSON
-                        // expression, which is also the expression `list` pushes
-                        // filters and ordering into — the two are the same
-                        // `json_field_target` spelling by construction.
-                        self.db
-                            .ensure_json_index(&index.name, &table, field, index.unique)
-                            .await?;
-                    }
-                    ferris_schema::migration::DeclaredIndex::Unsupported => {}
+        if let Some(meta) = &shape.meta {
+            // Declared fields get a real column. A fresh table gets them from
+            // the generator below; an existing one receives them here as
+            // nullable `ALTER TABLE ... ADD COLUMN`.
+            for field in &shape.columns {
+                if let Some(column) = nullable_column(field, dialect)? {
+                    self.db.ensure_column(&table, &column).await?;
                 }
             }
-            // `FieldMeta::unique` is a constraint, not only migration DDL: a
-            // table created lazily must get the same unique index the migration
-            // path builds, or the first write to a fresh install can duplicate
-            // a business key (LOGIC-01).
-            for field in &meta.fields {
-                if !field.unique
-                    || field.r#virtual
-                    || ferris_schema::fieldtype::is_layout(&field.fieldtype)
-                {
-                    continue;
-                }
-                let name = format!("{}_unique", field.fieldname);
-                let column = ferris_schema::migration::document_columns()
-                    .iter()
-                    .any(|column| column.name == field.fieldname);
-                if column {
+            // The generator owns the parent table, the child tables, the
+            // declared/unique/search indexes and `document_indexes`.
+            for sql in ferris_schema::doctype_columns::create_doc_type_statements(meta, dialect)? {
+                self.db.execute_script_tolerant(&sql).await?;
+            }
+            // Custom fields on a child DocType are not in the compiled child
+            // declaration, so the effective child shape adds its columns and
+            // link columns to an existing child table.
+            for child in &shape.tables {
+                let child_table = table_name(&child.child)?;
+                for (name, ty) in [
+                    ("parent", "VARCHAR(255)"),
+                    ("parenttype", "VARCHAR(255)"),
+                    ("parentfield", "VARCHAR(255)"),
+                    ("idx", "BIGINT"),
+                ] {
                     self.db
-                        .ensure_index(&name, &table, &[&field.fieldname], true)
-                        .await?;
-                } else {
-                    self.db
-                        .ensure_json_index(&name, &table, &field.fieldname, true)
+                        .ensure_column(&child_table, &ferris_db::sql::Column::new(name, ty))
                         .await?;
                 }
+                for field in &child.columns {
+                    if let Some(column) = nullable_column(field, dialect)? {
+                        self.db.ensure_column(&child_table, &column).await?;
+                    }
+                }
+                self.db
+                    .ensure_index(
+                        "parent",
+                        &child_table,
+                        &["parent", "parentfield", "idx"],
+                        false,
+                    )
+                    .await?;
+            }
+            // The full-text index is global, not per DocType: it is created
+            // with the first DocType that has metadata. A database whose build
+            // lacks FTS5 fails here and list search keeps the Rust fallback;
+            // that is a warning, never a boot failure.
+            if let Err(error) = search::ensure(&self.db).await {
+                tracing::warn!(
+                    %error,
+                    doctype,
+                    "full-text search index unavailable; list search falls back to the Rust scan"
+                );
+            }
+        } else {
+            // A DocType with no registered metadata (a test or a runtime name)
+            // still gets the standard indexes on the system columns.
+            for (name, columns, unique) in ferris_schema::migration::document_indexes() {
+                self.db.ensure_index(name, &table, columns, unique).await?;
             }
         }
+        // Append-only logs declare `sort("creation", "desc")` and grow without
+        // bound (an `Audit Event` table is six figures on a real install).
+        // Without this index the list is a full scan plus a temp B-tree. It is
+        // created here, outside `document_indexes`: that list is checksummed
+        // into every doctype's migration, and a new entry there would make
+        // `ferris migrate` report checksum drift on an existing database.
+        // `ensure_index` is idempotent.
+        self.db
+            .ensure_index("idx_creation", &table, &["creation"], false)
+            .await?;
         self.ensured_tables()
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(table.clone());
         Ok(table)
+    }
+
+    /// Re-run the schema for `doctype` after its metadata changed.
+    ///
+    /// `ensure_table` caches the tables it has ensured per database, so a
+    /// runtime `DocType` edit that adds a field would otherwise reuse the
+    /// stale cache and never execute the `ALTER TABLE`. This drops the cache
+    /// entry first and then ensures the table again.
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Self::ensure_table`].
+    pub async fn refresh_table(&self, doctype: &str) -> Result<String> {
+        let table = table_name(doctype)?;
+        self.ensured_tables()
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&table);
+        self.ensure_table(doctype).await
+    }
+
+    /// Forget that `doctype`'s table was ensured, without recreating it.
+    ///
+    /// The runtime `DocType` lifecycle drops the table and then calls this: a
+    /// cache entry left behind would make the next write skip `CREATE TABLE`
+    /// and fail on a table that no longer exists for no visible reason. Kept
+    /// separate from [`Self::refresh_table`] because this path must not create
+    /// anything.
+    ///
+    /// # Errors
+    ///
+    /// [`ferris_core::ValidationError::Invalid`] when `doctype` is not a valid
+    /// table name.
+    #[allow(clippy::result_large_err)] // `ferris_core::Error` is the shared taxonomy.
+    pub fn forget_table(&self, doctype: &str) -> Result<()> {
+        let table = table_name(doctype)?;
+        self.ensured_tables()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&table);
+        Ok(())
+    }
+
+    /// Rebuild the full-text index for one `DocType`.
+    ///
+    /// # Errors
+    ///
+    /// The search backend is unavailable (FTS5 not compiled in) or a row cannot
+    /// be read/indexed.
+    pub async fn reindex_search(&self, doctype: &str) -> Result<usize> {
+        super::search::rebuild(&self.db, doctype).await
     }
 
     /// Read a row **without any authorization**.
@@ -125,17 +239,44 @@ impl DocumentEngine {
     /// `Submit` — and must not be re-gated on `Read` first, or a principal
     /// granted `Write` without `Read` would be unable to save.
     ///
-    /// Returns the document together with the `owner` **column**. The column,
-    /// not the `owner` key inside the `data` blob, is the authoritative owner:
-    /// nothing in a request body can write a column directly, which is the same
-    /// reason C1's fix refuses to trust the payload.
+    /// Returns the document together with the `owner` **column**. The column is
+    /// the authoritative owner: nothing in a request body can write a column
+    /// directly, which is the same reason C1's fix refuses to trust the payload.
     pub(super) async fn read_row(
         &self,
-        doctype: &str,
+        ctx: &EngineContext<'_>,
         name: &str,
     ) -> Result<(Value, Option<String>)> {
-        self.ensure_table(doctype).await?;
-        read_row_via(&mut WriteSink::Db(&self.db), doctype, name).await
+        self.ensure_table_with(&ctx.doctype, ctx.meta).await?;
+        read_row_via(
+            &mut WriteSink::Db(&self.db),
+            &self.db,
+            &ctx.doctype,
+            name,
+            ctx.meta,
+        )
+        .await
+    }
+
+    /// [`Self::read_row`] plus the SQL-backed virtual fields.
+    ///
+    /// A detail returned to the caller uses this; a write precondition
+    /// (`save_single`, a secret read, a lifecycle operation) keeps the stored
+    /// row so a computed value can never reach a snapshot or a restore body.
+    pub(super) async fn read_row_for_read(
+        &self,
+        ctx: &EngineContext<'_>,
+        name: &str,
+    ) -> Result<(Value, Option<String>)> {
+        self.ensure_table_with(&ctx.doctype, ctx.meta).await?;
+        read_row_for_read_via(
+            &mut WriteSink::Db(&self.db),
+            &self.db,
+            &ctx.doctype,
+            name,
+            ctx.meta,
+        )
+        .await
     }
 
     /// Fetch a document by name, authorized as `ctx.user`.
@@ -179,7 +320,7 @@ impl DocumentEngine {
             })?;
             return virtual_read(ctx, provider.get(ctx, name)?);
         }
-        let (value, owner) = self.read_row(&ctx.doctype, name).await?;
+        let (value, owner) = self.read_row_for_read(ctx, name).await?;
         self.ensure_runtime_tables().await?;
         self.authorize(ctx, name, authz_owner(ctx, owner.as_deref()), action)
             .await?;
@@ -221,7 +362,7 @@ impl DocumentEngine {
         // framework write on that identity's behalf (DOC-01).
         require_authenticated(ctx, &ctx.doctype, Permission::Read)?;
         let name = ctx.doctype.clone();
-        match self.read_row(&ctx.doctype, &name).await {
+        match self.read_row_for_read(ctx, &name).await {
             Ok((value, owner)) => {
                 self.ensure_runtime_tables().await?;
                 self.authorize(
@@ -274,7 +415,7 @@ impl DocumentEngine {
         // before the create-vs-update branch (DOC-01).
         require_authenticated(ctx, &ctx.doctype, Permission::Create)?;
         let name = ctx.doctype.clone();
-        match self.read_row(&ctx.doctype, &name).await {
+        match self.read_row(ctx, &name).await {
             Ok(_) => self.update(ctx, &name, data).await,
             Err(Error::Document(DocumentError::NotFound { .. })) => {
                 // Creating a Single is still a create: it must be authorized as
@@ -310,17 +451,43 @@ impl DocumentEngine {
     /// same agreement differently: `DatabaseQuery.execute()` folds the permission
     /// condition into the SQL (`add_user_permissions` /
     /// `get_permission_query_conditions`) so it never has a fallback — it has
-    /// real columns for every field, which is the difference
-    /// `ferris-schema/src/migration.rs:41-50` makes for a blob-backed store.
+    /// real columns for every field, and so does this store (ADR 0001).
     pub async fn list(
         &self,
         ctx: &EngineContext<'_>,
         params: &crate::ListQuery,
     ) -> Result<(Vec<Value>, u64)> {
+        let page = self.list_page(ctx, params).await?;
+        Ok((page.documents, page.total))
+    }
+
+    /// [`Self::list`] plus the cursor that asks for the following page.
+    ///
+    /// The rows and `total` are exactly what [`Self::list`] returns; the extra
+    /// token is built from the last row's ordering value and its `name`, so a
+    /// caller can page without `OFFSET`.
+    pub async fn list_page(
+        &self,
+        ctx: &EngineContext<'_>,
+        params: &crate::ListQuery,
+    ) -> Result<crate::ListPage> {
         if is_virtual(ctx) {
             // The provider owns filtering, ordering and pagination (see
             // `VirtualDoctypeProvider::list`); the engine still enforces the
-            // DocType-level `Read` rule before handing it the query.
+            // DocType-level `Read` rule before handing it the query. The total
+            // is the provider's `count`, never the page length: a paginating
+            // provider would otherwise report 2 rows for `limit=2` on a
+            // 10-row source (audit A9).
+            //
+            // A cursor is a statement about *this* table's columns; a virtual
+            // provider has none. Refusing it is the typed answer, not a page
+            // that quietly ignores the boundary.
+            if params.cursor.is_some() {
+                return Err(Error::Validation(ValidationError::InvalidValue {
+                    field: "cursor".to_string(),
+                    message: "cursor paging is not available for a virtual DocType".to_string(),
+                }));
+            }
             self.authorize(ctx, ctx.doctype.as_str(), None, Permission::Read)
                 .await?;
             let provider = virtual_doctype_provider(&ctx.doctype).ok_or_else(|| {
@@ -329,15 +496,16 @@ impl DocumentEngine {
                 })
             })?;
             let documents = provider.list(ctx, params)?;
-            let total = documents.len() as u64;
-            let documents = documents
-                .into_iter()
-                .map(|value| virtual_read(ctx, value))
-                .collect::<Result<Vec<_>>>()?;
-            return Ok((documents, total));
+            let total = provider.count(ctx, params)?;
+            let documents = virtual_read_many(ctx, documents, params.fields.as_deref())?;
+            return Ok(crate::ListPage {
+                documents,
+                total,
+                next_cursor: None,
+            });
         }
         let doctype = ctx.doctype.as_str();
-        let table = self.ensure_table(doctype).await?;
+        let table = self.ensure_table_with(doctype, ctx.meta).await?;
         let dialect = self.db.dialect();
 
         let scope = match ctx.user.as_ref() {
@@ -350,8 +518,8 @@ impl DocumentEngine {
         };
 
         // FRA-03: with a `User Permission` installed every row is a function of
-        // its own `Link` values, which SQL cannot express (the fields live in
-        // the JSON blob). `read_scope` already answers `PerRow`; this keeps the
+        // its own `Link` values, which the planner cannot fold into the query
+        // generically. `read_scope` already answers `PerRow`; this keeps the
         // "SQL may not page it" guarantee independent of the policy
         // classification, so `LIMIT` can never shorten the page or inflate
         // `total` with rows the caller cannot read.
@@ -362,9 +530,15 @@ impl DocumentEngine {
         // Documents the caller may read only because of a share (DOC8): the role
         // scope in `plan`/`can_read` does not know about `tab_share`, so a shared
         // document would otherwise be missing from the caller's list. Loaded once
-        // per page — a set of names, not a query per row.
+        // per page — a set of names, not a query per row — and skipped entirely
+        // when the role scope already admits every row (`All`): a share only
+        // ever adds a row, and there is nothing to add.
         self.ensure_runtime_tables().await?;
-        let shared = self.readable_share_names(ctx).await?;
+        let shared = if scope == ReadScope::All {
+            HashSet::new()
+        } else {
+            self.readable_share_names(ctx).await?
+        };
         let scope = if scope == ReadScope::None && !shared.is_empty() {
             // No role policy grants a read at all, but a share does. Force the
             // per-row path, where `can_read` admits the shared names by name.
@@ -373,28 +547,90 @@ impl DocumentEngine {
             scope
         };
         if scope == ReadScope::None {
-            return Ok((Vec::new(), 0));
+            return Ok(crate::ListPage {
+                documents: Vec::new(),
+                total: 0,
+                next_cursor: None,
+            });
         }
 
-        // The fields this DocType declares a single-field index over, which the
-        // plan may push into SQL. Prefer the context's metadata (the API layer
-        // hands over the customized one); fall back to the registry so callers
-        // that build a bare context (e.g. the plugin host) still get the
-        // pushdown for registered DocTypes. A DocType with no metadata just has
-        // no pushable fields, which is the previous behaviour.
-        let json_indexed_fields: Vec<String> = ctx
-            .meta
-            .map(DoctypeMeta::json_indexed_fields)
-            .or_else(|| ferris_schema::get_doctype(doctype).map(|m| m.json_indexed_fields()))
-            .unwrap_or_default();
+        // The declared fields that own a real column in this dialect, read from
+        // the effective metadata, so the plan can never name a column the table
+        // does not have and a custom field is pushable like a compiled one.
+        let shape = DocShape::resolve(&self.db, doctype, dialect, ctx.meta).await?;
+        let columns = &shape.columns;
 
+        // The full-text index answers `search` when it can. Only a DocType the
+        // registry knows is indexed (`ensure_table` runs the DDL and every write
+        // indexes it), so only that case may trust the index; a metadata-less
+        // runtime name keeps the Rust scan over the reconstructed document.
+        // Anything the index cannot answer (no FTS5, a term the backend
+        // rejects) stays in `params.search` and the Rust scan below applies it
+        // exactly as before. The resolved names arrive as `only_names`, the
+        // existing "a predicate decided elsewhere" channel, and intersect with
+        // whatever the caller already restricted.
+        let mut params = params.clone();
+        if search::indexable(doctype)
+            && let Some(term) = params
+                .search
+                .as_deref()
+                .map(str::trim)
+                .filter(|term| !term.is_empty())
+        {
+            match search::names(&self.db, doctype, term).await {
+                Ok(names) => {
+                    let names = match params.only_names.take() {
+                        Some(only) => names.intersection(&only).cloned().collect(),
+                        None => names,
+                    };
+                    params.only_names = Some(names);
+                    params.search = None;
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        doctype,
+                        "full-text search index did not answer; keeping the Rust scan"
+                    );
+                }
+            }
+        }
+        let params = &params;
+
+        // SQL-backed virtual fields: only the ones the caller projected or a
+        // Rust-side filter/order needs. A normal list does not ask for them, so
+        // the expression never runs; a form/detail does, and it costs one column
+        // of the same query. A filter on a virtual field stays in Rust (the
+        // planner records it as `NotAColumn`), so the expression has to travel
+        // with the row for the fallback to evaluate it.
+        let sql_virtuals: Vec<_> = shape
+            .sql_virtuals
+            .iter()
+            .filter(|(field, _)| {
+                let name = field.fieldname.as_str();
+                params
+                    .fields
+                    .as_ref()
+                    .is_none_or(|fields| fields.iter().any(|candidate| candidate == name))
+                    || params.filters.contains_key(name)
+                    || params.filter_ops.iter().any(|filter| filter.field == name)
+                    || params
+                        .order_by
+                        .as_deref()
+                        .is_some_and(|order| order.split_whitespace().next() == Some(name))
+            })
+            .cloned()
+            .collect();
         let (mut plan, residual) = list_sql::Plan::build(
+            dialect,
             &params.filters,
             &params.filter_ops,
             params.search.as_deref(),
             params.order_by.as_deref(),
-            &json_indexed_fields,
+            columns,
         );
+        plan = plan.with_sql_virtuals(&sql_virtuals);
+        let mut only_names_in_rust = false;
         if let Some(only) = &params.only_names {
             // A name set is a `name IN (...)`: the one predicate the engine's
             // callers use to hand it a decision reached elsewhere (see
@@ -402,22 +638,45 @@ impl DocumentEngine {
             if only.is_empty() {
                 // An empty allow-list matches nothing. Short-circuit rather than
                 // emitting `IN ()`, which is a syntax error on every dialect.
-                return Ok((Vec::new(), 0));
+                return Ok(crate::ListPage {
+                    documents: Vec::new(),
+                    total: 0,
+                    next_cursor: None,
+                });
             }
-            plan = plan.with_in("name", only.iter().cloned().collect())?;
+            // A broad FTS hit or an "only liked" set can exceed SQLite's
+            // variable ceiling. Keep the set for the Rust evaluator instead of
+            // emitting an `IN` the smallest backend rejects; the page/count
+            // path is then the non-exhaustive one, which is correct.
+            if only.len() <= 800 {
+                plan = plan.with_in("name", only.iter().cloned().collect())?;
+            } else {
+                only_names_in_rust = true;
+            }
         }
+        // `true` when the owner-or-share union reached SQL, so `page_is_exhaustive`
+        // may stay true even with a non-empty `shared` set. A set too large for
+        // the backend's bind ceiling is not pushed and keeps the bounded Rust
+        // fallback instead.
+        let mut share_pushed = false;
         match scope {
             // `All` needs no narrowing; `PerRow` must not be narrowed here,
             // because a `WHERE owner = ?` would drop rows the policy allows to
-            // somebody who merely can also read their own. `Owner` likewise must
-            // not be narrowed when shares exist: a `WHERE owner = ?` would drop
-            // the documents the caller only reaches through a share (DOC8).
+            // somebody who merely can also read their own.
             ReadScope::Owner => {
                 let user = ctx.user.as_ref();
-                if let Some(user) = user
-                    && shared.is_empty()
-                {
-                    plan = plan.with_equality("owner", Value::string(&user.id))?;
+                if let Some(user) = user {
+                    if shared.is_empty() {
+                        plan = plan.with_equality("owner", Value::string(&user.id))?;
+                    } else if shared.len() <= 800 {
+                        // The common share case: `owner = ? OR name IN (...)`,
+                        // one disjunction, so SQL can own the page and the
+                        // total instead of materialising the table in Rust.
+                        // The 800 bound is the same ceiling `only_names` uses
+                        // for the smallest backend's variable limit.
+                        plan = plan.with_owner_or_names(&user.id, shared.iter().cloned())?;
+                        share_pushed = true;
+                    }
                 }
             }
             ReadScope::All | ReadScope::PerRow => {}
@@ -431,47 +690,106 @@ impl DocumentEngine {
             );
         }
 
-        let offset = params.offset.unwrap_or(0);
+        // Cursor paging: the cursor names the last row of the previous page, and
+        // the plan turns it into a keyset `WHERE`. A cursor issued for another
+        // ordering is refused instead of paging a different set.
+        let (order_field, order_desc) = effective_order(params);
+        if let Some(cursor) = &params.cursor {
+            cursor.identify(doctype, &order_field, order_desc)?;
+            plan = plan.with_keyset(&cursor.value, cursor.name.clone(), columns)?;
+        }
+        let offset = if params.cursor.is_some() {
+            0
+        } else {
+            params.offset.unwrap_or(0)
+        };
         let limit = params.limit.unwrap_or(20);
         // SQL may own the page only when it also owns the count.
         let page_is_exhaustive = plan.is_complete()
             && scope != ReadScope::PerRow
-            && shared.is_empty()
-            && !value_restricted;
+            && (shared.is_empty() || share_pushed)
+            && !value_restricted
+            && !only_names_in_rust;
 
-        let (documents, total) = if page_is_exhaustive {
-            let rows = self
-                .db
-                .fetch_all(&plan.select_page(&table, dialect, limit, offset)?)
-                .await?;
+        let (documents, total, has_more) = if page_is_exhaustive {
+            // A cursor page is a keyset page: `LIMIT` with no `OFFSET`, so a
+            // row written during the walk cannot shift the boundary.
+            let page = if params.cursor.is_some() {
+                plan.select_keyset(&table, dialect, limit)?
+            } else {
+                plan.select_page(&table, dialect, limit, offset)?
+            };
+            let rows = self.db.fetch_all(&page).await?;
             let total = self
                 .db
                 .fetch_one(&plan.count(&table, dialect)?)
                 .await?
                 .count("n");
-            let documents: Vec<Value> = rows
+            let mut documents = rows
                 .iter()
-                .filter_map(|row| {
-                    let data = row.str("data").ok()?;
-                    serde_json::from_str(&data).ok()
-                })
-                .collect();
-            (documents, total)
+                .map(|row| shape.row_to_document(row))
+                .collect::<Result<Vec<_>>>()?;
+            read_children_batch(
+                &mut WriteSink::Db(&self.db),
+                &shape,
+                doctype,
+                &mut documents,
+            )
+            .await?;
+            // A cursor page has no position to compare with `total`, so a full
+            // page asks whether one row exists after its last key. The probe
+            // is what makes `next_cursor` `None` on the *last* page instead of
+            // handing out a token whose follow-up is an empty page.
+            let has_more = if params.cursor.is_some() {
+                if documents.len() as u64 >= u64::from(limit) {
+                    self.has_row_after(
+                        &plan,
+                        &table,
+                        dialect,
+                        documents.last(),
+                        &order_field,
+                        columns,
+                    )
+                    .await?
+                } else {
+                    false
+                }
+            } else {
+                (u64::from(offset) + documents.len() as u64) < total
+            };
+            (documents, total, has_more)
         } else {
+            // The fallback cannot express the page's `LIMIT` (it filters in
+            // Rust first), so it bounds the scan instead: `cap + 1` rows are
+            // fetched, and the extra row is the overflow signal. The check runs
+            // before any child table is read, so an oversized scan costs one
+            // parent query, never a full materialisation of the children.
+            let cap = max_list_scan();
             let rows = self
                 .db
-                .fetch_all(&plan.select_all(&table, dialect)?)
+                .fetch_all(&plan.select_all_bounded(&table, dialect, cap)?)
                 .await?;
-            let mut documents: Vec<Value> = rows
-                .iter()
-                .filter_map(|row| {
-                    let owner = row.opt_str("owner");
-                    let owner = owner.as_deref();
-                    let data = row.str("data").ok()?;
-                    let value: Value = serde_json::from_str(&data).ok()?;
+            if rows.len() > cap as usize {
+                return Err(Error::Validation(ValidationError::Invalid(format!(
+                    "list scan for {doctype} exceeded {cap} rows; narrow the filters or add a User Permission predicate"
+                ))));
+            }
+            // The owner column feeds the per-row decision; it travels beside the
+            // document instead of inside it, so no value has to be cloned to
+            // hydrate the children first.
+            let mut values: Vec<Value> = Vec::with_capacity(rows.len());
+            let mut owners: Vec<Option<String>> = Vec::with_capacity(rows.len());
+            for row in &rows {
+                values.push(shape.row_to_document(row)?);
+                owners.push(row.opt_str("owner"));
+            }
+            read_children_batch(&mut WriteSink::Db(&self.db), &shape, doctype, &mut values).await?;
+            let mut documents: Vec<Value> = values
+                .into_iter()
+                .zip(owners)
+                .filter_map(|(value, owner)| {
                     // The resource identity the policy is evaluated against is the
-                    // row's own name. Read it from the document, which the engine
-                    // guarantees carries `name`.
+                    // row's own name, which the reconstruction always carries.
                     let doc_name = value
                         .get("name")
                         .and_then(|v| v.as_str())
@@ -481,7 +799,7 @@ impl DocumentEngine {
                     // must not empty the whole page. A row the caller can only
                     // read through a share is admitted by name (DOC8).
                     if !shared.contains(&doc_name) {
-                        can_read(ctx, &doc_name, owner).ok()?;
+                        can_read(ctx, &doc_name, owner.as_deref()).ok()?;
                     }
                     // FRA-03: a `User Permission` narrows the rows even when the
                     // role/share decision admits them.
@@ -504,30 +822,188 @@ impl DocumentEngine {
                 documents = filters::order_documents(documents, order_by);
             }
 
+            // The SQL path can express a keyset only over a column; when the
+            // ordering stays in Rust the boundary is applied here, after the
+            // sort, with the document representation the sort used.
+            if let Some(cursor) = &params.cursor {
+                documents.retain(|value| after_cursor(value, cursor, order_desc));
+            }
             let total = documents.len() as u64;
-            let documents = documents
-                .into_iter()
-                .skip(offset as usize)
-                .take(limit as usize)
-                .collect();
-            (documents, total)
+            let skip = offset as usize;
+            let take = limit as usize;
+            let has_more = documents.len() > skip.saturating_add(take);
+            let documents = documents.into_iter().skip(skip).take(take).collect();
+            (documents, total, has_more)
+        };
+
+        // The cursor is built from the rows *before* field projection, because
+        // a projection may drop the ordering field the cursor needs.
+        let next_cursor = if has_more {
+            next_cursor(
+                &documents,
+                doctype,
+                &order_field,
+                order_desc,
+                columns,
+                params,
+            )?
+        } else {
+            None
         };
 
         // Field-level read permissions and `Password` masking happen last, on
         // the rows that survived the filter and the page, so filtering and
-        // search still see the real values.
-        let mut documents: Vec<Value> = documents
-            .into_iter()
-            .map(|value| virtual_read(ctx, value))
-            .collect::<Result<Vec<_>>>()?;
+        // search still see the real values. The projection is passed through so
+        // a list that never asked for a virtual field does not compute one.
+        let mut documents = virtual_read_many(ctx, documents, params.fields.as_deref())?;
         if let Some(fields) = &params.fields {
             documents = documents
                 .into_iter()
                 .map(|value| project(value, fields))
                 .collect();
         }
-        Ok((documents, total))
+        Ok(crate::ListPage {
+            documents,
+            total,
+            next_cursor,
+        })
     }
+
+    /// Whether one row sorts after the last row of a keyset page.
+    ///
+    /// The probe is a keyset `LIMIT 1` with the same filters, so it answers for
+    /// exactly the page boundary the next request would use. It runs only when
+    /// a page is full, which is the only case where the answer is unknown.
+    // The shared `Error` taxonomy is intentionally not boxed.
+    #[allow(clippy::result_large_err)]
+    async fn has_row_after(
+        &self,
+        plan: &list_sql::Plan,
+        table: &str,
+        dialect: ferris_db::Dialect,
+        last: Option<&Value>,
+        order_field: &str,
+        columns: &[ferris_schema::FieldMeta],
+    ) -> Result<bool> {
+        let Some(last) = last else {
+            return Ok(false);
+        };
+        let Some(name) = last.get("name").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        let value = last.get(order_field).cloned().unwrap_or(Value::Null);
+        let plan = plan
+            .clone()
+            .with_keyset(&value, name.to_string(), columns)?;
+        Ok(self
+            .db
+            .fetch_optional(&plan.select_keyset(table, dialect, 1)?)
+            .await?
+            .is_some())
+    }
+}
+
+/// The ordering field and direction a list request applies.
+///
+/// Mirrors the planner: no `order_by` means the engine default `modified desc`,
+/// and a blank expression means the same. Used to identify a cursor and to read
+/// the ordering value of the last row.
+#[allow(clippy::option_if_let_else)]
+fn effective_order(params: &crate::ListQuery) -> (String, bool) {
+    match params
+        .order_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|expr| !expr.is_empty())
+    {
+        Some(expr) => {
+            let mut tokens = expr.split_whitespace();
+            let field = tokens.next().unwrap_or("name").to_string();
+            let desc = tokens
+                .next()
+                .is_some_and(|direction| direction.eq_ignore_ascii_case("desc"));
+            (field, desc)
+        }
+        None => ("modified".to_string(), true),
+    }
+}
+
+/// Whether `value` sorts after the cursor row in the requested direction.
+///
+/// Empty/missing order values sort last in both directions (`order_documents`
+/// documents that rule); a cursor sitting on one has nothing after it.
+fn after_cursor(value: &Value, cursor: &crate::ListCursor, desc: bool) -> bool {
+    let cell = value.get(&cursor.field);
+    let cell_empty = cell.is_none_or(|value| match value {
+        Value::Null => true,
+        Value::String(text) => text.is_empty(),
+        _ => false,
+    });
+    let cursor_empty = matches!(&cursor.value, Value::Null)
+        || matches!(&cursor.value, Value::String(text) if text.is_empty());
+    if cursor_empty {
+        return false;
+    }
+    if cell_empty {
+        return true;
+    }
+    let ordering = if desc {
+        filters::compare_cells(cell, Some(&cursor.value)).reverse()
+    } else {
+        filters::compare_cells(cell, Some(&cursor.value))
+    };
+    ordering.is_gt()
+        || (ordering.is_eq()
+            && value
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name > cursor.name.as_str()))
+}
+
+/// Build the token that asks for the page after `documents`.
+///
+/// `None` when the last row has no ordering value (there is nothing to key the
+/// next page on). On an explicit cursor request that is a typed error: silently
+/// stopping would drop the rest of a migration.
+#[allow(clippy::result_large_err)]
+fn next_cursor(
+    documents: &[Value],
+    doctype: &str,
+    order_field: &str,
+    order_desc: bool,
+    columns: &[ferris_schema::FieldMeta],
+    params: &crate::ListQuery,
+) -> Result<Option<String>> {
+    let Some(last) = documents.last() else {
+        return Ok(None);
+    };
+    let Some(name) = last.get("name").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let value = last.get(order_field).cloned().unwrap_or(Value::Null);
+    if matches!(value, Value::Null)
+        || !list_sql::cursor_value_is_bindable(order_field, &value, columns)
+    {
+        if params.cursor.is_some() {
+            return Err(Error::Validation(ValidationError::InvalidValue {
+                field: "cursor".to_string(),
+                message:
+                    "cannot continue: the ordering field is empty on the next row; order by a non-null field"
+                        .to_string(),
+            }));
+        }
+        return Ok(None);
+    }
+    Ok(Some(
+        crate::ListCursor {
+            doctype: doctype.to_string(),
+            field: order_field.to_string(),
+            desc: order_desc,
+            value,
+            name: name.to_string(),
+        }
+        .encode(),
+    ))
 }
 
 /// Refuse an operation whose context has no acting user.
@@ -552,6 +1028,7 @@ fn require_authenticated(ctx: &EngineContext<'_>, name: &str, action: Permission
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferris_schema::DoctypeMeta;
 
     fn single_meta() -> DoctypeMeta {
         DoctypeMeta {
@@ -688,41 +1165,8 @@ mod tests {
     /// same two calls return both rows and the document.
     #[tokio::test]
     async fn a_user_permission_narrows_the_list_and_the_single_read() {
-        use ferris_core::permissions::{
-            UserPermissionRule, UserPermissionRules, UserPermissionSource,
-            clear_user_permission_source, set_user_permission_source,
-        };
-        use std::sync::Arc;
-
-        struct Static(Vec<UserPermissionRule>);
-        impl UserPermissionSource for Static {
-            fn rules_for(&self, user: &str) -> UserPermissionRules {
-                UserPermissionRules::from(
-                    self.0
-                        .iter()
-                        .filter(|rule| rule.user == user)
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                )
-            }
-        }
-
-        static SERIALISE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        struct Installed {
-            _guard: std::sync::MutexGuard<'static, ()>,
-        }
-        impl Drop for Installed {
-            fn drop(&mut self) {
-                clear_user_permission_source();
-            }
-        }
-        fn install(rules: Vec<UserPermissionRule>) -> Installed {
-            let guard = SERIALISE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            set_user_permission_source(Arc::new(Static(rules)));
-            Installed { _guard: guard }
-        }
+        use crate::engine::tests::user_permission_source::install;
+        use ferris_core::permissions::UserPermissionRule;
 
         let meta = DoctypeMeta {
             name: "D1Customer".to_string(),

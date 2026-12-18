@@ -6,8 +6,9 @@
 //! `register_workspace_catalog()` invokes this after the DocType catalog
 //!.
 //!
-//! The sidebar mirrors §6.2: the identity DocTypes first, then profiles,
-//! permissions, logs and reports.
+//! The sidebar mirrors §6.2: the identity DocTypes first, then the user type,
+//! permissions and logs. Role/module profiles are not declared: `User.roles`
+//! and `User.allow_modules` are the live fields.
 #![allow(clippy::doc_markdown)]
 
 use ferris_core::workspaces::{
@@ -29,33 +30,14 @@ pub fn users_workspace() -> WorkspaceSpec {
         .item(Item::doctype("Role"))
         .item(Item::doctype("User Group"))
         .item(Item::doctype("User Invitation"))
-        .group(
-            "Profiles",
-            vec![
-                Item::doctype("Role Profile"),
-                Item::doctype("Module Profile"),
-                Item::doctype("User Type"),
-            ],
-        )
-        .group(
-            "Permissions",
-            vec![
-                Item::doctype("Role Permission Manager"),
-                Item::doctype("User Permission"),
-                Item::doctype("Role Permission for Page and Report"),
-                Item::doctype("Permission Inspector"),
-            ],
-        )
+        .item(Item::doctype("User Type"))
+        .group("Permissions", vec![Item::doctype("User Permission")])
         .group(
             "Logs",
-            vec![Item::doctype("Activity Log"), Item::doctype("Access Log")],
-        )
-        .group(
-            "Reports",
             vec![
-                Item::doctype("Permitted Documents For User"),
-                Item::doctype("Document Share Report"),
-                Item::doctype("User Doctype Permissions"),
+                Item::doctype("Activity Log"),
+                Item::doctype("Access Log"),
+                Item::doctype("Audit Event"),
             ],
         )
 }
@@ -94,11 +76,12 @@ mod tests {
             item.collect_doctypes(&mut linked);
         }
         let metas = crate::doctypes::doctype_metas();
-        // `Has Role` is a child table: the crate declares and registers it, but a
-        // child table has no list view of its own, so it is never a sidebar link.
-        // The same goes for `hidden` infrastructure tables (`DocPerm`, `Session`):
-        // `ferris-api` keeps hidden DocTypes out of the workspace tree, so they are
-        // reached through their stores, not a sidebar link.
+        // `Has Role` is a child table: the crate declares and registers it as the
+        // `Workspace.roles` target, but it grants nothing and a child table has no
+        // list view of its own, so it is never a sidebar link. The same goes for
+        // `hidden` infrastructure tables (`DocPerm`): `ferris-api` keeps hidden
+        // DocTypes out of the workspace tree, so they are reached through their
+        // stores, not a sidebar link.
         let mut expected: Vec<&str> = metas
             .iter()
             .filter(|meta| !meta.is_child_table && !meta.hidden)
@@ -107,5 +90,27 @@ mod tests {
         linked.sort_unstable();
         expected.sort_unstable();
         assert_eq!(linked, expected);
+    }
+
+    /// `Access Log` is live: `ferris-files` emits `AuditEvent::FileAccess` and the
+    /// host's observability sink writes the row, so removing it from the sidebar
+    /// or the catalogue would break a writer outside this crate.
+    #[test]
+    fn access_log_stays_linked_because_the_host_writes_it() {
+        let ws = users_workspace();
+        let mut linked = Vec::new();
+        for item in &ws.items {
+            item.collect_doctypes(&mut linked);
+        }
+        assert!(
+            linked.contains(&"Access Log"),
+            "Access Log has a host writer and must stay in the Users workspace"
+        );
+        assert!(
+            crate::doctypes::doctype_metas()
+                .iter()
+                .any(|meta| meta.name == "Access Log"),
+            "the declaration the host writer targets must stay registered"
+        );
     }
 }

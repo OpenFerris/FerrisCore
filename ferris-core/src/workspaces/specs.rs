@@ -64,6 +64,9 @@ pub struct WorkspaceSpec {
     /// Sidebar links, in display order.
     #[serde(default)]
     pub items: Vec<WorkspaceItemSpec>,
+    /// Native dashboard id this workspace renders (optional). Not a Link.
+    #[serde(default)]
+    pub dashboard: Option<String>,
 }
 
 /// One sidebar link (or group of links) inside a workspace.
@@ -88,6 +91,13 @@ pub struct WorkspaceItemSpec {
     /// Open an external URL in a new tab.
     #[serde(default)]
     pub open_in_new_tab: bool,
+    /// Optional JSON filters (Desk ListFilter shape) applied to a doctype link.
+    #[serde(default)]
+    pub filters: Option<String>,
+    /// Roles that may see this item. Empty means everyone admitted to the
+    /// workspace; a non-empty list requires the viewer to hold one of them.
+    #[serde(default)]
+    pub roles: Vec<String>,
     /// Non-empty => this item is a group (collapsible dropdown).
     #[serde(default)]
     pub children: Vec<WorkspaceItemSpec>,
@@ -176,6 +186,14 @@ impl WorkspaceFolderSpec {
     }
 }
 
+/// The Ferris logo as inline SVG, drawn on the host's own desk folder.
+///
+/// The same mark the documentation site and the favicon use: a teal gradient
+/// square with the gear ring and the `F`. It is inline (not a URL) so the desk
+/// grid can paint it through the icon renderer, which sanitises it like any
+/// other app-provided SVG.
+pub const FERRIS_LOGO_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Ferris"><defs><linearGradient id="ferris-logo-mark" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse"><stop stop-color="#2dd4bf"/><stop offset="0.55" stop-color="#0d9488"/><stop offset="1" stop-color="#115e59"/></linearGradient></defs><rect x="4" y="4" width="56" height="56" rx="16" fill="url(#ferris-logo-mark)"/><circle cx="32" cy="32" r="19" fill="none" stroke="#ecfeff" stroke-opacity="0.45" stroke-width="2"/><circle cx="32" cy="13" r="2.6" fill="#fbbf24"/><circle cx="32" cy="51" r="2.6" fill="#fbbf24"/><circle cx="13" cy="32" r="2.6" fill="#fbbf24"/><circle cx="51" cy="32" r="2.6" fill="#fbbf24"/><path d="M24 21h19v6H31v6h10v6H31v10h-7V21Z" fill="#f0fdfa"/></svg>"##;
+
 /// The host's desk folder: one grid folder holding every built-in workspace.
 ///
 /// The host declares it once and each built-in workspace names it through
@@ -186,7 +204,7 @@ impl WorkspaceFolderSpec {
 pub fn ferris_folder() -> WorkspaceFolderSpec {
     WorkspaceFolderSpec::new(FERRIS_FOLDER)
         .label("Ferris")
-        .icon("Boxes")
+        .icon(FERRIS_LOGO_SVG)
 }
 
 impl WorkspaceSpec {
@@ -225,6 +243,13 @@ impl WorkspaceSpec {
     #[must_use]
     pub fn item(mut self, item: WorkspaceItemSpec) -> Self {
         self.items.push(item);
+        self
+    }
+
+    /// Set the native dashboard id this workspace renders.
+    #[must_use]
+    pub fn dashboard(mut self, dashboard: impl Into<String>) -> Self {
+        self.dashboard = Some(dashboard.into());
         self
     }
 
@@ -310,6 +335,13 @@ impl WorkspaceItemSpec {
     #[must_use]
     pub const fn new_tab(mut self) -> Self {
         self.open_in_new_tab = true;
+        self
+    }
+
+    /// Set optional JSON filters (Desk ListFilter shape) for a doctype link.
+    #[must_use]
+    pub fn filters(mut self, filters: impl Into<String>) -> Self {
+        self.filters = Some(filters.into());
         self
     }
 }

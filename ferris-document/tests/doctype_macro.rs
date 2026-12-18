@@ -1,5 +1,7 @@
 //! Integration test for the `#[doctype]` macro: metadata, validation and CRUD.
 
+#![allow(unused_crate_dependencies)]
+
 use ferris_core::Value;
 use ferris_db::{Db, Stmt};
 use ferris_document::{Document, DocumentExt};
@@ -11,6 +13,9 @@ use serde::{Deserialize, Serialize};
     name = "ToDo",
     module = "core",
     naming = "TODO-.#####",
+    // The CRUD/amend tests drive submit/cancel; `set_docstatus` refuses those
+    // on a doctype that never declared the lifecycle.
+    is_submittable = true,
     permissions = [
         { role = "System Manager", read = true, write = true, create = true, delete = true },
         { role = "User", read = true, write = true, create = true },
@@ -58,14 +63,30 @@ fn admin_user() -> ferris_core::User {
 }
 
 async fn stored(db: &Db, name: &str) -> Value {
-    db.fetch_one(&Stmt::new(
-        "SELECT data FROM tabToDo WHERE name = ?",
-        vec![Value::from(name)],
-    ))
-    .await
-    .unwrap()
-    .json("data")
-    .unwrap()
+    // Columns are the only source of truth: read them, not a blob.
+    let row = db
+        .fetch_one(&Stmt::new(
+            "SELECT name, title, status, docstatus FROM tabToDo WHERE name = ?",
+            vec![Value::from(name)],
+        ))
+        .await
+        .unwrap();
+    let mut document = ferris_core::Map::new();
+    if let Some(value) = row.opt_str("name") {
+        document.insert("name".to_string(), Value::from(value));
+    }
+    for field in ["title", "status"] {
+        if let Some(value) = row.opt_str(field) {
+            document.insert(field.to_string(), Value::from(value));
+        }
+    }
+    let status = match row.opt_i64("docstatus").unwrap_or(0) {
+        1 => "submitted",
+        2 => "cancelled",
+        _ => "draft",
+    };
+    document.insert("docstatus".to_string(), Value::from(status));
+    Value::Object(document)
 }
 
 #[test]
@@ -149,7 +170,10 @@ async fn test_lifecycle_hook_runs_on_insert() {
         HookPoint::BeforeInsert,
         Box::new(|_ctx, doc| {
             if doc.get_field("title") == Some(&ferris_core::Value::from("hook-me")) {
-                doc.set_field("status".to_string(), ferris_core::Value::from("hooked"));
+                // A valid option: since `BeforeInsert` now runs before schema
+                // validation, an out-of-vocabulary value here is rejected (the
+                // point of the ordering), so the fixture must be honest.
+                doc.set_field("status".to_string(), ferris_core::Value::from("closed"));
             }
             Box::pin(async { Ok::<(), ferris_core::Error>(()) })
         }),
@@ -163,7 +187,7 @@ async fn test_lifecycle_hook_runs_on_insert() {
         doc.insert(&db).await.unwrap();
 
         let value = stored(&db, "TODO-HOOK").await;
-        assert_eq!(value.get("status").and_then(Value::as_str), Some("hooked"));
+        assert_eq!(value.get("status").and_then(Value::as_str), Some("closed"));
     })
     .await;
 }

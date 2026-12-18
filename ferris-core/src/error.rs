@@ -152,6 +152,11 @@ pub enum AuthError {
     OAuthCodeExchange(String),
     #[error("oauth token refresh failed: {0}")]
     OAuthTokenRefresh(String),
+    /// An external directory (LDAP) could not authenticate or answer. The
+    /// message is written by the directory adapter and must never carry a
+    /// password or a bind credential.
+    #[error("directory error: {0}")]
+    Directory(String),
     #[error("not found: {0}")]
     NotFound(String),
 }
@@ -181,6 +186,23 @@ pub enum ValidationError {
     InvalidValue { field: String, message: String },
     #[error("constraint violated: {0}")]
     Constraint(String),
+    /// A `Link`/`Dynamic Link`/`Table MultiSelect` value names a document that
+    /// does not exist in the target `DocType`.
+    ///
+    /// It carries all four facts a caller needs to fix the body (source
+    /// `DocType`, field path, target `DocType` and the missing value) and is mapped
+    /// to `422 Unprocessable Entity` by the REST layer. The generic
+    /// [`Self::Field`] variant stays a `400`: the body is syntactically fine
+    /// here, it just points at a row that is not there.
+    #[error(
+        "`{doctype}.{field}` names `{value}`, but no `{target}` document with that name exists"
+    )]
+    LinkNotFound {
+        doctype: String,
+        field: String,
+        target: String,
+        value: String,
+    },
     /// A malformed input that is not tied to a named document field (a raw
     /// value, a query parameter, a payload envelope). Prefer [`ValidationError::InvalidValue`]
     /// or a field-specific variant when the field is known; this is the typed
@@ -195,6 +217,43 @@ pub enum DocumentError {
     NotFound { doctype: String, name: String },
     #[error("document already exists: {doctype}/{name}")]
     AlreadyExists { doctype: String, name: String },
+    /// A lifecycle transition the document's current state does not allow.
+    ///
+    /// The request is well formed, so this is a `409 conflict` (the same class
+    /// as [`Self::AlreadyExists`]) and not a validation `400`: submitting an
+    /// already-submitted document or cancelling a draft is a disagreement with
+    /// the stored state, and retrying only works after the caller re-reads the
+    /// document.
+    #[error("`{doctype}/{name}` cannot transition from {from} to {to}")]
+    InvalidTransition {
+        doctype: String,
+        name: String,
+        from: String,
+        to: String,
+    },
+    /// The client's `expected-version` precondition no longer matches the
+    /// stored row.
+    ///
+    /// The request is well formed but stale, so it is a `409 conflict`; the
+    /// caller must re-read the document. `expected` is the `modified` the
+    /// client sent and `current` the stored one, so the client can tell a
+    /// genuine race from a malformed precondition.
+    #[error(
+        "`{doctype}/{name}` changed since it was read (expected `{expected}`, stored `{current}`)"
+    )]
+    VersionConflict {
+        doctype: String,
+        name: String,
+        expected: String,
+        current: String,
+    },
+    /// An idempotency key was reused for a different command payload.
+    ///
+    /// The first batch with `(app, key)` is already committed; replaying the
+    /// key with a different body would silently return the wrong documents, so
+    /// it is a `409 conflict` instead.
+    #[error("idempotency key `{key}` for app `{app}` was reused with a different payload")]
+    IdempotencyConflict { app: String, key: String },
     #[error("document is submitted, cannot modify")]
     Submitted,
     #[error("document is cancelled")]
@@ -219,6 +278,30 @@ pub enum DocumentError {
     VirtualFieldReadOnly { doctype: String, field: String },
     #[error("`{doctype}.{field}` is virtual but no provider is registered for it")]
     VirtualFieldProviderMissing { doctype: String, field: String },
+    /// The registered provider for a Virtual DocField failed while computing.
+    ///
+    /// The provider (a WASM app's `virtual-field`, or a Rust adapter) rejected
+    /// the call, trapped, or returned a malformed answer. Typed on purpose: one
+    /// broken field provider must neither take the server down nor be reported
+    /// as a stored value.
+    #[error("the provider for virtual field `{doctype}.{field}` failed: {message}")]
+    VirtualFieldProviderFailed {
+        doctype: String,
+        field: String,
+        message: String,
+    },
+    /// The registered provider for a Virtual DocType failed while answering.
+    ///
+    /// The provider (a WASM app's `virtual-call`, or a Rust adapter) rejected
+    /// the call, trapped, or returned a malformed answer. It is a typed
+    /// failure, never a panic: one broken provider must not take the server
+    /// down.
+    #[error("the provider for virtual DocType `{doctype}` failed: {message}")]
+    VirtualDoctypeProviderFailed { doctype: String, message: String },
+    /// The provider for a Virtual DocType did not answer within the call
+    /// deadline (the host's epoch budget), so the call is a gateway timeout.
+    #[error("the provider for virtual DocType `{doctype}` did not answer in time")]
+    VirtualDoctypeProviderTimeout { doctype: String },
     #[error("link validation failed: {field} -> {target}")]
     LinkValidation { field: String, target: String },
     #[error("child table error: {0}")]
@@ -290,6 +373,11 @@ pub enum JobError {
     QueueNotFound(String),
     #[error("queue backend unavailable: {0}")]
     Connection(String),
+    /// The operation needs a resource that is momentarily occupied and cannot
+    /// be queued without risking a deadlock (a plugin re-entering its own busy
+    /// instance). Retryable: the caller may try again once the work finishes.
+    #[error("resource busy: {0}")]
+    Busy(String),
 }
 
 #[derive(Error, Debug)]
@@ -368,6 +456,8 @@ pub enum WorkflowError {
     ApprovalRequired,
     #[error("workflow already exists: {0}")]
     AlreadyExists(String),
+    #[error("invalid workflow definition: {0}")]
+    InvalidDefinition(String),
 }
 
 /// Failures of *encoding/decoding* our own data.

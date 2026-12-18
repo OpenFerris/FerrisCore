@@ -89,6 +89,59 @@ pub const FIELDTYPES: &[&str] = &[
     "Column Break",
 ];
 
+/// The fieldtypes that never get a physical column of their own.
+///
+/// `Table` is stored as its own child table (see
+/// [`crate::doctype_columns::child_table_columns`]); the three break types are
+/// pure form layout; `HTML`, `Button`, `Image`, `Fold` and `Heading` carry no
+/// value of their own (an `Image` renders another field's value). Kept here,
+/// next to [`FIELDTYPES`], so the builder catalogue and the DDL generator read
+/// the same list. `Fold` is not in [`FIELDTYPES`] — it is Frappe's fieldtype
+/// name for a form fold and only appears in stored declarations — so it is
+/// listed for the generator's benefit even though [`describe`] never emits it.
+pub const NON_STORED_FIELDTYPES: &[&str] = &[
+    "Table",
+    "Section Break",
+    "Column Break",
+    "Tab Break",
+    "HTML",
+    "Button",
+    "Image",
+    "Fold",
+    "Heading",
+];
+
+/// One entry of the builder's fieldtype catalogue.
+///
+/// `layout` is the three structural breaks (they only arrange the form);
+/// `virtual` means the type has no value column of its own (a `Table` lives in
+/// a child table, the breaks and the valueless display types store nothing).
+/// Both are derived from [`FIELDTYPES`] and [`NON_STORED_FIELDTYPES`], so a
+/// type can only disagree with the DDL generator by being added to one list and
+/// not the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct FieldTypeInfo {
+    pub name: &'static str,
+    pub layout: bool,
+    /// Written as a raw identifier because `virtual` is reserved in edition
+    /// 2024; the rename keeps the plain wire spelling the Desk reads.
+    #[serde(rename = "virtual")]
+    pub r#virtual: bool,
+}
+
+/// The full catalogue the Desk builder renders, in canonical order.
+#[must_use]
+pub fn describe() -> Vec<FieldTypeInfo> {
+    FIELDTYPES
+        .iter()
+        .map(|name| FieldTypeInfo {
+            name,
+            layout: is_layout(name),
+            r#virtual: NON_STORED_FIELDTYPES.contains(name),
+        })
+        .collect()
+}
+
 /// Resolve `name` to its canonical wire spelling, or `None` when it is not a
 /// known fieldtype.
 ///

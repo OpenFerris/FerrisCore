@@ -1,6 +1,6 @@
 use super::super::*;
 use ferris_core::hooks::DocStatus;
-use ferris_core::permissions::{ALL_USER_ROLE, SYSTEM_MANAGER_ROLE};
+use ferris_core::permissions::{ALL_USER_ROLE, is_superuser};
 use ferris_core::{Error, Result, Value};
 
 /// A workflow move the engine has validated but not yet persisted.
@@ -70,11 +70,22 @@ pub(crate) fn enforce_workflow(
         DocStatus::Cancelled => "Cancel",
         DocStatus::Draft => "Amend",
     };
+    let capability = match target {
+        DocStatus::Submitted => "submit",
+        DocStatus::Cancelled => "cancel",
+        DocStatus::Draft => "amend",
+    };
     let from_state = document
         .get("workflow_state")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(workflow.initial_state.as_str());
+    if !workflow.allows(from_state, capability) {
+        return Err(Error::Validation(ValidationError::Invalid(format!(
+            "`{}` is not {capability}able from workflow state `{from_state}`",
+            ctx.doctype
+        ))));
+    }
     let roles = caller_roles(ctx);
     let context: HashMap<String, Value> = document
         .as_object()
@@ -163,6 +174,69 @@ pub(super) fn resolve_workflow_update(
     }))
 }
 
+/// Validate a `workflow_state` carried by an **insert** body.
+///
+/// An insert has no stored state, so the source is the workflow's
+/// `initial_state`. The body may name that state, or any draft state reachable
+/// from it by a declared transition; a state that declares `submitted` or
+/// `cancelled` is refused because [`insert`](super::insert) always creates a
+/// draft. Without a registered workflow the key is refused for the same reason
+/// an update refuses it: there is no state machine to validate against.
+///
+/// `Ok(None)` means the doctype has no workflow and no state is stored. When a
+/// workflow exists, the initial state is written even when the body does not
+/// name it, so the list and the form show the same label before the first
+/// transition.
+///
+/// # Errors
+///
+/// A validation error when the doctype has no workflow, the state is empty or
+/// unknown, the transition is not declared, or the target state is not a draft.
+pub(super) fn resolve_workflow_insert(
+    ctx: &EngineContext<'_>,
+    incoming: &HashMap<String, Value>,
+) -> Result<Option<String>> {
+    let Some(requested) = incoming.get("workflow_state") else {
+        return Ok(crate::workflow::global_workflow_engine()
+            .get(&ctx.doctype)
+            .map(|workflow| workflow.initial_state));
+    };
+    let Some(requested) = requested
+        .as_str()
+        .map(str::trim)
+        .filter(|state| !state.is_empty())
+    else {
+        return Err(Error::Validation(ValidationError::Invalid(
+            "`workflow_state` must name a workflow state".to_string(),
+        )));
+    };
+    let Some(workflow) = crate::workflow::global_workflow_engine().get(&ctx.doctype) else {
+        return Err(Error::Validation(ValidationError::Invalid(format!(
+            "`{}` has no workflow, so `workflow_state` cannot be set",
+            ctx.doctype
+        ))));
+    };
+    let from_state = workflow.initial_state.as_str();
+    let outcome = if from_state == requested {
+        let state = workflow.state(requested).ok_or_else(|| {
+            Error::Workflow(ferris_core::WorkflowError::NotFound(requested.to_string()))
+        })?;
+        crate::workflow::TransitionOutcome {
+            state: state.state.clone(),
+            doc_status: state.doc_status,
+        }
+    } else {
+        workflow.apply_to(from_state, requested, &caller_roles(ctx), incoming)?
+    };
+    if outcome.doc_status != DocStatus::Draft {
+        return Err(Error::Validation(ValidationError::Invalid(format!(
+            "`{}` is created as a draft; workflow state `{}` is {:?}",
+            ctx.doctype, outcome.state, outcome.doc_status
+        ))));
+    }
+    Ok(Some(outcome.state))
+}
+
 /// Enforce the source state's `allow_edit` role list on an ordinary update.
 ///
 /// Frappe's `Workflow State.allow_edit` names the roles that may edit the
@@ -191,7 +265,7 @@ pub(super) fn enforce_state_edit(
         return Ok(());
     }
     let allowed = ctx.user.as_ref().is_some_and(|user| {
-        user.has_role(SYSTEM_MANAGER_ROLE)
+        is_superuser(user)
             || state
                 .allow_edit
                 .iter()
@@ -208,6 +282,56 @@ pub(super) fn enforce_state_edit(
             "`{key}` cannot be edited while `{}` is in workflow state `{state_name}`",
             ctx.doctype
         ))));
+    }
+    Ok(())
+}
+
+/// Capability gate for an ordinary update (B1).
+///
+/// When the current workflow state lacks `write`, only `workflow_state` and
+/// fields declared `allow_on_submit` on the DocType may be carried by `incoming`.
+/// With no registered workflow this is a no-op, so the base draft/submitted/
+/// cancelled behaviour is unchanged.
+pub(crate) fn enforce_write_capability(
+    ctx: &EngineContext<'_>,
+    meta: Option<&ferris_schema::DoctypeMeta>,
+    stored: &HashMap<String, Value>,
+    incoming: &HashMap<String, Value>,
+) -> Result<()> {
+    let Some(workflow) = crate::workflow::global_workflow_engine().get(&ctx.doctype) else {
+        return Ok(());
+    };
+    let state_name = stored
+        .get("workflow_state")
+        .and_then(Value::as_str)
+        .filter(|state| !state.is_empty())
+        .unwrap_or(workflow.initial_state.as_str());
+    if workflow.allows(state_name, "write") {
+        return Ok(());
+    }
+    // `allow_on_submit` is the existing exception only for a submitted row;
+    // a custom draft state without `write` must not use it to bypass the gate.
+    let submitted = stored
+        .get("docstatus")
+        .and_then(Value::as_str)
+        .map(docstatus_from_str)
+        .is_some_and(DocStatus::is_submitted);
+    for key in incoming.keys() {
+        if key == "workflow_state" {
+            continue;
+        }
+        let allow_on_submit = submitted
+            && meta.is_some_and(|m| {
+                m.fields
+                    .iter()
+                    .any(|f| f.fieldname == *key && f.allow_on_submit)
+            });
+        if !allow_on_submit {
+            return Err(Error::Validation(ValidationError::Invalid(format!(
+                "`{key}` cannot be written while `{}` is in workflow state `{state_name}`",
+                ctx.doctype
+            ))));
+        }
     }
     Ok(())
 }

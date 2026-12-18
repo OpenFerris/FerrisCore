@@ -51,7 +51,7 @@ fn field_mask_allowed(ctx: &EngineContext<'_>, field: &FieldMeta) -> bool {
     let Some(user) = ctx.user.as_ref() else {
         return false;
     };
-    if user.has_role(ferris_core::permissions::SYSTEM_MANAGER_ROLE) {
+    if ferris_core::permissions::is_superuser(user) {
         return true;
     }
     meta.permissions.iter().any(|rule| {
@@ -62,13 +62,13 @@ fn field_mask_allowed(ctx: &EngineContext<'_>, field: &FieldMeta) -> bool {
 }
 
 /// A `Password` fieldtype: hashed on write, masked on read.
-fn is_password_field(field: &FieldMeta) -> bool {
+pub(in crate::engine) fn is_password_field(field: &FieldMeta) -> bool {
     field.fieldtype == "Password"
 }
 
 /// A `Secret` fieldtype: encrypted on write, masked on read, recoverable by a
 /// trusted context through [`DocumentEngine::read_secret`].
-fn is_secret_field(field: &FieldMeta) -> bool {
+pub(in crate::engine) fn is_secret_field(field: &FieldMeta) -> bool {
     field.fieldtype == "Secret"
 }
 
@@ -91,7 +91,7 @@ pub(in crate::engine) fn field_read_allowed(ctx: &EngineContext<'_>, field: &Fie
 /// * a field at a level the caller may not write is **dropped**, so the update
 ///   keeps the stored value and an insert stores nothing there; and
 /// * a `Password` value that is the read mask means "unchanged" and is dropped,
-///   while any other value is hashed before it can reach the blob;
+///   while any other value is hashed before it can reach its column;
 /// * a `Secret` value follows the same mask rule, but is **encrypted** (AES-GCM,
 ///   see `ferris_core::secret`) so a trusted runtime can recover it. Writing an
 ///   already-encrypted envelope is rejected: it would store a double-wrapped
@@ -108,9 +108,11 @@ pub(in crate::engine) fn apply_field_permissions_write(
     // stored row exists for the metadata to describe; `insert` deliberately
     // keeps accepting them because the framework's own migrations write rows
     // through a partial `ctx.meta` (a legacy password written while the field
-    // was undeclared, a runtime table with no declared fields). The keys that
-    // matter — `idx`, `parent*`, `amended_from`, `workflow_state`,
-    // `modified_by` — are refused on both paths, right here.
+    // was undeclared, a runtime table with no declared fields). The structural
+    // keys (`idx`, `parent*`, `amended_from`) and `modified_by` are refused on
+    // both paths here; `workflow_state` is validated separately by the
+    // workflow resolver on insert and update, because a declared transition is
+    // the only way it may move.
     reject_engine_field_writes(ctx, fields)?;
     // `User Permission`: a `Link` to a value outside the caller's rules is a
     // denial, before the field rules drop anything (a dropped field would
@@ -259,7 +261,7 @@ fn user_permission_groups<'a>(
 /// other engine decision takes.
 fn acting_user_permissions(ctx: &EngineContext<'_>) -> Option<UserPermissionRules> {
     let user = ctx.user.as_ref()?;
-    if user.has_role(ferris_core::permissions::SYSTEM_MANAGER_ROLE) {
+    if ferris_core::permissions::is_superuser(user) {
         return None;
     }
     let rules = user_permissions_for(&user.id);
@@ -326,10 +328,16 @@ pub(in crate::engine) fn user_permission_allows(ctx: &EngineContext<'_>, documen
         .all(|(allow, group)| user_permission_group_allows(ctx, document, allow, group))
 }
 
-/// [`user_permission_allows`] as an error, for the single-document read paths.
-pub(in crate::engine) fn enforce_user_permission_read(
+/// [`user_permission_allows`] as an error, for any action.
+///
+/// The read paths used to be the only callers; `update` and `delete` authorised
+/// against the role rules alone, so a user limited to `Customer A` could still
+/// rewrite or trash a `Customer B` row it owned. Every action that reads a
+/// stored document now runs this against that document.
+pub(in crate::engine) fn enforce_user_permission(
     ctx: &EngineContext<'_>,
     document: &Value,
+    action: Permission,
 ) -> Result<()> {
     if user_permission_allows(ctx, document) {
         return Ok(());
@@ -339,9 +347,17 @@ pub(in crate::engine) fn enforce_user_permission_read(
         .and_then(Value::as_str)
         .unwrap_or_default();
     Err(Error::Authz(ferris_core::AuthzError::PermissionDenied {
-        action: Permission::Read.as_str().to_string(),
+        action: action.as_str().to_string(),
         resource: format!("{} {name}", ctx.doctype),
     }))
+}
+
+/// [`enforce_user_permission`] for a read.
+pub(in crate::engine) fn enforce_user_permission_read(
+    ctx: &EngineContext<'_>,
+    document: &Value,
+) -> Result<()> {
+    enforce_user_permission(ctx, document, Permission::Read)
 }
 
 /// Reject a write whose `Link` fields name a value the caller may not reach.
@@ -478,15 +494,15 @@ pub const SYSTEM_FIELDS: [&str; 10] = [
 /// `owner`/`creation`/`modified`/`modified_by`/`docstatus`/`amended_from` accept
 /// the value the engine already stores (a read-modify-write round trip is
 /// legitimate); these carry no such meaning and are refused outright.
-/// `workflow_state` is excluded here because the update path validates and then
-/// strips it before this check, and an insert must not name one.
+/// `workflow_state` is excluded here because the workflow resolver validates it
+/// separately on insert and update before the row is written.
 const STRUCTURAL_FIELDS: [&str; 4] = ["idx", "parent", "parenttype", "parentfield"];
 
 /// Reject the keys that are never document data, and refute a caller-chosen
 /// `modified_by`.
 ///
 /// Runs on both insert and update, before the field-level rules, so an
-/// undeclared key never reaches a blob. `modified_by` is accepted only when it
+/// undeclared key never reaches a column. `modified_by` is accepted only when it
 /// equals the acting session's id (the value the engine is about to stamp);
 /// with no session it is dropped, because keeping a caller-chosen name there
 /// would attribute the write to somebody who did not make it.
@@ -611,10 +627,8 @@ mod tests {
         }
     }
 
-    static SERIALISE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     struct Installed {
-        _guard: std::sync::MutexGuard<'static, ()>,
+        _guard: crate::test_scope::ScopeGuard,
     }
 
     impl Drop for Installed {
@@ -624,9 +638,7 @@ mod tests {
     }
 
     fn install(rules: Vec<UserPermissionRule>) -> Installed {
-        let guard = SERIALISE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = crate::test_scope::lock();
         set_user_permission_source(Arc::new(Static(rules)));
         Installed { _guard: guard }
     }

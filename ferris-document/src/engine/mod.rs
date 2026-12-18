@@ -4,16 +4,15 @@
 //! the dynamic REST/Desk path, so every write goes through the same lifecycle:
 //! validation, lifecycle hooks and (when a user is provided) permissions.
 //!
-//! Tables are `tab<DocType>` with fixed standard columns plus a `data` JSON
-//! blob holding the document fields. The column list is **not** written here:
-//! it lives in [`ferris_schema::migration::document_columns`], which the
-//! migration runner uses too. The engine used to carry its own copy of the
-//! `CREATE TABLE`, and the two definitions were incompatible — the migration
-//! declared `modified_by NOT NULL` and no `data`, so whichever ran first
-//! decided whether the other could work at all.
+//! Tables are `tab<DocType>` with fixed standard columns plus one real column
+//! per declared field (and one table per child table); the document `Value` is
+//! reconstructed on read. The column list is **not** written here: it lives in
+//! [`ferris_schema::migration::document_columns`], which the migration runner
+//! uses too. The engine used to carry its own copy of the `CREATE TABLE`, and
+//! the two definitions were incompatible.
 //!
-//! Storing fields as JSON keeps the layout identical for compiled DocTypes and
-//! runtime-defined ones (custom fields), at the cost of not indexing fields.
+//! There is no `data` JSON blob (ADR 0001): columns are the only source of
+//! truth, so filters and indexes see every declared field.
 
 use crate::filters::{self, ListFilter};
 use ferris_core::User;
@@ -37,7 +36,12 @@ pub struct ListQuery {
     pub offset: Option<u32>,
     /// Column ordering: `"field"`, `"field asc"` or `"field desc"`.
     pub order_by: Option<String>,
-    /// Case-insensitive substring match over the document's string values.
+    /// Case-insensitive text match over the document's string values.
+    ///
+    /// The engine answers it from the database's native full-text index when one
+    /// is available, which is a **token** match (`alpha` finds `alpha`, not
+    /// `alphabet`); without an index it falls back to a case-insensitive
+    /// substring scan of every string leaf of the document.
     pub search: Option<String>,
     /// Restrict the result to these document names.
     ///
@@ -45,6 +49,26 @@ pub struct ListQuery {
     /// engine: the caller resolves it against its own side tables (see
     /// `only_liked` in the API layer) and the engine keeps doing the filtering.
     pub only_names: Option<HashSet<String>>,
+    /// Page after this keyset boundary instead of after `offset` rows.
+    ///
+    /// Cursor paging is what a migration uses: the boundary is a key, not a
+    /// position, so a row written while the walk runs cannot shift a page and
+    /// skip or repeat another. `offset` is ignored when a cursor is set.
+    pub cursor: Option<crate::ListCursor>,
+}
+
+/// One page of a list: its rows, the filtered total, and the token that asks
+/// for the next page.
+///
+/// `next_cursor` is `None` exactly when there is no following row. A short page
+/// is already the end; a full page asks the engine for one row after its last
+/// key (a keyset `LIMIT 1` probe) before handing out a token, so a caller never
+/// has to make one extra request to discover the end.
+#[derive(Debug, Clone)]
+pub struct ListPage {
+    pub documents: Vec<Value>,
+    pub total: u64,
+    pub next_cursor: Option<String>,
 }
 
 impl ListQuery {
@@ -177,32 +201,6 @@ fn to_fields(data: &Value) -> Result<HashMap<String, Value>> {
     }
 }
 
-/// Seed a Single's field defaults into `fields` for keys the caller left unset.
-///
-/// Frappe materialises a Single's one document during `migrate`, applying each
-/// field's `default`, so the row exists with usable values before anyone opens
-/// it. This engine materialises it lazily instead, and this is the other half of
-/// that: without the defaults, a Single with a required field could never be
-/// auto-created. Only absent keys are filled — a value the caller supplied is
-/// never overwritten.
-fn apply_single_defaults(meta: Option<&DoctypeMeta>, fields: &mut HashMap<String, Value>) {
-    let Some(meta) = meta else {
-        return;
-    };
-    for field in &meta.fields {
-        let Some(default) = field.default.as_deref() else {
-            continue;
-        };
-        if default.is_empty() || fields.contains_key(&field.fieldname) {
-            continue;
-        }
-        fields.insert(
-            field.fieldname.clone(),
-            coerce_default(&field.fieldtype, default),
-        );
-    }
-}
-
 /// Parse a `FieldMeta::default` string into the value its `fieldtype` implies.
 ///
 /// Defaults are declared as strings in the registry, so a `Check` default of
@@ -222,6 +220,16 @@ fn coerce_default(fieldtype: &str, default: &str) -> Value {
         "Float" | "Currency" | "Percent" => default
             .parse::<f64>()
             .map_or_else(|_| Value::from(default), Value::from),
+        // A `JSON` default is declared as JSON text (`"[]"`, `"{}"`), and the
+        // validator requires an object or array. Parsing it here is what makes
+        // the declaration mean the value it spells instead of a string that the
+        // write is then right to reject.
+        "JSON" => match serde_json::from_str::<serde_json::Value>(default) {
+            Ok(json @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+                Value::from_json(json)
+            }
+            _ => Value::from(default),
+        },
         _ => Value::from(default),
     }
 }
@@ -261,6 +269,13 @@ pub struct EngineContext<'a> {
     /// as usual, but no guest handler re-enters on it. Used to break the
     /// reentrancy loop a plugin creates when it reacts to its own write.
     pub suppress_events: bool,
+    /// The canonical `modified` the client read before this write.
+    ///
+    /// `update`, `submit`, `cancel` and `delete` compare it with the stored
+    /// `modified` **before** writing; a mismatch is a
+    /// [`ferris_core::DocumentError::VersionConflict`]. `None` opts out, and
+    /// `create` ignores it.
+    pub expected_version: Option<String>,
     /// Leave `Password` fields unmasked on read.
     ///
     /// This is an internal authentication-store privilege, not a role: the
@@ -278,6 +293,11 @@ pub struct EngineContext<'a> {
     /// Reads still mask `Secret` values either way; only this flag makes the
     /// plaintext reachable at all.
     pub reveal_secrets: bool,
+    /// The clock, zone and `:Token` values dynamic defaults resolve against.
+    ///
+    /// See [`DefaultContext`]. `Today`, `Now`, `__user` and `:Token` defaults
+    /// read it; a literal default never does.
+    pub defaults: DefaultContext,
 }
 
 impl<'a> EngineContext<'a> {
@@ -294,8 +314,10 @@ impl<'a> EngineContext<'a> {
             allow_anonymous: false,
             allow_explicit_name: false,
             suppress_events: false,
+            expected_version: None,
             reveal_password_hash: false,
             reveal_secrets: false,
+            defaults: DefaultContext::default(),
         }
     }
 
@@ -320,6 +342,16 @@ impl<'a> EngineContext<'a> {
     /// Suppress the plugin `doctype-event` forwarder for this operation.
     pub fn suppress_events(mut self) -> Self {
         self.suppress_events = true;
+        self
+    }
+
+    /// Require the stored row to still carry this `modified` value.
+    ///
+    /// The engine compares it before writing an `update`/`submit`/`cancel`/
+    /// `delete`; a mismatch is [`ferris_core::DocumentError::VersionConflict`].
+    /// `create` ignores it.
+    pub fn with_expected_version(mut self, expected: impl Into<String>) -> Self {
+        self.expected_version = Some(expected.into());
         self
     }
 
@@ -374,10 +406,28 @@ pub struct ApplyOp<'a> {
     pub ctx: EngineContext<'a>,
     /// The write to perform.
     pub op: ApplyKind,
+    /// Optional batch-local handle for this op's row.
+    ///
+    /// A `create`/`upsert` registers the resulting name (including one minted
+    /// by a naming series) under this handle; a later `update`/`delete`/
+    /// `submit`/`cancel` in the same batch names the row through it — or
+    /// through `$ref` inside another document's body — instead of knowing the
+    /// name in advance. Handles are unique inside one batch and only resolve to
+    /// rows written **earlier** in the same call. An op that addresses an
+    /// existing row takes exactly one of `name` (the [`ApplyKind`] field) and
+    /// `reference`.
+    pub reference: Option<String>,
 }
 
 /// The body of an [`ApplyOp`].
 pub enum ApplyKind {
+    /// Insert a new row.
+    ///
+    /// Unlike [`Self::Upsert`] this never updates: a name that already exists
+    /// is [`DocumentError::AlreadyExists`]. It exists so a batch can create a
+    /// row without turning a duplicate into a silent overwrite; a series-backed
+    /// DocType still mints its name inside the transaction.
+    Create(Value),
     /// Create-or-update by the body's `name`, like `docstore::upsert`.
     Upsert(Value),
     /// Update the named row with the body.
@@ -392,6 +442,27 @@ pub enum ApplyKind {
         /// Row name.
         name: String,
     },
+    /// Submit the named draft row: `Draft -> Submitted`.
+    ///
+    /// The transition runs inside the batch transaction (before-hooks,
+    /// validation, the row write and its version row), and its after-points are
+    /// delivered with the rest of the batch once it commits. Submitting a row
+    /// that is already submitted is [`DocumentError::InvalidTransition`]
+    /// (`409 conflict`): the request is well formed but disagrees with the
+    /// stored state, so the caller must re-read the document.
+    Submit {
+        /// Row name.
+        name: String,
+    },
+    /// Cancel the named submitted row: `Submitted -> Cancelled`.
+    ///
+    /// Same transactional and after-point contract as [`Self::Submit`]. A
+    /// draft cannot be cancelled: that is [`DocumentError::InvalidTransition`]
+    /// too, not a silent no-op.
+    Cancel {
+        /// Row name.
+        name: String,
+    },
 }
 
 /// Metadata-driven document engine.
@@ -401,17 +472,62 @@ pub struct DocumentEngine {
     ensured: Arc<OnceLock<RwLock<HashSet<String>>>>,
 }
 
+/// The tables already ensured for each process-wide `Db` identity.
+///
+/// `DocumentEngine::new` is cheap and is called per request in the observability
+/// path; the cache must therefore outlive one engine. Keying it by `Db::id`
+/// means every clone of one pool shares the same set, and a second database in
+/// the same process starts with its own.
+static ENSURED_BY_DB: OnceLock<RwLock<HashMap<u64, Arc<OnceLock<RwLock<HashSet<String>>>>>>> =
+    OnceLock::new();
+
+fn ensured_for(db_id: u64) -> Arc<OnceLock<RwLock<HashSet<String>>>> {
+    let map = ENSURED_BY_DB.get_or_init(|| RwLock::new(HashMap::new()));
+    // Every engine construction looks the entry up; the write lock is only
+    // needed the first time a database is seen. Keeping it a `RwLock` turns the
+    // common path into a shared read instead of serialising every request on one
+    // process-wide mutex (audit finding 16).
+    if let Some(entry) = map
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&db_id)
+    {
+        return Arc::clone(entry);
+    }
+    let mut map = map.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(map.entry(db_id).or_default())
+}
+
+pub(crate) mod defaults;
 mod read;
+mod search;
 mod secret;
 mod shares;
 pub(crate) mod support;
 mod write;
 
+pub use defaults::DefaultContext;
+pub use write::{AppCommandScope, DEFAULT_APP_COMMAND_TTL_SECONDS, purge_expired_app_commands};
+
 pub use support::SYSTEM_FIELDS;
 pub(crate) use support::is_engine_field;
 pub use support::{
-    VirtualDoctypeProvider, VirtualFieldProvider, register_virtual_doctype, register_virtual_field,
+    VirtualDoctypeProvider, VirtualFieldBatchProvider, VirtualFieldContextProvider,
+    VirtualFieldProvider, register_virtual_doctype, register_virtual_field,
+    register_virtual_field_batch, register_virtual_field_sql, register_virtual_field_with_context,
 };
+
+/// Whether the installed `User Permission` rules admit `document`.
+///
+/// This is the same predicate the engine applies row by row on reads and
+/// writes, exposed so `platform.can` can answer a row-level question instead of
+/// only the DocType-level policy. `ctx.meta` must be the effective metadata
+/// (the link fields are what make a rule about another DocType reachable), and
+/// `ctx.user` is the caller being asked about; a superuser is unrestricted.
+#[must_use]
+pub fn user_permission_allows_document(ctx: &EngineContext<'_>, document: &Value) -> bool {
+    support::user_permission_allows(ctx, document)
+}
 
 #[cfg(test)]
 mod tests;

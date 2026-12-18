@@ -10,7 +10,12 @@
 
 pub mod country;
 pub mod date;
+/// The native helpers delegate to `ferris-core`; the Desk's browser build
+/// re-exports only the pure metadata modules above.
+#[cfg(not(target_family = "wasm"))]
 pub mod html;
+pub mod i18n;
+#[cfg(not(target_family = "wasm"))]
 pub mod markdown;
 pub mod meta;
 pub mod meta_types;

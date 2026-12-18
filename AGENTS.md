@@ -18,7 +18,7 @@ with the host toolchain.
 | Image | `ferris-dev`, built from `Dockerfile` |
 | Orchestration | `compose.yaml` (service `ferris`, PostgreSQL, Redis) |
 | Workspace | bind-mounted at `/workspace` |
-| Toolchain | `rust-toolchain.toml` pins **1.98.1** |
+| Toolchain | `rust-toolchain.toml` pins **1.100.0** |
 | Targets | `wasm32-unknown-unknown`, `wasm32-wasip2` |
 | Also inside | Node 24, `wasm-bindgen-cli` 0.2.128, `cargo-leptos`, `wasm-tools` |
 | User | non-root `ferris`; `USER_ID`/`GROUP_ID` are build args (default 1000) |
@@ -52,7 +52,17 @@ docker run --rm -it -v "$PWD:/workspace" -w /workspace ferris-dev cargo check
 docker compose run --rm ferris sh -lc 'rustc -V && cargo -V && rustup target list --installed'
 ```
 
-Must print `1.98.1` for both `rustc` and `cargo` and both WASM targets.
+Must print `1.100.0` for both `rustc` and `cargo` and both WASM targets.
+
+### Build cache: one target dir, incremental always on
+
+- `CARGO_TARGET_DIR=/home/stvll/environments/rust/.cache/cargo-target` is the
+  only target dir (container `~/.zshrc`, mirrored in `~/.cargo/config.toml` and
+  `~/.profile`). Never pass a per-checkout or per-worktree target dir.
+- Incremental is on (`incremental = true`, `CARGO_INCREMENTAL=1`); CI keeps it
+  off. `sccache` is not the rustc wrapper: it rejects incremental.
+- Below 20 GiB free, run FerrisFramework `scripts/free-build-space.sh`; never
+  `cargo clean`.
 
 ### Forbidden
 
@@ -110,7 +120,7 @@ vertical, no host wasm, no server, no CLI and no Desk application**.
 | `ferris-web-shared` | Wire contract + metadata helpers for the browser. **No Leptos, no `web-sys`.** |
 | `ferris-web-ui` | ~90 UI components (`components/ui`), hooks (`components/hooks`), style helpers. **No routing, no fetching, no engine bridge.** |
 
-Workspace: `resolver = "2"`, edition 2024, version **0.3.0**, Rust **1.98.1**,
+Workspace: `resolver = "2"`, edition 2024, version **0.5.0**, Rust **1.100.0**,
 MIT. All 9 members are `default-members`, so a plain `cargo check` compiles the
 whole base.
 
@@ -134,6 +144,17 @@ One taxonomy in `ferris-core/src/error.rs`. Domain errors are `thiserror`.
 `anyhow` stays at the binary/orchestration layer (it does not belong in this
 repository). Classify each external failure exactly once at the boundary;
 `ferris-db/src/error.rs::classify` is the model.
+
+### The public app contract has a skill
+
+The metadata and engine semantics in this workspace — `FIELDTYPES`,
+`DoctypeMeta`/`FieldMeta`, naming, permissions, validation and the document/data
+operations — are what Ferris apps program against. They are documented under
+`../FerrisDocs/src/content/docs/` and summarised for agents in
+`../FerrisDocs/skills/ferris-apps/`. A change to any of those semantics updates
+the matching page **and** the skill in the same change. The skill is never
+allowed to drift from this code: if it does, the code wins and the skill is
+corrected.
 
 ### File size and modular layout
 
@@ -206,15 +227,18 @@ Run everything inside the dev container.
 | Format | `cargo fmt --all -- --check` | always |
 | Lint | `cargo clippy --workspace --all-targets` | always |
 | Typecheck | `cargo check --workspace --all-targets` | always |
-| Tests | `cargo test --workspace -j 2 -- --test-threads=1` | always |
+| Tests | `cargo test --workspace -j 2` | always |
 | Crate lint | `cargo clippy -p <crate> --all-targets -- -D warnings` | when touching one crate |
+| App skill | reread `../FerrisDocs/skills/ferris-apps/` against the changed semantics | when metadata, naming, permissions, validation or data semantics change |
 | Diff review | `git diff` | always — reread your own diff |
 
 Notes:
 
-- The test suite runs with `-j 2 -- --test-threads=1`: full parallelism exceeds
-  the available memory and gets OOM-killed. This is a memory limit, not a flaky
-  workaround.
+- Tests are independent: each binary runs its tests in parallel. `-j 2` bounds
+  the **build**, which is what exceeds memory in full parallelism; it is not a
+  test-order workaround. Tests that mutate a process-wide registry or the
+  permission engine take the crate's shared `test_scope::lock()` (re-entrant
+  per thread) instead of a private mutex.
 - The HH/SSR/CLI gates live in Framework's `AGENTS.md`; they are not applicable
   here.
 - If a gate cannot be run (no DB, no network, missing tool), say so explicitly
@@ -223,6 +247,25 @@ Notes:
 ---
 
 ## 5. Repository hygiene and branches
+
+### Greenfield: no legacy
+
+Ferris is `0.x` (dev). There is no supported previous contract to preserve, so
+do not carry compatibility code.
+
+- Rename, move, split or delete freely. No aliases, `deprecated` wrappers,
+  duplicate fields, `serde` fallbacks for old shapes, migration shims or
+  "keep the old name" comments.
+- A breaking change updates every caller, fixture, doc and test in the same
+  change. Delete the old path; do not leave it commented out or behind a flag.
+- Storage migrations exist to protect user data, never to keep an old API
+  alive. If the shape is wrong, change the shape and migrate the data.
+- The WIT, the CLI, the HTTP API and the JSON on disk are dev contracts. Bump
+  the version when the release policy requires it; do not add compatibility
+  code for 0.x.
+- When you touch legacy code, remove it and say so in the commit, instead of
+  adding a second path.
+
 
 - Branch layout (same in all three repositories):
 
@@ -295,17 +338,18 @@ container and their result, and anything left unverified or knowingly skipped.
 | `../FerrisFramework/AGENTS.md` | Contract for Desk, verticals, wasm host, server and CLI. |
 | `../FerrisFramework/VERSIONING.md` | One-version policy and release checklist. |
 | `../FerrisDocs/` | Public documentation site (Astro + Starlight, Spanish prose). |
+| `../FerrisDocs/skills/ferris-apps/` | Agent skill for building Ferris apps; it mirrors the metadata, naming, permissions and data semantics of this workspace. |
 
 ---
 
 ## 9. One-page checklist
 
 - [ ] Everything ran inside the dev container (or was read-only on the host).
-- [ ] Sanity check printed `1.98.1`.
+- [ ] Sanity check printed `1.100.0`.
 - [ ] `cargo fmt --all -- --check` clean.
 - [ ] `cargo clippy --workspace --all-targets` adds no new warnings.
 - [ ] `cargo check --workspace --all-targets` passes.
-- [ ] `cargo test --workspace -j 2 -- --test-threads=1` passes, with a
+- [ ] `cargo test --workspace -j 2` passes, with a
       regression test for any bug fixed.
 - [ ] No new `unwrap`/`expect`/panic on request paths; errors go through the
       `ferris-core` taxonomy.
@@ -314,6 +358,11 @@ container and their result, and anything left unverified or knowingly skipped.
       split).
 - [ ] If the API manifest or a vertical seam changed, the Framework PR exists
       and its CI checks out this branch.
+- [ ] If the metadata, naming, permissions, validation or data semantics
+      changed, `../FerrisDocs/skills/ferris-apps/` was updated in the same
+      change.
 - [ ] `git diff` reread; no `cargo clean`, no host artifacts, no `target/` noise.
 - [ ] If context was compacted: the summary keeps the task, the no-re-exploration
+- [ ] No legacy shim, alias or "keep the old name" field: what the change
+      replaces was deleted.
       context, the explicit rules and the next step.

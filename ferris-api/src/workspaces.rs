@@ -29,8 +29,6 @@ pub fn data_workspace() -> WorkspaceSpec {
         .module(crate::doctypes::DATA_MODULE)
         .icon("Database")
         .folder(FERRIS_FOLDER)
-        .item(Item::doctype("Data Import"))
-        .item(Item::doctype("Data Export"))
         .item(Item::doctype("File"))
         .group(
             "Naming",
@@ -39,23 +37,50 @@ pub fn data_workspace() -> WorkspaceSpec {
                 Item::doctype("Document Naming Settings"),
             ],
         )
-        .group(
-            "Logs",
-            vec![
-                Item::doctype("Data Import Log"),
-                Item::doctype("Prepared Report"),
-            ],
-        )
 }
 
-/// Register this crate's Desk workspace, returning the names and any validation
-/// warnings.
+/// The **Desk** workspace: the framework's own Desk-surface DocTypes (`Tag`,
+/// `Todo`).
+///
+/// The `Desk` module exists so those DocTypes have a home; declaring the
+/// workspace here claims the module, which keeps the API from deriving a loose
+/// icon for it and puts it inside the **Ferris** folder with the rest of the
+/// framework surface.
+#[must_use]
+pub fn desk_workspace() -> WorkspaceSpec {
+    WorkspaceSpec::new("desk", "Desk")
+        .module(crate::doctypes::DESK_MODULE)
+        .icon("LayoutDashboard")
+        .folder(FERRIS_FOLDER)
+        .item(Item::doctype("Tag"))
+        .item(Item::doctype("ToDo"))
+}
+
+/// The **File** workspace: the `File` DocType, declared by `ferris-files` and
+/// linked here like the Data workspace already does.
+///
+/// Claiming the module keeps `ferris-files` free of a desk declaration while
+/// still filing the icon inside the **Ferris** folder instead of leaving a loose
+/// one on the grid.
+#[must_use]
+pub fn file_workspace() -> WorkspaceSpec {
+    WorkspaceSpec::new("file", "File")
+        .module("File")
+        .icon("File")
+        .folder(FERRIS_FOLDER)
+        .item(Item::doctype("File"))
+}
+
+/// Register this crate's Desk workspaces, returning the names and any
+/// validation warnings.
 ///
 /// Idempotent per owner (the framework replaces this owner's previous layout).
 #[must_use]
 pub fn register_workspaces() -> WorkspaceRegistration {
     WorkspaceSet::default()
         .workspace(data_workspace())
+        .workspace(desk_workspace())
+        .workspace(file_workspace())
         .register(OWNER)
 }
 
@@ -64,9 +89,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_owner_registers_the_data_workspace() {
+    fn the_owner_registers_the_data_and_desk_workspaces() {
         let registration = register_workspaces();
-        assert_eq!(registration.names, vec!["data"]);
+        assert_eq!(registration.names, vec!["data", "desk", "file"]);
         assert!(
             registration.warnings.is_empty(),
             "{:?}",
@@ -81,15 +106,7 @@ mod tests {
         for item in &ws.items {
             item.collect_doctypes(&mut linked);
         }
-        let mut expected = vec![
-            "Data Export",
-            "Data Import",
-            "Data Import Log",
-            "Document Naming Rule",
-            "Document Naming Settings",
-            "File",
-            "Prepared Report",
-        ];
+        let mut expected = vec!["Document Naming Rule", "Document Naming Settings", "File"];
         linked.sort_unstable();
         expected.sort_unstable();
         assert_eq!(linked, expected);
@@ -104,6 +121,29 @@ mod tests {
                     meta.name
                 );
             }
+        }
+    }
+
+    /// The two extra workspaces claim their modules and live in the host's
+    /// folder, so the desk shows one Ferris folder instead of loose icons.
+    #[test]
+    fn desk_and_file_are_filed_under_the_ferris_folder() {
+        let desk = desk_workspace();
+        assert_eq!(desk.name, "desk");
+        assert_eq!(desk.module, crate::doctypes::DESK_MODULE);
+        assert_eq!(desk.folder.as_deref(), Some(FERRIS_FOLDER));
+
+        let file = file_workspace();
+        assert_eq!(file.name, "file");
+        assert_eq!(file.module, "File");
+        assert_eq!(file.folder.as_deref(), Some(FERRIS_FOLDER));
+
+        for ws in [desk, file] {
+            let mut linked = Vec::new();
+            for item in &ws.items {
+                item.collect_doctypes(&mut linked);
+            }
+            assert!(!linked.is_empty(), "{} links nothing", ws.name);
         }
     }
 }

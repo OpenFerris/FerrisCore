@@ -31,17 +31,22 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::State;
 
+use ferris_core::i18n::{I18n, Locale, MetaTranslate};
 use ferris_core::ui_extensions as registry;
 use ferris_schema::contract;
 
 use crate::ApiState;
+use crate::router::RequestLocale;
 
 /// `GET /api/ui-extensions` — every app's registered slot extensions,
 /// dashboards, widget catalog and website routes, for the Desk to mount.
 ///
 /// The widget migration runs first (idempotent, hash-guarded), then the stored
 /// widgets and dashboards are read. Both reads are additive.
-pub async fn ui_extensions(State(state): State<Arc<ApiState>>) -> Json<contract::UiFeed> {
+pub async fn ui_extensions(
+    State(state): State<Arc<ApiState>>,
+    RequestLocale(locale): RequestLocale,
+) -> Json<contract::UiFeed> {
     // A failed migration keeps the registry's seed: publishing a table that is
     // missing the rows that failed to upsert would silently drop widgets.
     let widgets = if crate::widgets::sync(&state.pool).await {
@@ -49,11 +54,85 @@ pub async fn ui_extensions(State(state): State<Arc<ApiState>>) -> Json<contract:
     } else {
         None
     };
-    let documents = crate::dashboards::db_app(&state.pool)
-        .await
-        .into_iter()
-        .collect();
-    Json(compose(documents, widgets))
+    let documents = crate::dashboards::db_apps(&state.pool).await;
+    let extensions = crate::ui_extensions_store::db_apps(&state.pool).await;
+    let mut feed = compose(documents, widgets, extensions);
+    localize_feed(&mut feed, &state.i18n, &locale);
+    // The fingerprint covers the localized payload: two languages are two
+    // bodies, and a client that switches language must not keep the previous
+    // one because the revision looked unchanged.
+    feed.revision = contract::revision_of(&serde_json::to_vec(&feed.apps).unwrap_or_default());
+    Json(feed)
+}
+
+/// Translate dashboard, widget, parameter and extension labels in place.
+///
+/// Dashboards and widgets derive their key from their id/name; parameter and
+/// extension labels are free-form, so they are translated only when they are
+/// themselves keys (`app.<app>.<section>`), which is how an app names its own
+/// strings without the host knowing the shape of its catalogue.
+pub fn localize_feed(feed: &mut contract::UiFeed, i18n: &I18n, locale: &Locale) {
+    let t = MetaTranslate::new(i18n, locale);
+    for app in &mut feed.apps {
+        for extension in &mut app.extensions {
+            if let Some(label) = extension.label.take() {
+                extension.label = Some(t.literal(&label).into_owned());
+            }
+        }
+        for dashboard in &mut app.dashboards {
+            dashboard.label = t
+                .dashboard_label(&dashboard.id, &dashboard.label)
+                .into_owned();
+            for list in [&mut dashboard.widgets, &mut dashboard.mobile_widgets] {
+                localize_widgets(list, i18n, locale, &t);
+            }
+        }
+        for widget in &mut app.widgets {
+            widget.label = t.widget_label(&widget.name, &widget.label).into_owned();
+            if let Some(description) = widget.description.take() {
+                widget.description = Some(t.literal(&description).into_owned());
+            }
+            for param in &mut widget.params {
+                if let Some(label) = param.label.take() {
+                    param.label = Some(t.literal(&label).into_owned());
+                }
+            }
+        }
+    }
+}
+
+fn localize_widgets(
+    widgets: &mut [contract::WidgetInstance],
+    i18n: &I18n,
+    locale: &Locale,
+    t: &MetaTranslate<'_>,
+) {
+    for widget in widgets {
+        if let Some(label) = widget.label.take() {
+            widget.label = Some(t.literal(&label).into_owned());
+        }
+        // A widget instance parameter can be a catalogue key too (the
+        // `host.action` button label, for example). Translate it with the
+        // instance `title` parameter as `{title}` so the button paints in the
+        // caller's language while the stored seed keeps the key.
+        let title = widget
+            .params
+            .iter()
+            .find(|(name, _)| name == "title")
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default();
+        for (name, value) in &mut widget.params {
+            if name != "label" {
+                continue;
+            }
+            let translated = i18n.translate(locale, value.as_str());
+            if translated == *value {
+                continue;
+            }
+            *value = i18n.translate_with(locale, value.as_str(), &[("title", &title)]);
+        }
+        localize_widgets(&mut widget.children, i18n, locale, t);
+    }
 }
 
 /// Merge the stored widget catalog into the registry's sets.
@@ -65,6 +144,7 @@ pub async fn ui_extensions(State(state): State<Arc<ApiState>>) -> Json<contract:
 fn compose(
     documents: Vec<contract::AppUi>,
     widget_apps: Option<Vec<contract::AppUi>>,
+    extension_apps: Option<Vec<contract::AppUi>>,
 ) -> contract::UiFeed {
     let mut apps = registered_ui();
     if let Some(widget_apps) = widget_apps {
@@ -78,9 +158,54 @@ fn compose(
                 .map(|stored| stored.widgets)
                 .unwrap_or_default();
         }
-        apps.extend(by_owner.into_values());
+        for (owner, stored) in by_owner {
+            let widgets = stored.widgets;
+            if let Some(existing) = apps.iter_mut().find(|app| app.owner == owner) {
+                existing.widgets = widgets;
+            } else {
+                apps.push(contract::AppUi {
+                    owner,
+                    widgets,
+                    ..contract::AppUi::default()
+                });
+            }
+        }
     }
-    apps.extend(documents);
+    if let Some(extension_apps) = extension_apps {
+        let mut by_owner: BTreeMap<String, Vec<contract::UiExtension>> = extension_apps
+            .into_iter()
+            .map(|app| (app.owner, app.extensions))
+            .collect();
+        for app in &mut apps {
+            app.extensions = by_owner.remove(&app.owner).unwrap_or_default();
+        }
+        for (owner, extensions) in by_owner {
+            if let Some(existing) = apps.iter_mut().find(|app| app.owner == owner) {
+                existing.extensions = extensions;
+            } else {
+                apps.push(contract::AppUi {
+                    owner,
+                    extensions,
+                    ..contract::AppUi::default()
+                });
+            }
+        }
+    }
+    for document_app in documents {
+        if let Some(existing) = apps.iter_mut().find(|app| app.owner == document_app.owner) {
+            existing.dashboards.extend(document_app.dashboards);
+            existing
+                .extensions
+                .extend(document_app.extensions.into_iter());
+            existing.widgets.extend(document_app.widgets);
+            if document_app.website.is_some() {
+                existing.website = document_app.website;
+            }
+            existing.assets.extend(document_app.assets);
+        } else {
+            apps.push(document_app);
+        }
+    }
     let bytes = serde_json::to_vec(&apps).unwrap_or_default();
     contract::UiFeed {
         revision: contract::revision_of(&bytes),
@@ -94,6 +219,33 @@ fn registered_ui() -> Vec<contract::AppUi> {
         .into_iter()
         .map(into_contract)
         .collect()
+}
+
+/// Convert one registry widget instance into its wire shape, recursively for a
+/// container's children.
+fn contract_widget_instance(w: registry::WidgetInstanceSpec) -> contract::WidgetInstance {
+    contract::WidgetInstance {
+        id: w.id,
+        widget: w.widget,
+        label: w.label,
+        // The WIT seed describes content; the title/subtitle chrome belongs to
+        // the Desk's layout, not the app's `describe()`. Absent means the host
+        // defaults.
+        show_title: None,
+        subtitle: None,
+        show_subtitle: None,
+        params: w.params,
+        span: w.span,
+        col: w.col,
+        row: w.row,
+        rows: w.rows,
+        style: w.style.map(style_spec),
+        children: w
+            .children
+            .into_iter()
+            .map(contract_widget_instance)
+            .collect(),
+    }
 }
 
 /// The spec-side footprint as the wire shape. One conversion, so the two
@@ -128,9 +280,11 @@ fn dashboard_style(style: registry::DashboardStyle) -> contract::DashboardStyle 
         background: style.background,
         background_custom: style.background_custom,
         gap_px: style.gap_px,
-        padding_px: style.padding_px,
-        border_radius: style.border_radius,
+        columns: style.columns,
+        row_height_px: style.row_height_px,
+        max_rows: style.max_rows,
         title_full_screen: style.title_full_screen,
+        expandable: style.expandable,
     }
 }
 
@@ -162,23 +316,12 @@ fn into_contract(ui: registry::AppUi) -> contract::AppUi {
                 widgets: d
                     .widgets
                     .into_iter()
-                    .map(|w| contract::WidgetInstance {
-                        id: w.id,
-                        widget: w.widget,
-                        label: w.label,
-                        // The WIT seed describes content; the title/subtitle
-                        // chrome belongs to the Desk's layout, not the app's
-                        // `describe()`. Absent means the host defaults.
-                        show_title: None,
-                        subtitle: None,
-                        show_subtitle: None,
-                        params: w.params,
-                        span: w.span,
-                        col: w.col,
-                        row: w.row,
-                        rows: w.rows,
-                        style: w.style.map(style_spec),
-                    })
+                    .map(contract_widget_instance)
+                    .collect(),
+                mobile_widgets: d
+                    .mobile_widgets
+                    .into_iter()
+                    .map(contract_widget_instance)
                     .collect(),
             })
             .collect(),
@@ -218,7 +361,10 @@ fn into_contract(ui: registry::AppUi) -> contract::AppUi {
                 style_url: None,
                 size: w.size.map(grid_size),
                 min: w.min.map(grid_size),
+                mobile_size: w.mobile_size.map(grid_size),
+                mobile_min: w.mobile_min.map(grid_size),
                 style: w.style.map(style_spec),
+                visible_in_editor: w.visible_in_editor.unwrap_or(true),
             })
             .collect(),
         website: ui.website.map(|w| contract::Website {
@@ -239,16 +385,11 @@ fn into_contract(ui: registry::AppUi) -> contract::AppUi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    /// The core registry is process-global: the tests in this module must not
-    /// interleave their registrations (each assertion reads the whole feed).
-    static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
-
-    fn lock() -> std::sync::MutexGuard<'static, ()> {
-        REGISTRY_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// The core registry is process-global: these tests take the shared process
+    /// lock (each assertion reads the whole feed).
+    fn lock() -> crate::test_support::ScopeGuard {
+        crate::test_support::process_lock()
     }
 
     /// The full sample app the round trip reads back: one of everything the
@@ -277,9 +418,11 @@ mod tests {
                         background: Some("muted".into()),
                         background_custom: None,
                         gap_px: Some(20),
-                        padding_px: None,
-                        border_radius: None,
+                        columns: None,
+                        row_height_px: None,
+                        max_rows: None,
                         title_full_screen: None,
+                        expandable: None,
                     }),
                     widgets: vec![registry::WidgetInstanceSpec {
                         id: "monthly-sales".into(),
@@ -299,6 +442,19 @@ mod tests {
                             padding: None,
                             shadow: None,
                         }),
+                        children: Vec::new(),
+                    }],
+                    mobile_widgets: vec![registry::WidgetInstanceSpec {
+                        id: "monthly-mobile".into(),
+                        widget: "sales-chart".into(),
+                        label: Some("Ventas móvil".into()),
+                        params: vec![("doctype".into(), "Invoice".into())],
+                        span: Some(9),
+                        col: Some(0),
+                        row: Some(0),
+                        rows: Some(4),
+                        style: None,
+                        children: Vec::new(),
                     }],
                 }],
                 widgets: vec![registry::WidgetDefSpec {
@@ -432,6 +588,11 @@ mod tests {
         assert_eq!(json["dashboards"][0]["widgets"][0]["span"], 6);
         assert_eq!(json["dashboards"][0]["widgets"][0]["col"], 0);
         assert_eq!(json["dashboards"][0]["widgets"][0]["rows"], 4);
+        assert_eq!(json["dashboards"][0]["mobile_widgets"][0]["span"], 9);
+        assert_eq!(
+            json["dashboards"][0]["mobile_widgets"][0]["id"],
+            "monthly-mobile"
+        );
     }
 
     /// The envelope carries a revision that fingerprints the payload: the
@@ -449,16 +610,17 @@ mod tests {
                     default: false,
                     style: None,
                     widgets: vec![],
+                    mobile_widgets: vec![],
                 }],
                 ..registry::AppUiSpec::default()
             },
         );
 
-        let before = compose(Vec::new(), None);
+        let before = compose(Vec::new(), None, None);
         assert!(!before.revision.is_empty());
         assert_eq!(
             before.revision,
-            compose(Vec::new(), None).revision,
+            compose(Vec::new(), None, None).revision,
             "stable for a stable registry"
         );
 
@@ -472,11 +634,12 @@ mod tests {
                     default: false,
                     style: None,
                     widgets: vec![],
+                    mobile_widgets: vec![],
                 }],
                 ..registry::AppUiSpec::default()
             },
         );
-        let after = compose(Vec::new(), None);
+        let after = compose(Vec::new(), None, None);
         assert_ne!(
             before.revision, after.revision,
             "a reload changes the revision"
@@ -494,8 +657,8 @@ mod tests {
             ..contract::AppUi::default()
         }];
 
-        let with_documents = compose(documents, None);
-        let registry_only = compose(Vec::new(), None);
+        let with_documents = compose(documents, None, None);
+        let registry_only = compose(Vec::new(), None, None);
         assert_eq!(with_documents.apps.len(), registry_only.apps.len() + 1);
         assert_eq!(
             with_documents.apps.last().map(|app| app.owner.as_str()),

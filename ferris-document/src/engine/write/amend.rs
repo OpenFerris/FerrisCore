@@ -11,7 +11,7 @@ use super::super::support::*;
 use super::super::*;
 use ferris_core::hooks::DocStatus;
 use ferris_core::permissions::Permission;
-use ferris_core::{Error, Result, ValidationError, Value};
+use ferris_core::{DocumentError, Error, Result, ValidationError, Value};
 
 impl DocumentEngine {
     /// Amend a cancelled document: read it with `Permission::Amend`, clone it
@@ -47,6 +47,19 @@ impl DocumentEngine {
                 "only a cancelled document can be amended (got {status:?})"
             ))));
         }
+        if let Some(workflow) = crate::workflow::global_workflow_engine().get(&ctx.doctype) {
+            let state_name = stored
+                .get("workflow_state")
+                .and_then(Value::as_str)
+                .filter(|state| !state.is_empty())
+                .unwrap_or(workflow.initial_state.as_str());
+            if !workflow.allows(state_name, "amend") {
+                return Err(Error::Validation(ValidationError::Invalid(format!(
+                    "`{}` is not amendable from workflow state `{}`",
+                    ctx.doctype, state_name
+                ))));
+            }
+        }
         let mut doc = stored.as_object().cloned().unwrap_or_default();
         doc.remove("name");
         doc.insert("docstatus".into(), Value::from(0i64));
@@ -63,14 +76,50 @@ impl DocumentEngine {
         }) {
             doc.insert("amended_from".into(), Value::from(name));
         }
-        let amended_name = crate::naming::next_amend_name(&self.db, &ctx.doctype, name).await?;
-        doc.insert("name".into(), Value::from(amended_name));
         // The amendment name is engine-chosen; bypass DOC-16's rejection of a
         // caller-supplied name for series/counter doctypes.
-        self.insert_with_explicit_name(ctx, Value::Object(doc))
-            .await
+        //
+        // `next_amend_name` scans and then checks the candidate, so two
+        // concurrent amendments of the same source can pick the same suffix
+        // between the check and the INSERT. The loser sees `AlreadyExists`; a
+        // fresh scan then takes the next free number. A few retries are enough
+        // for the realistic contention (several amendments of one document) and
+        // never turn a genuine duplicate into a silent overwrite.
+        let mut attempt = 0_u32;
+        loop {
+            let amended_name = crate::naming::next_amend_name(&self.db, &ctx.doctype, name).await?;
+            doc.insert("name".into(), Value::from(amended_name.clone()));
+            // An amended `Field`-named copy is a new identity: keep its naming
+            // field in step with the `NAME-<n>` key instead of carrying the
+            // source's code and ending up with two identifiers.
+            if ctx.naming_type == NamingType::Field
+                && let Some(field) = ctx.naming_field.as_deref()
+                && doc
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| value == name)
+            {
+                doc.insert(field.to_string(), Value::from(amended_name.clone()));
+            }
+            match self
+                .insert_with_explicit_name(ctx, Value::Object(doc.clone()))
+                .await
+            {
+                Ok(copy) => return Ok(copy),
+                Err(Error::Document(DocumentError::AlreadyExists { .. }))
+                    if attempt < AMEND_NAME_RETRIES =>
+                {
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
+
+/// How many times [`DocumentEngine::amend`] re-scans the `NAME-<n>` chain after
+/// losing a race for the same suffix.
+const AMEND_NAME_RETRIES: u32 = 3;
 
 // Tests live next to the code because the A7 patch scope lists only this file;
 // the shared `engine::tests` modules are outside it.
@@ -89,6 +138,9 @@ mod tests {
         let engine = DocumentEngine::new(db);
         let meta = DoctypeMeta {
             name: "A7AmendDoc".to_string(),
+            // Amend only exists for a submittable doctype: the flow goes
+            // through submit → cancel → amend.
+            is_submittable: true,
             fields: vec![ferris_schema::FieldMeta {
                 fieldname: "amended_from".to_string(),
                 fieldtype: "Data".to_string(),

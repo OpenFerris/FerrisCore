@@ -83,6 +83,11 @@ pub enum HookPoint {
     Validate,
     OnUpdate,
     OnTrash,
+    /// Runs after [`HookPoint::OnTrash`], once the row is gone. Frappe's
+    /// `after_delete`; a Rust/WASM hook that needs to record the removal of a
+    /// document (an audit sink, an external log) listens here instead of
+    /// `OnTrash`.
+    AfterDelete,
     /// Runs before the engine mints the document name, so a controller may
     /// influence naming.
     BeforeNaming,
@@ -124,6 +129,7 @@ impl HookPoint {
             HookPoint::Validate => "validate",
             HookPoint::OnUpdate => "on_update",
             HookPoint::OnTrash => "on_trash",
+            HookPoint::AfterDelete => "after_delete",
             HookPoint::BeforeNaming => "before_naming",
             HookPoint::BeforeValidate => "before_validate",
             HookPoint::BeforeUpdateAfterSubmit => "before_update_after_submit",

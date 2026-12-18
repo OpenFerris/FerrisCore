@@ -17,7 +17,7 @@
 #![allow(clippy::doc_markdown)]
 
 use ferris_schema::builders::system_manager;
-use ferris_schema::registry::{DoctypeMeta, FieldMeta};
+use ferris_schema::{DoctypeMeta, FieldMeta};
 
 mod store;
 
@@ -47,6 +47,7 @@ pub fn doc_type_meta() -> DoctypeMeta {
         .sort("modified", "desc")
         .title_field("module")
         .allow_delete()
+        .field(FieldMeta::section_break("section_details").label("Details"))
         .field(FieldMeta::data("module").label("Module").in_list_view())
         .field(FieldMeta::small_text("description").label("Description"))
         .field(FieldMeta::check("is_single").label("Is Single"))
@@ -73,6 +74,7 @@ pub fn doc_field_meta() -> DoctypeMeta {
     DoctypeMeta::new(DOCFIELD, BUILD_MODULE)
         .child_table()
         .description("One field of a DocType.")
+        .field(FieldMeta::section_break("section_details").label("Details"))
         .field(FieldMeta::link("parent", DOCTYPE).label("Document Type"))
         .field(
             FieldMeta::data("fieldname")
@@ -111,6 +113,19 @@ pub fn register_doctypes() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `DocType` and `DocField` carry the storage contract; the static list
+    /// must protect them before this crate registers.
+    #[test]
+    fn document_doctypes_are_statically_reserved() {
+        for meta in doctype_metas() {
+            assert!(
+                ferris_schema::is_reserved_doctype_name(&meta.name),
+                "{} is missing from RESERVED_DOCTYPE_NAMES",
+                meta.name
+            );
+        }
+    }
 
     #[test]
     fn doc_type_is_a_first_class_doctype_in_the_build_module() {

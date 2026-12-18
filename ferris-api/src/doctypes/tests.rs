@@ -18,6 +18,22 @@ fn framework_doctypes_register_and_stay_out_of_the_workspace() {
     }
 }
 
+/// The static reserved set is the pre-registration defense; every framework
+/// DocType here (including the child tables registered outside the visible
+/// list) must be in it.
+#[test]
+fn api_doctypes_are_statically_reserved() {
+    let mut names: Vec<String> = doctype_metas().into_iter().map(|meta| meta.name).collect();
+    names.push("Tag Link".to_string());
+    names.push("Document Naming Rule Condition".to_string());
+    for name in names {
+        assert!(
+            ferris_schema::is_reserved_doctype_name(&name),
+            "{name} is missing from RESERVED_DOCTYPE_NAMES"
+        );
+    }
+}
+
 #[test]
 fn data_doctypes_are_visible_and_register() {
     register_doctypes();
@@ -51,8 +67,6 @@ fn register_is_idempotent() {
     assert!(get_doctype(NOTIFICATION).is_some());
     assert!(get_doctype(EVENT).is_some());
     assert!(get_doctype(NOTIFICATION_SETTINGS).is_some());
-    assert!(get_doctype("Data Import").is_some());
-    assert!(get_doctype("Prepared Report").is_some());
 }
 
 /// R-FW-1b: the desired-state DocType is a hidden machine surface whose

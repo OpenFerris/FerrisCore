@@ -22,7 +22,7 @@
 
 use ferris_core::{Error, Result, SchemaError, SerializationError, Value};
 use ferris_db::Db;
-use ferris_schema::registry::DoctypeMeta;
+use ferris_schema::DoctypeMeta;
 
 use crate::engine::{DocumentEngine, EngineContext};
 
@@ -158,12 +158,57 @@ impl<'a> DoctypeStore<'a> {
             .get("description")
             .and_then(Value::as_str)
             .map(str::to_string);
+        // The `fields` child table is the columnar projection of the field
+        // list. Prefer `meta_json` above; this fallback is enough for a row
+        // written by hand without it.
+        if let Some(fields) = document.get("fields").and_then(Value::as_array) {
+            meta.fields = fields
+                .iter()
+                .filter_map(|row| {
+                    let fieldname = row.get("fieldname").and_then(Value::as_str)?.to_string();
+                    Some(ferris_schema::FieldMeta {
+                        fieldname,
+                        label: row
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .filter(|label| !label.is_empty())
+                            .map(str::to_string),
+                        fieldtype: row
+                            .get("fieldtype")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Data")
+                            .to_string(),
+                        options: row
+                            .get("options")
+                            .and_then(Value::as_str)
+                            .filter(|options| !options.is_empty())
+                            .map(str::to_string),
+                        default: row
+                            .get("default")
+                            .and_then(Value::as_str)
+                            .filter(|default| !default.is_empty())
+                            .map(str::to_string),
+                        reqd: row.get("reqd").and_then(Value::as_bool).unwrap_or(false),
+                        in_list_view: row
+                            .get("in_list_view")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+        }
         meta.custom = true;
         Ok(meta)
     }
 
     /// Upsert `meta` into `tabDocType`, returning its stored document.
     async fn upsert(&self, meta: &DoctypeMeta) -> Result<Value> {
+        // The engine only creates a column for a field the effective metadata
+        // declares. Registering the framework's `DocType`/`DocField` first
+        // makes the metadata store work even when the host catalog has not run
+        // (tests, an embedder). Idempotent.
+        super::register_doctypes();
         let engine = DocumentEngine::new(self.db.clone());
         let ctx = Self::context();
         let body = Self::body(meta)?;
@@ -234,7 +279,15 @@ impl<'a> DoctypeStore<'a> {
             ctx.meta = Some(meta);
         }
         let engine = DocumentEngine::new(self.db.clone());
-        let (documents, _) = engine.list(&ctx, &crate::ListQuery::default()).await?;
+        // Boot must see every stored DocType, not the first page: the default
+        // list limit would silently skip custom types whose names sort after
+        // the compiled ones, and an install with more DocTypes than one page
+        // would lose its runtime schema on the next start.
+        let query = crate::ListQuery {
+            limit: Some(u32::MAX),
+            ..crate::ListQuery::default()
+        };
+        let (documents, _) = engine.list(&ctx, &query).await?;
 
         let mut loaded = Vec::new();
         for document in documents {
@@ -338,7 +391,8 @@ mod tests {
         // read was always empty — a vacuous pass. Now the round trip is real: the
         // names are not compiled into this test binary, so loading registers
         // them.
-        let loaded = store.load_into_registry().await.unwrap();
+        let mut loaded = store.load_into_registry().await.unwrap();
+        loaded.sort();
         assert_eq!(
             loaded,
             vec!["Store Probe".to_string(), "Store Probe 2".to_string()],
@@ -401,5 +455,36 @@ mod tests {
         );
         let loaded = ferris_schema::get_doctype(name).expect("the probe is now registered");
         assert!(loaded.custom, "a DB-only DocType is registered as custom");
+    }
+
+    /// A registry with more DocTypes than the list endpoint's default page
+    /// must still load *every* custom declaration at boot. The old
+    /// `ListQuery::default()` stopped at the first page and silently lost the
+    /// rest, which is exactly what an install with many apps would hit.
+    #[tokio::test]
+    async fn sync_registry_loads_past_the_default_list_page() {
+        let db = ferris_db::memory_db().await.unwrap();
+        let store = DoctypeStore::new(&db);
+        let names: Vec<String> = (0..40)
+            .map(|index| format!("DbOnlyBulk{index:02}"))
+            .collect();
+        for name in &names {
+            assert!(ferris_schema::get_doctype(name).is_none());
+            let meta = DoctypeMeta::new(name, "Custom")
+                .field(ferris_schema::FieldMeta::data("title").label("Title"));
+            store.upsert(&meta).await.unwrap();
+        }
+
+        let report = store.sync_registry().await;
+        for name in &names {
+            assert!(
+                report.loaded.iter().any(|loaded| loaded == name),
+                "{name} was skipped by the boot loader: {report:?}"
+            );
+            assert!(
+                ferris_schema::get_doctype(name).is_some(),
+                "{name} is not registered after sync"
+            );
+        }
     }
 }

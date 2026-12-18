@@ -49,6 +49,8 @@ pub fn build_workspace() -> WorkspaceSpec {
                 Item::doctype("DocType Link"),
                 Item::doctype("Permission Type"),
                 Item::doctype("Custom DocPerm"),
+                Item::doctype("Custom HTML Block"),
+                Item::doctype("DocType Layout"),
             ],
         )
         .group(
@@ -63,12 +65,15 @@ pub fn build_workspace() -> WorkspaceSpec {
             vec![
                 Item::doctype("Report"),
                 Item::doctype("Dashboard"),
+                Item::doctype("Dashboard Chart"),
+                Item::doctype("Number Card"),
                 Item::doctype("Widget"),
                 Item::doctype("Kanban Board"),
                 Item::doctype("Calendar View"),
                 Item::doctype("List Filter"),
                 Item::doctype("Page"),
                 Item::doctype("Workspace"),
+                Item::doctype("Form Tour"),
             ],
         )
         .group(
@@ -77,21 +82,24 @@ pub fn build_workspace() -> WorkspaceSpec {
                 Item::doctype("ToDo"),
                 Item::doctype("Event"),
                 Item::doctype("Tag"),
-                Item::doctype("Bulk Update"),
-                Item::doctype("Notification Log"),
             ],
         )
         .group(
             "Modules",
             // `DocField` is a child table: it has no standalone list, so it is
             // not a sidebar destination (its rows live inside a `DocType`).
-            vec![Item::doctype("Module Def"), Item::doctype("DocType")],
+            vec![
+                Item::doctype("Module Def"),
+                Item::doctype("Module Onboarding"),
+                Item::doctype("DocType"),
+            ],
         )
         .group(
             "Settings",
             vec![
                 Item::doctype("Global Search Settings"),
                 Item::doctype("Notification Settings"),
+                Item::doctype("Domain"),
             ],
         )
 }
@@ -151,28 +159,33 @@ mod tests {
         let mut got = linked(&build);
         got.sort_unstable();
         // The schema-owned Build DocTypes plus the Desk helpers `ferris-api`
-        // owns (`ToDo`, `Event`, `Tag`, `Bulk Update`, `Notification Log`,
-        // `Notification Settings`) — the Build sidebar mirrors §6.1.
+        // owns (`ToDo`, `Event`, `Tag`, `Notification Settings`) — the Build
+        // sidebar mirrors §6.1.
         let mut expected = vec![
-            "Bulk Update",
             "Calendar View",
             "Client Script",
             "Custom DocPerm",
             "Custom Field",
+            "Custom HTML Block",
             "Custom Translation",
             "Customize Form",
             "Dashboard",
+            "Dashboard Chart",
             "DocType",
             "DocType Action",
+            "DocType Layout",
             "DocType Link",
+            "Domain",
             "Event",
+            "Form Tour",
             "Global Search Settings",
             "Kanban Board",
             "List Filter",
             "Module Def",
+            "Module Onboarding",
             "Navbar Settings",
-            "Notification Log",
             "Notification Settings",
+            "Number Card",
             "Page",
             "Permission Type",
             "Property Setter",

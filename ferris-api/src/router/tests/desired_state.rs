@@ -178,6 +178,7 @@ async fn desired_state_publish_honours_expected_version() {
 /// `All` holds the read grant.
 #[tokio::test]
 async fn desired_state_pulls_are_open_but_publishes_are_not() {
+    let _scope = crate::test_support::engine_scope();
     crate::doctypes::register_doctypes();
     let state = test_state().await;
     // The production server installs the registry policies at boot; the

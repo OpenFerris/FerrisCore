@@ -3,7 +3,9 @@
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use super::{MailerPort, QueuePort};
+use super::{
+    Clock, EgressPolicy, JobRegistry, JobRuntime, MailerPort, Notifier, QueuePort, SchedulerRuntime,
+};
 
 /// Services a module may consume without knowing which crate implements them.
 ///
@@ -13,43 +15,68 @@ use super::{MailerPort, QueuePort};
 pub struct ServiceHandles {
     queue: Arc<OnceLock<Arc<dyn QueuePort>>>,
     mailer: Arc<OnceLock<Arc<dyn MailerPort>>>,
+    jobs: Arc<OnceLock<Arc<dyn JobRuntime>>>,
+    scheduler: Arc<OnceLock<Arc<dyn SchedulerRuntime>>>,
+    notifier: Arc<OnceLock<Arc<dyn Notifier>>>,
+    egress: Arc<OnceLock<Arc<dyn EgressPolicy>>>,
+    clock: Arc<OnceLock<Arc<dyn Clock>>>,
+    registry: Arc<OnceLock<Arc<dyn JobRegistry>>>,
+}
+
+macro_rules! slot {
+    ($install:ident, $get:ident, $has:ident, $field:ident, $ty:ty) => {
+        /// Install the service. First installation wins.
+        pub fn $install(&self, service: Arc<$ty>) -> bool {
+            self.$field.set(service).is_ok()
+        }
+
+        /// The installed service, if boot has installed one.
+        #[must_use]
+        pub fn $get(&self) -> Option<Arc<$ty>> {
+            self.$field.get().cloned()
+        }
+
+        /// Whether the slot is filled.
+        #[must_use]
+        pub fn $has(&self) -> bool {
+            self.$field.get().is_some()
+        }
+    };
 }
 
 impl ServiceHandles {
+    /// An empty bag: every slot is filled by the host, never by a module.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Install the job queue. First installation wins.
-    pub fn install_queue(&self, queue: Arc<dyn QueuePort>) -> bool {
-        self.queue.set(queue).is_ok()
-    }
-
-    /// Install the outbound mailer. First installation wins.
-    pub fn install_mailer(&self, mailer: Arc<dyn MailerPort>) -> bool {
-        self.mailer.set(mailer).is_ok()
-    }
-
-    #[must_use]
-    pub fn queue(&self) -> Option<Arc<dyn QueuePort>> {
-        self.queue.get().cloned()
-    }
-
-    #[must_use]
-    pub fn mailer(&self) -> Option<Arc<dyn MailerPort>> {
-        self.mailer.get().cloned()
-    }
-
-    #[must_use]
-    pub fn has_queue(&self) -> bool {
-        self.queue.get().is_some()
-    }
-
-    #[must_use]
-    pub fn has_mailer(&self) -> bool {
-        self.mailer.get().is_some()
-    }
+    slot!(install_queue, queue, has_queue, queue, dyn QueuePort);
+    slot!(install_mailer, mailer, has_mailer, mailer, dyn MailerPort);
+    slot!(install_jobs, jobs, has_jobs, jobs, dyn JobRuntime);
+    slot!(
+        install_scheduler,
+        scheduler,
+        has_scheduler,
+        scheduler,
+        dyn SchedulerRuntime
+    );
+    slot!(
+        install_notifier,
+        notifier,
+        has_notifier,
+        notifier,
+        dyn Notifier
+    );
+    slot!(install_egress, egress, has_egress, egress, dyn EgressPolicy);
+    slot!(install_clock, clock, has_clock, clock, dyn Clock);
+    slot!(
+        install_job_registry,
+        job_registry,
+        has_job_registry,
+        registry,
+        dyn JobRegistry
+    );
 }
 
 impl fmt::Debug for ServiceHandles {
@@ -57,6 +84,12 @@ impl fmt::Debug for ServiceHandles {
         f.debug_struct("ServiceHandles")
             .field("queue", &self.has_queue())
             .field("mailer", &self.has_mailer())
+            .field("jobs", &self.has_jobs())
+            .field("scheduler", &self.has_scheduler())
+            .field("notifier", &self.has_notifier())
+            .field("egress", &self.has_egress())
+            .field("clock", &self.has_clock())
+            .field("job_registry", &self.has_job_registry())
             .finish()
     }
 }
@@ -64,47 +97,17 @@ impl fmt::Debug for ServiceHandles {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Result;
-    use crate::Value;
-    use crate::ports::{EmailMessage, JobRequest, MailerPort, QueuePort};
-
-    struct OkQueue;
-    impl QueuePort for OkQueue {
-        fn enqueue(&self, _request: &JobRequest) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    struct OkMailer;
-    impl MailerPort for OkMailer {
-        fn send(&self, _message: &EmailMessage) -> Result<()> {
-            Ok(())
-        }
-    }
 
     #[test]
-    fn handles_are_install_once_and_clone_shared() {
+    fn a_slot_keeps_the_first_installation() {
         let handles = ServiceHandles::new();
-        assert!(!handles.has_queue());
-        assert!(!handles.has_mailer());
-
-        assert!(handles.install_queue(Arc::new(OkQueue)));
-        assert!(!handles.install_queue(Arc::new(OkQueue)));
-        assert!(handles.install_mailer(Arc::new(OkMailer)));
-
-        let clone = handles.clone();
-        assert!(handles.has_queue(), "the original keeps its slot");
-        assert!(clone.has_queue());
-        assert!(clone.has_mailer());
-        clone
-            .queue()
-            .expect("queue")
-            .enqueue(&JobRequest::new("task", Value::Null))
-            .expect("accepted");
-        clone
-            .mailer()
-            .expect("mailer")
-            .send(&EmailMessage::new("a@example.com", "hi", "body"))
-            .expect("accepted");
+        assert!(!handles.has_clock());
+        assert!(handles.install_clock(Arc::new(super::super::SystemClock)));
+        assert!(handles.has_clock());
+        assert!(
+            !handles.install_clock(Arc::new(super::super::SystemClock)),
+            "a second installation is refused, so a hot reload cannot replace a live service"
+        );
+        assert!(handles.clock().is_some());
     }
 }
